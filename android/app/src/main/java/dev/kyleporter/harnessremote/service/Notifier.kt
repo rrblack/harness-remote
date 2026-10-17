@@ -15,6 +15,7 @@ import dev.kyleporter.harnessremote.MainActivity
 import dev.kyleporter.harnessremote.R
 import dev.kyleporter.harnessremote.net.Server
 import dev.kyleporter.harnessremote.net.SessionSummary
+import dev.kyleporter.harnessremote.net.plainText
 
 const val CHANNEL_CONNECTION = "connection"
 const val CHANNEL_AGENT = "agent"
@@ -46,17 +47,32 @@ class Notifier(private val context: Context) {
         for (s in new) {
             val prev = before[s.id] ?: continue
             if (prev.state == s.state || foreground) continue
-            val text = when {
-                s.state == "waiting" -> "Waiting for your input"
-                prev.busy && s.state == "idle" -> "Turn finished"
-                prev.busy && s.state == "exited" -> "Process exited"
+            val (title, body) = when {
+                s.state == "waiting" -> waitingText(s)
+                prev.busy && s.state == "idle" -> "${s.title} is done" to
+                    plainText(s.reply).ifBlank { plainText(s.preview) }.ifBlank { "Finished. Tap to see the result." }
+                prev.busy && s.state == "exited" -> "${s.title} stopped" to "The agent process ended. Tap to open the session."
                 else -> null
             } ?: continue
-            post(server, s, text)
+            post(server, s, title, body)
         }
     }
 
-    private fun post(server: Server, s: SessionSummary, text: String) {
+    // An approval card reads "Run this command?\nnpm install\n\nReviewer: …": the first line is the question.
+    private fun waitingText(s: SessionSummary): Pair<String, String> {
+        val ask = plainText(s.ask)
+        if (ask.isBlank()) return "${s.title} needs you" to "The agent is waiting for your answer. Tap to open it."
+        val question = ask.lines().first().removePrefix("⚠").trim()
+        val detail = ask.lines().drop(1).joinToString("\n").trim()
+        val title = when {
+            ask.startsWith("⚠") -> "${s.title}: check before it runs"
+            question.endsWith("?") -> "${s.title} needs your OK"
+            else -> "${s.title} needs you"
+        }
+        return title to listOf(question, detail).filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    private fun post(server: Server, s: SessionSummary, title: String, text: String) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
@@ -68,11 +84,11 @@ class Notifier(private val context: Context) {
             context, s.id.hashCode(), intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val body = s.preview.lines().lastOrNull { it.isNotBlank() }?.take(200) ?: text
+        val body = if (text.length > 900) text.take(900).substringBeforeLast(' ') + "…" else text
         val n = NotificationCompat.Builder(context, CHANNEL_AGENT)
             .setSmallIcon(R.drawable.ic_stat_harness)
-            .setContentTitle("${s.title} · $text")
-            .setContentText(body)
+            .setContentTitle(title)
+            .setContentText(body.lineSequence().firstOrNull { it.isNotBlank() } ?: body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setSubText(server.name)
             .setContentIntent(pi)

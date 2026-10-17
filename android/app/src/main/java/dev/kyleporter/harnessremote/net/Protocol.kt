@@ -77,9 +77,22 @@ data class SessionSummary(
     val runningSince: Long,
     val seq: Long,
     val preview: String,
+    val reply: String = "",
+    val ask: String = "",
 ) {
     val busy get() = state == "running" || state == "waiting"
 }
+
+/** Markdown and terminal markup removed, for places that show plain text such as notifications. */
+fun plainText(text: String): String = text
+    .replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "")
+    .replace(Regex("```[a-zA-Z0-9]*\\n?"), "")
+    .replace(Regex("(\\*\\*|~~|`)"), "")
+    .replace(Regex("(?m)^\\s{0,3}#{1,6}\\s+"), "")
+    .replace(Regex("(?m)^\\s*[-*+]\\s+"), "• ")
+    .replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+    .replace(Regex("\\n{3,}"), "\n\n")
+    .trim()
 
 data class BridgeEvent(
     val seq: Long,
@@ -220,6 +233,8 @@ fun parseSession(o: JSONObject) = SessionSummary(
     runningSince = o.optLong("runningSince"),
     seq = o.optLong("seq"),
     preview = o.str("preview"),
+    reply = o.str("reply"),
+    ask = o.str("ask"),
 )
 
 fun parseSessions(a: JSONArray?) = a.mapObjects(::parseSession)
