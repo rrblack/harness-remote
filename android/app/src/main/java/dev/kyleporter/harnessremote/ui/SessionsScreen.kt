@@ -44,6 +44,7 @@ import dev.kyleporter.harnessremote.Route
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.baseName
+import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.launch
 import java.text.DateFormat
@@ -136,7 +137,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                             if (s.preview.isNotBlank()) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    cleanTerminal(s.preview).trim().lines().takeLast(2).joinToString("\n"),
+                                    plainText(s.preview).trim().lines().takeLast(2).joinToString("\n"),
                                     Modifier.fillMaxWidth().background(Black).padding(8.dp),
                                     fontFamily = Mono, fontSize = 11.sp, color = OffWhite.copy(alpha = 0.75f),
                                     maxLines = 2, overflow = TextOverflow.Ellipsis,

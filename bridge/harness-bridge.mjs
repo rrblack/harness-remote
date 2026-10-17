@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-const VERSION = '0.9.2';
+const VERSION = '0.9.3';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1146,12 +1146,45 @@ function scheduleSave() {
   }, 1000);
 }
 
+// The newest message as a whole. Replies arrive as many small streamed pieces, so the pieces of
+// the last reply (or output block) are joined back together; reasoning in <think> tags is dropped.
+function lastMessage(s) {
+  const ev = s.events;
+  let i = ev.length - 1;
+  while (i >= 0 && !['user', 'out', 'text', 'ask', 'tool'].includes(ev[i].kind)) i--;
+  if (i < 0) return { kind: '', text: '' };
+  const kind = ev[i].kind;
+  let text = ev[i].text || '';
+  if (kind === 'text' || kind === 'out') {
+    for (let j = i - 1; j >= 0 && ev[j].kind !== 'user'; j--) {
+      if (ev[j].kind === kind) text = (ev[j].text || '') + text;
+      else if (!['think', 'err', 'status', 'review'].includes(ev[j].kind)) break;
+    }
+  }
+  text = stripAnsi(text).replace(/^[\s\S]*<\/(think|thinking|reasoning)>/i, '').replace(/<(think|thinking|reasoning)>[\s\S]*?(<\/\1>|$)/gi, '').trim();
+  return { kind, text };
+}
+
+function clipText(text, max, fromEnd) {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  if (fromEnd) {
+    const cut = flat.slice(-max);
+    return `…${cut.slice(Math.max(0, cut.indexOf(' ') + 1))}`;
+  }
+  const cut = flat.slice(0, max);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > max * 0.6 ? cut.lastIndexOf(' ') : max)}…`;
+}
+
 function summary(s) {
-  const last = [...s.events].reverse().find((e) => ['user', 'out', 'text', 'ask', 'tool'].includes(e.kind));
+  const last = lastMessage(s);
+  const ask = s.state === 'waiting' ? [...s.events].reverse().find((e) => e.kind === 'ask') : null;
   return {
     id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model, provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
     createdAt: s.createdAt, updatedAt: s.updatedAt, turns: s.turns, state: s.state, seq: s.seq,
-    preview: last ? stripAnsi(last.text || '').trim().slice(-160) : '',
+    preview: clipText(last.text, 160, true),
+    reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
+    ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
   };
 }
 
@@ -1496,6 +1529,12 @@ function stopSession(s, signal = 'SIGINT') {
   const p = procs.get(s.id);
   if (!p) return;
   if (p.rpc && signal === 'SIGINT') {
+    // An open approval card holds the agent until it is answered, so cancel it or the abort never lands.
+    for (const askId of (p.asks ? [...p.asks.keys()] : [])) {
+      rpcWrite(p, { type: 'extension_ui_response', id: askId, cancelled: true });
+      pushEvent(s, { kind: 'answer', askId, text: 'Cancelled' });
+    }
+    if (p.asks) p.asks.clear();
     rpcWrite(p, { type: 'abort' });
     return;
   }
