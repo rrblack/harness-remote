@@ -37,7 +37,7 @@ Harness Remote is a small open option: one dependency-free Node script on the co
 Requires Node.js 18+ ([nodejs.org](https://nodejs.org), LTS) and at least one harness on your `PATH`.
 
 - **Windows:** double-click `bridge/start-bridge.cmd`, or open a terminal in the folder that contains `harness-bridge.mjs` and run `node harness-bridge.mjs`.
-- **macOS / Linux:** `node harness-remote/bridge/harness-bridge.mjs`
+- **macOS / Linux:** `node bridge/harness-bridge.mjs` (from the repository folder)
 
 Leave the window open while you use the app. The bridge is a server: after the startup text it just waits for your phone.
 
@@ -69,12 +69,12 @@ Leave the app and it keeps the connection in a foreground service. It notifies y
 ## Building the APK
 
 ```bash
-cd harness-remote/android
+cd android
 ./gradlew assembleDebug          # needs JDK 17+ and the Android SDK (ANDROID_HOME or local.properties)
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Or open `harness-remote/android` in Android Studio and press Run. `./gradlew assembleRelease` produces a minified build, signed with the debug key so it installs as-is. Use your own keystore before publishing anywhere.
+Or open the `android` folder in Android Studio and press Run. `./gradlew assembleRelease` produces a minified build, signed with the debug key so it installs as-is. Use your own keystore before publishing anywhere.
 
 ## How sessions work
 
