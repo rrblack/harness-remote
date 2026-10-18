@@ -248,10 +248,18 @@ const PRESETS = [
     // the aliases). The baked -m/-e above are only the defaults: startProcess re-applies the session's choice.
     apiModels: ['haiku', 'sonnet', 'opus', 'fable', 'fast', 'smart'],
     defaultModel: 'opus',
+    // For the phone's labels and effort chips (read-only hints): the baked -e default, the levels
+    // claude_cli.py really distinguishes, and that every turn is billed to the Anthropic key.
+    defaultEffort: 'high',
+    effortLevels: ['low', 'medium', 'high'],
+    spendsCredits: true,
   },
 ];
 const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
 const BIONIC_PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
+// Effort levels this Bionic accepts for a new chat, read off its live schema by the driver on bionic-list.
+// Empty until the first list; then also offered in hello (bionic harness, effortLevels).
+let bionicEffortLevels = [];
 
 function providersOf(h) {
   if (h.backends) return Object.keys(h.backends).filter((k) => PROVIDERS.includes(k));
@@ -334,6 +342,11 @@ function publicHarness(h) {
     effort: !!h.effort,
     apiModels: Array.isArray(h.apiModels) && h.apiModels.length ? h.apiModels.map(String) : null,
     defaultModel: h.defaultModel ? String(h.defaultModel) : '',
+    defaultEffort: h.defaultEffort ? String(h.defaultEffort) : '',
+    // Effort levels the target accepts (null = the app's own list): a preset's list, or Bionic's live one.
+    effortLevels: h.id === 'bionic' ? (bionicEffortLevels.length ? [...bionicEffortLevels] : null)
+      : Array.isArray(h.effortLevels) && h.effortLevels.length ? h.effortLevels.map(String) : null,
+    spendsCredits: !!h.spendsCredits,
     images: h.mode === 'rpc' ? 'native' : 'files',
     available: !unavailableReason(h),
     reason: unavailableReason(h),
@@ -2063,7 +2076,8 @@ async function handle(c, raw) {
       case 'bionic-list': {
         const r = await bionicOneShot(['--list']);
         if (!r.ok) throw new Error(r.error);
-        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject });
+        if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
+        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels });
       }
       case 'bionic-open': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
       case 'bionic-create': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'create-in')) });

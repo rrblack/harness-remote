@@ -11,6 +11,10 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import dev.kyleporter.harnessremote.net.paidLabel
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -318,6 +322,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    val snackbar = remember { SnackbarHostState() }
+    var bionicCreating by remember { mutableStateOf(false) }
+    var bionicError by remember { mutableStateOf<String?>(null) }
+    // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
+    LaunchedEffect(error) {
+        val e = error ?: return@LaunchedEffect
+        snackbar.showSnackbar(e, withDismissAction = true, duration = SnackbarDuration.Long)
+        if (error == e) error = null
+    }
     val photos = remember { mutableStateListOf<Photo>() }
     val context = LocalContext.current
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
@@ -399,11 +412,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                                 StateChip(session?.state ?: "idle")
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    listOfNotNull(
+                                    // A paid harness (vibe) always says which Claude is being billed: "Claude opus · effort high · spends credits".
+                                    (paidLabel(harness, session?.model.orEmpty(), session?.thinking.orEmpty())?.let { listOf(it) } ?: listOfNotNull(
                                         session?.model?.ifBlank { null } ?: harness?.defaultModel?.ifBlank { null } ?: harness?.name,
                                         session?.thinking?.ifBlank { null }?.let { "effort $it" },
                                         if (session?.review == true) "reviewer" else null,
-                                    ).joinToString(" · ") + if (harness?.models != null || harness?.apiModels != null || harness?.id == "bionic") "  ▾" else "",
+                                    )).joinToString(" · ") + if (harness?.models != null || harness?.apiModels != null || harness?.id == "bionic") "  ▾" else "",
                                     color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.clickable(enabled = harness?.models != null || harness?.apiModels != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
                                 )
@@ -461,6 +475,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     }
                 }
             }
+            // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
+            // row that pushes the message box around.
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
             if (!follow) {
                 SmallFloatingActionButton(
                     onClick = { follow = true },
@@ -507,10 +524,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         try { client.answer(id, ask.askId, value, confirmed, cancelled) } catch (e: Exception) { sent.remove(ask.askId); throw e }
                     }
                 }
-            }
-
-            error?.let {
-                Text(it, color = Red, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             }
 
             if (photos.isNotEmpty()) {
@@ -607,11 +620,28 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             busy = busy,
             bionic = isBionic,
             cwd = session.cwd,
+            defaultEffort = harness.defaultEffort,
+            effortLevels = harness.effortLevels,
+            bionicEffortLevels = if (isBionic) harness.effortLevels else null,
+            bionicCreating = bionicCreating,
+            bionicError = bionicError,
             onBionicNewChat = { model, effort ->
-                act {
-                    val ns = if (model.isNotBlank()) client.bionicNewChatWithModel(id, model, effort) else client.bionicNewChatWithEffort(id, effort)
-                    showSettings = false
-                    hub.route.value = Route.Session(ns.id)
+                // Its own in-flight state (not the session's busy flag): one request at a time, and a failure
+                // is shown inside the dialog. On success the new chat opens and a snackbar says what it got.
+                if (!bionicCreating) {
+                    bionicCreating = true
+                    bionicError = null
+                    scope.launch {
+                        val r = runCatching {
+                            if (model.isNotBlank()) client.bionicNewChatWithModel(id, model, effort) else client.bionicNewChatWithEffort(id, effort)
+                        }
+                        bionicCreating = false
+                        r.onSuccess { ns ->
+                            showSettings = false
+                            hub.route.value = Route.Session(ns.id)
+                            snackbar.showSnackbar("New Bionic chat with " + listOf(model, effort).filter { it.isNotBlank() }.joinToString(" · "))
+                        }.onFailure { bionicError = it.message ?: "Bionic could not start the new chat" }
+                    }
                 }
             },
             onBionicDownload = { path ->
@@ -620,7 +650,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     shareDownloaded(context, file)
                 }
             },
-            onDismiss = { showSettings = false },
+            onDismiss = { showSettings = false; bionicError = null },
             onModel = { model, provider -> act { client.setModel(id, model, provider) } },
             onEffort = { level -> act { client.setEffort(id, level) } },
             showReviewer = harness.mode == "rpc" && !isBionic,

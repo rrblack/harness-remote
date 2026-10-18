@@ -45,6 +45,7 @@ import dev.kyleporter.harnessremote.Route
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.baseName
+import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.launch
@@ -59,6 +60,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val sessions by client.sessions.collectAsState()
     val scope = rememberCoroutineScope()
     val harnessNames = hello?.harnesses?.associate { it.id to it.name }.orEmpty()
+    val harnessById = hello?.harnesses?.associateBy { it.id }.orEmpty()
     val bionic = hello?.harnesses?.any { it.id == "bionic" && it.available } == true
 
     Scaffold(
@@ -137,8 +139,10 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                             }
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
-                                    .joinToString(" · "),
+                                // A paid harness (vibe) names the Claude being billed: "Claude opus · effort high · spends credits · folder".
+                                paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
+                                    ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
+                                        .joinToString(" · "),
                                 color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
                             if (s.preview.isNotBlank()) {

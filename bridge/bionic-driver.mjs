@@ -251,6 +251,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
       id: s.sessionId,
       name: s.userSessionName || s.sessionName || s.suggestedSessionName || 'Untitled chat',
       model: (s.modelSpecifier && s.modelSpecifier.indexedModelIdentifier) || '',
+      effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
       updatedAt: Number(s.updatedTimestamp) || 0,
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   };
@@ -1150,7 +1151,10 @@ async function oneShotWork() {
     }));
     const recent = (p) => Math.max(Number(p.lastOpenedAtMs) || 0, Number(p.lastChangedAtMs) || 0, ...(sessionsByProject[p.projectIdentifier] || []).map((s) => s.updatedAt));
     projects.sort((a, b) => recent(b) - recent(a));
-    return { projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject };
+    return {
+      projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
+      effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
+    };
   }
   if (MODE === 'create-project') {
     const [name, folder] = MARG;
