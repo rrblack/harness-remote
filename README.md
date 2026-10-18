@@ -74,7 +74,17 @@ cd android
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Or open the `android` folder in Android Studio and press Run. `./gradlew assembleRelease` produces a minified build, signed with the debug key so it installs as-is. Use your own keystore before publishing anywhere.
+Or open the `android` folder in Android Studio and press Run.
+
+Release build (minified, signed with the real release key):
+
+```bash
+cd android
+./gradlew assembleRelease
+adb install app/build/outputs/apk/release/app-release.apk
+```
+
+Release signing is configured in `android/app/build.gradle.kts` from `android/local.properties` (git-ignored), which points at `C:\Users\Kyle\Documents\Claude Projects\Remote Access App\harness-release.keystore`. **Back up that keystore and the `local.properties` password together**: every future update of the app must be signed with this same key, and if it is lost the app can only be updated after uninstalling.
 
 ## How sessions work
 
@@ -99,6 +109,7 @@ Most presets can run on either model server. You pick a model from the LM Studio
 | `claude-ollama` | `claude -p --permission-mode acceptEdits …` (+ `--continue`) | n/a | `--model <tag>`, `ANTHROPIC_BASE_URL=<ollama>` (Ollama's Anthropic-compatible API) |
 | `ollama-chat` | `ollama run <tag>` in a PTY | n/a | positional |
 | `shell` | your login shell in a PTY | n/a | n/a. **Disabled by default** |
+| `bionic` | `node bridge/bionic-driver.mjs <folder>`, one long-lived process per session that drives the Bionic app over its debug port ([Bionic](#bionic)) | Bionic's own model | n/a |
 
 Presets whose command isn't installed show up greyed out in the app, with the reason.
 
@@ -149,9 +160,44 @@ Open **http://localhost:8787** in a browser on the computer running the bridge. 
 
 Every chat is also saved as a readable Markdown file in `~/.harness-remote/transcripts` (`C:\Users\<you>\.harness-remote\transcripts` on Windows). Each file holds your messages, the agent's replies, every command with its result and the reviewer's verdict, and is updated while the session runs. Deleting a session in the app deletes its file. Set `"transcripts"` in the config to save them somewhere else, or to `false` to turn them off.
 
-### LM Studio Bionic
+### Bionic
 
-[Bionic](https://lmstudio.ai/docs/bionic) is a desktop app with no CLI, API or remote-control interface, so the bridge can't drive Bionic's own agent sessions. Its models run on the LM Studio runtime, though. Any model LM Studio's server lists (Developer → Start server, or `lms server start`) shows up in the app's **LM Studio** list and works with every harness above. If a model you downloaded in Bionic doesn't appear there, open it in LM Studio, or point LM Studio's models folder at the same location.
+The `bionic` harness drives the [LM Studio Bionic](https://lmstudio.ai/docs/bionic) desktop app from the phone, the same way the pi preset drives pi. A Harness Remote session creates a Bionic session (it shows up in the Bionic app's sidebar, so you can carry on at the desk), and from the phone you can send messages, watch Bionic's thinking, replies and tool calls stream in, answer the questions Bionic's agent asks (such as *Confirm shell command*), and stop or ⚡ interrupt a run. Bionic uses its own model and agent settings, so you don't pick a model when you create the session.
+
+**The Bionic hub: every Bionic chat on the phone, no folder picking.** When the bridge has a usable `bionic` harness, the top of the session list shows **Bionic · desktop app chats**. It opens a list of all your Bionic projects (including Bionic's built-in *No Project*) with their chats, newest first, the same list Bionic shows on the PC. From there you can:
+
+- **Open any chat.** Its full history (your messages, replies, thinking and tool calls) loads into a normal chat screen, then it follows live in both directions: a message typed in Bionic on the PC and its reply appear on the phone, and a message sent from the phone appears in Bionic. Very long chats show the most recent 600 entries.
+- **Start a new chat** in any project (*New chat* next to the project's name).
+- **Create a new project** (*New project*: a name plus a working folder, picked with the same folder browser as New session). The project is created in Bionic itself and **appears in Bionic's own project list on the PC** right away. Bionic's rules apply: the folder must exist and can't be inside LM Studio's own folder (`~/.lmstudio`); Bionic's error is shown as is.
+
+Deleting a hub chat on the phone only closes it on the phone: the chat itself stays in Bionic on your PC.
+
+**Bionic must be running with its debug port open.** Bionic has no API or CLI. The bridge's driver (`bridge/bionic-driver.mjs`) connects to the Bionic window through Electron's debug port on `127.0.0.1:9222` and uses the same internal session connection as Bionic's own UI. Without the port, the session tells you to start Bionic with it.
+
+1. Quit Bionic completely, including the tray icon. While Bionic runs, starting it again only brings the open window forward and can't add the port.
+2. Start it with the flag. On Windows:
+
+   ```bat
+   "%LOCALAPPDATA%\Programs\Bionic\Bionic.exe" --remote-debugging-port=9222
+   ```
+
+   To always start it this way, add ` --remote-debugging-port=9222` to the end of the *Target* field of your Bionic shortcut. The `bionic-start` protocol message does the same from a client: it launches Bionic with the flag (only if it isn't already running) and checks the port. Set `"bionic": { "path": "...", "port": 9222 }` in the config, or `BIONIC_PATH` / `BIONIC_CDP_PORT`, if Bionic is installed somewhere else.
+3. On the phone, open the Bionic hub at the top of the session list (above). The classic way still works too: create a session with the **Bionic** harness, using the project's `workspace` folder as the folder: `C:\Users\<you>\.lmstudio\apps\bionic\projects\<project id>\workspace`. Sessions must be inside a Bionic project. Open the folder in Bionic first if it isn't one yet.
+
+Notes:
+
+- **Questions:** Bionic's questions arrive as approval cards with Bionic's own choices. If you turned off "Ask before commands and edits" for the session, Bionic's permission requests are allowed once automatically. Everything else, including shell-command confirmations, still asks. Change Bionic's shell mode in the Bionic app if you want fewer prompts.
+- **Messages sent while Bionic works** go into Bionic's queue as steering messages. ⚡ Send now stops the current run first.
+- **Not supported yet:** photos (only the text is sent), the model and effort pickers, file downloads, side chats, and renaming or moving chats.
+- **Projects can't be deleted from the phone.** Bionic only deletes projects from its own window (its delete action needs the window that asked for it), so remove a project in the Bionic app on the PC.
+- **Chat titles:** Bionic renames a chat after its first message. The phone keeps the title it had when you opened or started the chat (*New Bionic chat* for new ones); rename it on the phone if you like. The hub list always shows Bionic's current names.
+- The driver needs Node.js 22 or newer (it uses the built-in WebSocket). The bridge itself still runs on Node 18.
+- A restarted bridge reconnects each phone session to the same Bionic session (the mapping is kept in `~/.harness-remote/bionic-sessions.json`).
+- **Bionic updates can break this.** The integration relies on Bionic internals, not a public API. The driver finds what it needs by name rather than by position, and checks every request against Bionic's own schemas, so many updates keep working. If an update changes the internals too much, the session says the integration needs to be re-verified for that Bionic version, and retries every 30 s. Run `node bridge/bionic-e2e.mjs` (folder sessions) and `node bridge/bionic-app-e2e.mjs` (the hub: list, open with history, new project, new chat) with Bionic open (debug port on) to check a new version. Each prints `E2E PASS` or the reason for the failure. The hub test keeps a project named *Harness Remote E2E* in Bionic for its runs and deletes the test chat it creates.
+- The driver also has command-line modes, handy for checking things by hand: `node bridge/bionic-driver.mjs --list`, `--attach <projectId> <chatId>`, `--create-in <projectId>`, `--create-project <name> <folder>` and `--delete-session <projectId> <chatId>`.
+- Anything that can reach port 9222 on the computer can control Bionic. The debug port only listens on `127.0.0.1`, so don't forward it or expose it on the network.
+
+Bionic's models run on the LM Studio runtime, so you can also use them with every other harness. Any model LM Studio's server lists (Developer → Start server, or `lms server start`) shows up in the app's **LM Studio** list. If a model you downloaded in Bionic doesn't appear there, open it in LM Studio, or point LM Studio's models folder at the same location.
 
 ## Configuration
 
@@ -249,6 +295,11 @@ JSON over a WebSocket at `/ws` (`Authorization: Bearer <token>`). Requests carry
 | `hello` | `{t:"hello", host, version, roots, harnesses[], sessions[]}` (also sent on connect) |
 | `models` | `{t:"models", lmstudio[], ollama[], errors{}, lms}` |
 | `lms-start` | runs `lms server start`, then replies like `models` |
+| `bionic-start` | launches Bionic with `--remote-debugging-port=9222` if needed and checks the port: `{t:"ok", output}` or `{t:"error", error}` |
+| `bionic-list` | `{t:"bionic-list", projects[{id, name}], sessionsByProject{<projectId>: [{id, name, model, updatedAt}]}}` |
+| `bionic-open {project, session, title?}` | opens an existing Bionic chat as a session (history, then live): `{t:"created", session}` |
+| `bionic-create {project}` | starts a new chat in a Bionic project: `{t:"created", session}` |
+| `bionic-new-project {name, folder}` | creates a Bionic project: `{t:"bionic-project", project{id, name}}` |
 | `ls {path}` | `{t:"ls", path, parent, dirs[], git}` |
 | `create {harness, cwd, model, provider, title, permissions: "ask"\|"auto", review}` | `{t:"created", session}` |
 | `subscribe {id, after}` | `{t:"history", events[]}`, then live `{t:"event", id, ev}` |

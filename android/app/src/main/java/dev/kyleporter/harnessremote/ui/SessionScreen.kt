@@ -615,7 +615,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onDismissRequest = { confirmDelete = false },
             containerColor = Surface,
             title = { Text("Delete session?") },
-            text = { Text("Stops the process if it is running and removes the transcript from the bridge. Files the agent changed stay as they are.") },
+            text = {
+                Text(
+                    if (harness?.id == "bionic") "Close this chat from the phone? The chat itself stays in Bionic on your PC."
+                    else "Stops the process if it is running and removes the transcript from the bridge. Files the agent changed stay as they are.",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
