@@ -137,7 +137,9 @@ fun providerLabel(provider: String): String = when (provider) {
     else -> provider
 }
 
-data class DirListing(val path: String, val parent: String?, val dirs: List<String>, val git: Boolean, val drives: List<String> = emptyList())
+data class DirFile(val name: String, val size: Long)
+
+data class DirListing(val path: String, val parent: String?, val dirs: List<String>, val git: Boolean, val drives: List<String> = emptyList(), val files: List<DirFile> = emptyList())
 
 fun baseName(path: String): String =
     path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
@@ -279,6 +281,7 @@ fun parseListing(o: JSONObject) = DirListing(
     dirs = o.optJSONArray("dirs").strings(),
     git = o.optBoolean("git"),
     drives = o.optJSONArray("drives").strings(),
+    files = o.optJSONArray("files").mapObjects { DirFile(it.str("name"), it.optLong("size")) },
 )
 
 /** A project in the Bionic desktop app, and one of its chats (from bionic-list). */

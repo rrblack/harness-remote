@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -49,7 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.Route
+import dev.kyleporter.harnessremote.net.BionicChat
 import dev.kyleporter.harnessremote.net.BionicCatalog
+import dev.kyleporter.harnessremote.net.BionicProject
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.SessionSummary
@@ -70,6 +73,9 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
     var busy by remember { mutableStateOf<String?>(null) }
     var newProject by remember { mutableStateOf(false) }
     var again by remember { mutableStateOf(false) }
+    var menuChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var renameChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var moveChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
 
     // A refresh asked for while one is running (e.g. right after creating a project) runs once more after it.
     fun refresh() {
@@ -95,6 +101,19 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
             runCatching { block() }
                 .onSuccess { hub.route.value = Route.Session(it.id) }
                 .onFailure { error = it.message ?: "Could not open the chat" }
+            busy = null
+        }
+    }
+
+    // Rename and move act on the chat inside Bionic; when done the hub list refreshes.
+    fun act(label: String, block: suspend () -> Unit) {
+        if (busy != null) return
+        scope.launch {
+            busy = label
+            error = null
+            runCatching { block() }
+                .onSuccess { refresh() }
+                .onFailure { error = it.message ?: "Bionic did not do that" }
             busy = null
         }
     }
@@ -154,21 +173,26 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
                         if (chats.isEmpty()) item(key = "none:${p.id}") { Text("No chats yet", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp)) }
                         items(chats, key = { "c:${p.id}:${it.id}" }) { chat ->
                             Card(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp).clickable(enabled = busy == null) {
-                                    open("Opening ${chat.name}…") { client.bionicOpen(p.id, chat.id, chat.name) }
-                                },
+                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
                                 colors = CardDefaults.cardColors(containerColor = Surface),
                             ) {
-                                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                                    Text(chat.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        listOfNotNull(
-                                            chat.model.ifBlank { null },
-                                            if (chat.updatedAt > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(chat.updatedAt)) else null,
-                                        ).joinToString(" · "),
-                                        color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    )
+                                Row(Modifier.fillMaxWidth().clickable(enabled = busy == null) {
+                                    open("Opening ${chat.name}…") { client.bionicOpen(p.id, chat.id, chat.name) }
+                                }, verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp).weight(1f)) {
+                                        Text(chat.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            listOfNotNull(
+                                                chat.model.ifBlank { null },
+                                                if (chat.updatedAt > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(chat.updatedAt)) else null,
+                                            ).joinToString(" · "),
+                                            color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    IconButton(onClick = { menuChat = p to chat }, enabled = busy == null) {
+                                        Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                                    }
                                 }
                             }
                         }
@@ -184,6 +208,104 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
             refresh()
         })
     }
+
+    // Chat options: rename, move, side chat. All act inside Bionic; the hub list follows.
+    menuChat?.let { (p, chat) ->
+        AlertDialog(
+            onDismissRequest = { menuChat = null },
+            containerColor = Surface,
+            title = { Text(chat.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = { Text("What do you want to do with this chat?", color = Gray, fontSize = 13.sp) },
+            confirmButton = {},
+            dismissButton = {
+                Column {
+                    TextButton(onClick = { menuChat = null; renameChat = p to chat }) { Text("Rename") }
+                    if (catalog?.projects.orEmpty().size > 1) {
+                        TextButton(onClick = { menuChat = null; moveChat = p to chat }) { Text("Move to another project") }
+                    }
+                    TextButton(onClick = {
+                        menuChat = null
+                        open("Starting a side chat…") { client.bionicSideChatIn(p.id, chat.id) }
+                    }) { Text("New side chat") }
+                    TextButton(onClick = { menuChat = null }) { Text("Cancel", color = Gray) }
+                }
+            },
+        )
+    }
+
+    renameChat?.let { (p, chat) ->
+        var name by remember(chat.id) { mutableStateOf(chat.name) }
+        AlertDialog(
+            onDismissRequest = { if (busy == null) renameChat = null },
+            containerColor = Surface,
+            title = { Text("Rename chat") },
+            text = {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it.take(120) }, label = { Text("Name") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = busy == null && name.isNotBlank(),
+                    onClick = {
+                        renameChat = null
+                        act("Renaming in Bionic…") { client.bionicRenameChat(p.id, chat.id, name.trim()) }
+                    },
+                ) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renameChat = null }, enabled = busy == null) { Text("Cancel") } },
+        )
+    }
+
+    moveChat?.let { (p, chat) ->
+        MoveChatDialog(
+            projects = catalog?.projects.orEmpty(),
+            currentProject = p,
+            chatName = chat.name,
+            busy = busy != null,
+            onMove = { dest -> moveChat = null; act("Moving to ${dest.name}…") { client.bionicMoveChat(p.id, chat.id, dest.id) } },
+            onDismiss = { if (busy == null) moveChat = null },
+        )
+    }
+}
+
+/** Pick the destination project for a Bionic chat move. Bionic re-IDs the chat on a cross-project move. */
+@Composable
+private fun MoveChatDialog(
+    projects: List<BionicProject>,
+    currentProject: BionicProject,
+    chatName: String,
+    busy: Boolean,
+    onMove: (dest: BionicProject) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val others = projects.filter { it.id != currentProject.id }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {},
+        containerColor = Surface,
+        title = { Text("Move \u201c${chatName}\u201d to…") },
+        text = {
+            Column {
+                if (others.isEmpty()) {
+                    Text("There is no other project to move it to.", color = Gray, fontSize = 13.sp)
+                } else {
+                    others.forEach { dest ->
+                        Text(
+                            dest.name,
+                            Modifier.fillMaxWidth().clickable(enabled = !busy) { onMove(dest) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        )
+                        HorizontalDivider(color = SurfaceHigh)
+                    }
+                }
+                Text("Moving re-IDs the chat in Bionic. The conversation itself is unchanged.", color = Gray, fontSize = 11.sp)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
+    )
 }
 
 /** Name + working folder for a new Bionic project. The folder is browsed with the bridge's folder listing. */

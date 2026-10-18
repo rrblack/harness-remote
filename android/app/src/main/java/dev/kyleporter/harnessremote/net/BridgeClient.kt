@@ -369,6 +369,59 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
         synced.remove(id)
     }
 
+    // ---------------------------------------------------------------- Bionic chats
+    // The *Chat variants act from the Bionic hub, where a chat is just a project + chat id and is
+    // not a bridge session yet. The bridge resolves it in Bionic and acts there.
+
+    suspend fun bionicRename(id: String, name: String) {
+        request("bionic-rename", timeoutMs = 45_000) { put("id", id); put("name", name) }
+    }
+
+    suspend fun bionicRenameChat(project: String, session: String, name: String) {
+        request("bionic-rename", timeoutMs = 45_000) { put("project", project); put("session", session); put("name", name) }
+    }
+
+    /** Open-session callers name the destination `project` (legacy); hub callers name it `toProject`. */
+    suspend fun bionicMove(id: String, toProject: String) {
+        request("bionic-move", timeoutMs = 45_000) { put("id", id); put("project", toProject) }
+    }
+
+    suspend fun bionicMoveChat(project: String, session: String, toProject: String) {
+        request("bionic-move", timeoutMs = 45_000) { put("project", project); put("session", session); put("toProject", toProject) }
+    }
+
+    suspend fun bionicSideChat(id: String, entry: String = ""): SessionSummary =
+        adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("id", id); if (entry.isNotBlank()) put("entry", entry) })
+
+    suspend fun bionicSideChatIn(project: String, session: String): SessionSummary =
+        adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("project", project); put("session", session) })
+
+    /** Bionic cannot change an existing chat's model or effort, so these start a new chat in the same project. */
+    suspend fun bionicNewChatWithModel(id: String, model: String, effort: String = ""): SessionSummary =
+        adopt(request("bionic-set-model", timeoutMs = 45_000) {
+            put("id", id); put("model", model)
+            if (effort.isNotBlank()) put("effort", effort)
+        })
+
+    suspend fun bionicNewChatWithEffort(id: String, level: String): SessionSummary =
+        adopt(request("bionic-set-effort", timeoutMs = 45_000) { put("id", id); put("level", level) })
+
+    /** Streams one file from the computer to the app cache. The bridge checks the token and confines the path to its roots. */
+    suspend fun downloadFile(path: String, dest: java.io.File): java.io.File = withContext(Dispatchers.IO) {
+        val url = server.baseUrl.trimEnd('/') + "/file?path=" + java.net.URLEncoder.encode(path, "UTF-8")
+        val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()
+                throw BridgeException(msg ?: "The bridge refused the download (HTTP ${res.code})")
+            }
+            val body = res.body ?: throw BridgeException("The bridge sent no data")
+            dest.parentFile?.mkdirs()
+            body.byteStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
+            dest
+        }
+    }
+
     companion object {
         suspend fun pair(http: OkHttpClient, baseUrl: String, code: String, device: String): Pair<String, String> =
             withContext(Dispatchers.IO) {

@@ -119,6 +119,8 @@ function localUrl(value, defaultPort) {
 const LMSTUDIO = 'lmstudio';
 const OLLAMA = 'ollama';
 const PROVIDERS = [LMSTUDIO, OLLAMA];
+// Kyle's Claude API harness. Override with VIBE_SCRIPT if it moves.
+const VIBE_SCRIPT = process.env.VIBE_SCRIPT || 'C:\\Users\\Kyle\\Documents\\Claude Projects\\Coding Harness\\claude_cli.py';
 
 const PRESETS = [
   {
@@ -230,6 +232,18 @@ const PRESETS = [
     command: 'node',
     // bionic-driver.mjs speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
     args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs'), '{cwd}'],
+  },
+  {
+    id: 'vibe',
+    name: 'Vibe (Claude API)',
+    description: 'Kyle\'s Claude API harness (claude_cli.py): opus 5.5, high effort, tools and subagents, prompt caching. Spends Claude credits with your Anthropic key. Uses "py" on PATH.',
+    mode: 'rpc',
+    command: 'py',
+    // claude_cli.py --rpc speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
+    // effort: true lets the phone's effort picker work (bridge routes set-effort -> set_thinking_level).
+    // Not requiresModel: it is a Claude API model, not a local one, so the app hides the local picker.
+    args: [VIBE_SCRIPT, '--rpc', '-d', '{cwd}', '--session-id', 'harness-remote-{session}', '-m', 'opus', '-e', 'high', '-t', '65536'],
+    effort: true,
   },
 ];
 const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
@@ -412,15 +426,23 @@ function listDir(p) {
     if (e.code === 'EACCES' || e.code === 'EPERM') throw new Error(`${IS_WIN ? 'Windows' : 'The system'} won't let the bridge open ${dir} (access denied)`);
     throw e;
   }
-  const entries = list
-    .filter((e) => !e.name.startsWith('.') && !(IS_WIN && (e.name.startsWith('$') || e.name === 'System Volume Information')))
+  const clean = list
+    .filter((e) => !e.name.startsWith('.') && !(IS_WIN && (e.name.startsWith('$') || e.name === 'System Volume Information')));
+  const dirs = clean
     .filter((e) => e.isDirectory() || (e.isSymbolicLink() && safeIsDir(path.join(dir, e.name))))
     .map((e) => e.name)
     .sort((a, b) => a.localeCompare(b))
     .slice(0, 500);
+  // Files, for the phone's download browser. Same root confinement as dirs: only names inside a
+  // directory insideRoots() already accepted.
+  const files = clean
+    .filter((e) => e.isFile())
+    .map((e) => { let size = 0; try { size = fs.statSync(path.join(dir, e.name)).size; } catch {} return { name: e.name, size }; })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 500);
   const isRoot = realRoots().some((r) => samePath(r) === samePath(dir));
   const roots = realRoots();
-  return { path: dir, parent: isRoot ? null : path.dirname(dir), dirs: entries, git: fs.existsSync(path.join(dir, '.git')), drives: roots.length > 1 ? roots : [] };
+  return { path: dir, parent: isRoot ? null : path.dirname(dir), dirs, files, git: fs.existsSync(path.join(dir, '.git')), drives: roots.length > 1 ? roots : [] };
 }
 
 function safeIsDir(p) {
@@ -1332,6 +1354,10 @@ function startProcess(s, harness, prompt) {
     env.BIONIC_ATTACH_PROJECT = s.bionicProject;
     if (s.bionicSession) env.BIONIC_ATTACH_SESSION = s.bionicSession;
     if (s.bionicReplayed) env.BIONIC_NO_REPLAY = '1'; // the history is already in this transcript
+    if (s.bionicMode === 'create-in') { // a new chat can carry a model + effort; an existing one cannot change them
+      if (s.bionicModel) env.BIONIC_NEW_MODEL = s.bionicModel;
+      if (s.bionicEffort) env.BIONIC_NEW_EFFORT = s.bionicEffort;
+    }
   }
   if (h.pty) env.TERM = env.TERM && env.TERM !== 'dumb' ? env.TERM : 'xterm-256color';
 
@@ -1441,6 +1467,48 @@ function bionicHarness() {
   return h;
 }
 
+// A bionic-create session gets its Bionic chat id from the driver's map (keyed by the control file);
+// a bionic-open (attach) session has it directly. Resolve either way.
+function resolveBionicSession(s) {
+  if (s.bionicSession) return { project: s.bionicProject, sessionId: s.bionicSession };
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+    const v = map[`control-${s.id}.json`];
+    if (v && v.sessionId) return { project: v.project || s.bionicProject, sessionId: v.sessionId };
+  } catch {}
+  return null;
+}
+
+// Rename / move / side-chat work either from an open bridge session (msg.id) or straight from the
+// Bionic hub, where the chat is not a bridge session yet (msg.project + msg.session).
+function bionicTarget(msg, need) {
+  if (msg.id) {
+    const s = need(msg.id);
+    if (s.harness !== 'bionic') throw new Error('This is not a Bionic chat');
+    const b = resolveBionicSession(s);
+    if (!b) throw new Error('The Bionic chat for this session has not been created yet');
+    return { s, project: b.project, sessionId: b.sessionId };
+  }
+  const project = String(msg.project ?? '').trim();
+  const sessionId = String(msg.session ?? '').trim();
+  if (!project || !sessionId) throw new Error('Pick a Bionic chat first');
+  return { s: null, project, sessionId };
+}
+
+// Point this bridge session's driver map at a Bionic chat (same file the driver writes on attach).
+// Needed when Bionic changes the id behind our back (a cross-project move re-IDs the chat).
+function setBionicSessionInMap(sessionId, project, bionicId) {
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+    map[`control-${sessionId}.json`] = { project, sessionId: bionicId, at: Date.now() };
+    const tmp = `${mapFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.renameSync(tmp, mapFile);
+  } catch (e) { warn(`could not update the Bionic session map: ${e.message}`); }
+}
+
 // Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
 function bionicOneShot(args, timeoutMs = 30000) {
   const h = bionicHarness();
@@ -1494,6 +1562,8 @@ function createBionicSession(c, msg, mode) {
     title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
     createdAt: now, updatedAt: now,
     bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
+    bionicModel: mode === 'create-in' && typeof msg.model === 'string' ? msg.model.trim() : '',
+    bionicEffort: mode === 'create-in' && typeof msg.effort === 'string' ? msg.effort.trim() : '',
   };
   sessions.set(id, s);
   pushEvent(s, { kind: 'status', text: mode === 'attach' ? 'Attached to a Bionic chat' : 'New Bionic chat' });
@@ -1986,6 +2056,79 @@ async function handle(c, raw) {
         if (!r.ok) throw new Error(r.error);
         return reply({ t: 'bionic-project', project: r.project });
       }
+      case 'bionic-rename': {
+        const t = bionicTarget(msg, need);
+        const name = String(msg.name ?? '').trim();
+        if (!name) throw new Error('The chat needs a name');
+        if (/\x00-\x1f/.test(name) || name.length > 120) throw new Error('The name is invalid or too long (120 characters max)');
+        const r = await bionicOneShot(['--rename', t.project, t.sessionId, name]);
+        if (!r.ok) throw new Error(r.error);
+        if (t.s) {
+          t.s.title = name;
+          t.s.bionicSession = t.sessionId;
+          pushEvent(t.s, { kind: 'status', text: `Renamed to "${name}" in Bionic` });
+          broadcastSessions();
+          return reply({ t: 'ok', session: summary(t.s) });
+        }
+        return reply({ t: 'ok' });
+      }
+      case 'bionic-move': {
+        const t = bionicTarget(msg, need);
+        // Open-session callers pass the destination as `project` (legacy); hub callers pass `toProject`
+        // because `project` names the chat's current project there.
+        const dest = t.s ? String(msg.project ?? '').trim() : String(msg.toProject ?? '').trim();
+        if (!dest) throw new Error('Pick a destination project');
+        if (dest === t.project) throw new Error('That chat is already in that project');
+        const r = await bionicOneShot(['--move', t.project, t.sessionId, dest]);
+        if (!r.ok) throw new Error(r.error);
+        // Bionic re-IDs the chat on a cross-project move; the old id is dead. Re-adopt the new one
+        // everywhere, then restart the attached driver (it still holds the old id in memory).
+        const newId = (r.session && r.session.id) || t.sessionId;
+        if (t.s) {
+          t.s.bionicProject = dest;
+          t.s.bionicSession = newId;
+          t.s.bionicMode = 'attach'; // respawn attaches to the chat by id instead of creating
+          t.s.bionicReplayed = true; // the transcript already has the history; do not replay it again
+          setBionicSessionInMap(t.s.id, dest, newId);
+          const p = procs.get(t.s.id);
+          if (p) { quietKill(p); startProcess(t.s, harnessList().find((x) => x.id === 'bionic'), null); }
+          pushEvent(t.s, { kind: 'status', text: 'Moved to another Bionic project' });
+          broadcastSessions();
+          return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
+        }
+        return reply({ t: 'ok', bionicSession: newId });
+      }
+      case 'bionic-side-chat': {
+        const t = bionicTarget(msg, need);
+        const entry = String(msg.entry ?? '').trim();
+        const r = await bionicOneShot(['--side-chat', t.project, t.sessionId, ...(entry ? [entry] : [])]);
+        if (!r.ok) throw new Error(r.error);
+        const side = r.sideChat;
+        if (!side || !side.id) throw new Error('Bionic did not create the side chat');
+        // Adopt the new Bionic chat as its own bridge session (attach mode), then the normal screen takes over.
+        const ns = createBionicSession(c, { project: t.project, session: side.id, title: 'Side chat' }, 'attach');
+        return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'bionic-set-model': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const model = String(msg.model ?? '').trim();
+        if (!model) throw new Error('Pick a model');
+        if (/[\x00-\x1f]/.test(model) || model.length > 200) throw new Error('The model id is invalid or too long');
+        const effort = typeof msg.effort === 'string' ? msg.effort.trim() : '';
+        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's model in place, so a new chat is starting with ${model}` });
+        const ns = createBionicSession(c, { project: s.bionicProject, model, ...(effort ? { effort } : {}) }, 'create-in');
+        return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'bionic-set-effort': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const level = String(msg.level ?? '').trim();
+        if (!level) throw new Error('Pick an effort level');
+        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's effort in place, so a new chat is starting with ${level} effort` });
+        const ns = createBionicSession(c, { project: s.bionicProject, effort: level }, 'create-in');
+        return reply({ t: 'created', session: summary(ns) });
+      }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
         const s = createSession(msg);
@@ -2110,6 +2253,33 @@ async function onRequest(req, res) {
     pairing.failures++;
     await new Promise((r) => setTimeout(r, 750));
     return json(res, 401, { error: 'Wrong pairing code' });
+  }
+  if (req.method === 'GET' && url.pathname === '/file') {
+    // Streams a single file from the computer to the phone. Token-checked (Bearer or ?token=) and
+    // confined to the bridge's roots, the same way the folder browser is. Paths escape and symlinks
+    // are resolved by insideRoots() before the file is read.
+    const token = (req.headers.authorization || '').startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
+    if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
+    const want = String(url.searchParams.get('path') || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
+    if (!want) return json(res, 400, { error: 'Missing ?path=' });
+    const real = insideRoots(path.resolve(want));
+    if (!real) return json(res, 403, { error: 'That file is outside the folders this bridge allows' });
+    let st;
+    try { st = fs.statSync(real); } catch { return json(res, 404, { error: 'No such file' }); }
+    if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
+    if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
+    const ext = path.extname(real).toLowerCase();
+    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip' };
+    const safeName = path.basename(real).replace(/["\\\r\n]/g, '_');
+    res.writeHead(200, {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'content-length': st.size,
+      'content-disposition': `attachment; filename="${safeName}"`,
+      'cache-control': 'no-store',
+    });
+    const stream = fs.createReadStream(real);
+    stream.on('error', () => { try { res.destroy(); } catch {} });
+    return stream.pipe(res);
   }
   json(res, 404, { error: 'Not found' });
 }
