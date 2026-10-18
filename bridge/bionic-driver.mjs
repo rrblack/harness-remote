@@ -7,6 +7,10 @@
 //   node bionic-driver.mjs --list                                    one-shot: all projects and their chats
 //   node bionic-driver.mjs --create-project <name> <folder>          one-shot: new Bionic project
 //   node bionic-driver.mjs --delete-session <projectId> <sessionId>  one-shot: delete a chat in Bionic
+//   node bionic-driver.mjs --rename <projectId> <sessionId> <name>   one-shot: rename a chat
+//   node bionic-driver.mjs --move <projectId> <sessionId> <destId>   one-shot: move a chat to another project
+//   node bionic-driver.mjs --side-chat <projectId> <sessionId> [entryId]  one-shot: branch a side chat
+//   node bionic-driver.mjs --parts <projectId> <sessionId>               one-shot: message roles + part types
 //
 // One-shots print a single {"type":"result","ok":...} record and exit 0 (ok) or 1 (error).
 //
@@ -41,11 +45,13 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto';
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session'];
+const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
-const ONE_SHOT = ['list', 'create-project', 'delete-session'].includes(MODE);
+const ONE_SHOT = ['list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
+// One-shots that act on a session need the project for their scope.
+const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
 const CWD = path.resolve(MODE === 'folder' ? (ARGS[0] || process.cwd()) : process.cwd());
 const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : 'Harness Remote chat';
 const HISTORY_CAP = 600;
@@ -480,12 +486,18 @@ async function openSession() {
     bionic.restored = true;
     return;
   }
+  // A new Bionic chat can carry a model + effort (the existing session can't change them later).
+  const request = { sessionName: SESSION_NAME };
+  const newModel = String(process.env.BIONIC_NEW_MODEL || '').trim();
+  const newEffort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
+  if (newModel) request.modelSpecifier = { type: 'indexed', indexedModelIdentifier: newModel };
+  if (newEffort) request.inferenceConfig = { reasoningLevel: newEffort };
   let r;
   try {
-    r = await agent('rpc', 'createSession', { ...scope(), request: { sessionName: SESSION_NAME } });
+    r = await agent('rpc', 'createSession', { ...scope(), request });
   } catch (e) {
     if (MODE !== 'create-in' || !/does not match this Bionic version/.test(e.message)) throw e;
-    r = await agent('rpc', 'createSession', { ...scope(), request: {} }); // this Bionic names chats itself
+    r = await agent('rpc', 'createSession', { ...scope(), request: { sessionName: SESSION_NAME } }); // this Bionic names chats itself
   }
   bionic.sessionId = r.sessionId;
   bionic.restored = false;
@@ -958,8 +970,8 @@ const queue = (fn) => { chain = chain.then(fn).catch((e) => warn(`unexpected: ${
 
 async function sendPrompt(msg) {
   const text = String(msg.message ?? '');
-  if (msg.images && msg.images.length) fail('images', 'Images are not supported in Bionic mode yet; only the text was sent.');
-  if (!text.trim()) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
+  const images = (Array.isArray(msg.images) ? msg.images : []).filter((i) => i && typeof i.data === 'string' && i.data.length);
+  if (!text.trim() && !images.length) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
   const ok = await ensureAttached();
   if (!ok) {
     out({ type: 'response', success: false, command: 'prompt', error: lastAttachError || 'Bionic is not connected' });
@@ -967,6 +979,12 @@ async function sendPrompt(msg) {
     return;
   }
   if (run.active) {
+    if (images.length) {
+      // A queued steering message is text only, so a photo can't ride along: stop the run and send it as its own turn.
+      afterSettle = { message: text, images };
+      onAbort();
+      return;
+    }
     // Busy: hand it to Bionic's own queue as a steering message (delivered at the next step).
     try {
       const draft = doc(text);
@@ -986,15 +1004,34 @@ async function sendPrompt(msg) {
     out({ type: 'agent_settled' });
     return;
   }
+  // Attach the photos before the run starts, so a failure is visible and the model actually sees them.
+  // importImageFromBase64 returns the image descriptor; the message image part is it plus type:'image'.
+  const imageParts = [];
+  if (images.length) {
+    try {
+      for (const img of images) {
+        const r = await agent('rpc', 'importImageFromBase64', { ...scope(), base64: img.data, ...(img.fileName ? { fileName: String(img.fileName) } : {}) });
+        imageParts.push({ type: 'image', ...(r && typeof r === 'object' ? r : {}) });
+      }
+    } catch (e) {
+      out({ type: 'response', success: false, command: 'prompt', error: `Could not attach the photo to Bionic: ${e.message}` });
+      out({ type: 'agent_settled' });
+      return;
+    }
+  }
   startRun();
-  appendAndRun(text, true);
+  appendAndRun(text, imageParts, true);
 }
 
 // appendUserMessageAndRunUntilWaiting resolves when Bionic is waiting again; the run state stream
 // usually reports idle first, this is the backstop.
-function appendAndRun(text, mayRecreate) {
+function appendAndRun(text, imageParts, mayRecreate) {
   const g = run.gen;
-  const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts: [{ type: 'text', text }] } };
+  const parts = [];
+  if (text) parts.push({ type: 'text', text });
+  if (imageParts && imageParts.length) parts.push(...imageParts);
+  if (!parts.length) parts.push({ type: 'text', text: '' });
+  const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts } };
   rememberOwn(text);
   agent('rpc', 'appendUserMessageAndRunUntilWaiting', params).then(() => {
     if (g !== run.gen) return;
@@ -1009,7 +1046,7 @@ function appendAndRun(text, mayRecreate) {
       debug(`restored session failed (${e.message}); creating a new one`);
       bionic.sessionId = null;
       saveMapping(null);
-      try { await ensureSession(); return appendAndRun(text, false); } catch (e2) { e = e2; }
+      try { await ensureSession(); return appendAndRun(text, imageParts, false); } catch (e2) { e = e2; }
     }
     if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
     settle(run.interrupting);
@@ -1091,10 +1128,49 @@ async function oneShotWork() {
     const r = await agent('projectRpc', 'createProject', { name: String(name).trim(), projectWorkingDirectoryPath: path.resolve(folder) });
     return { project: { id: r.projectIdentifier, name: r.projectName } };
   }
-  const [projectIdentifier, sessionId] = MARG; // delete-session
-  if (!projectIdentifier || !sessionId) throw new Error('Usage: --delete-session <projectId> <sessionId>');
-  await agent('rpc', 'deleteSession', { device, projectIdentifier, sessionId });
-  return {};
+  const [projectIdentifier, sessionId, extra] = MARG;
+  if (MODE === 'delete-session') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --delete-session <projectId> <sessionId>');
+    await agent('rpc', 'deleteSession', { device, projectIdentifier, sessionId });
+    return {};
+  }
+  if (MODE === 'rename') {
+    if (!projectIdentifier || !sessionId || !String(extra || '').trim()) throw new Error('Usage: --rename <projectId> <sessionId> <name>');
+    const name = String(extra).trim();
+    const r = await agent('rpc', 'renameSession', { device, projectIdentifier, sessionId, sessionName: name });
+    return { session: { id: (r && r.sessionId) || sessionId, name } };
+  }
+  if (MODE === 'move') {
+    if (!projectIdentifier || !sessionId || !String(extra || '').trim()) throw new Error('Usage: --move <projectId> <sessionId> <destinationProjectId>');
+    const dest = String(extra).trim();
+    const r = await agent('rpc', 'moveSessionToProject', { device, projectIdentifier, sessionId, destinationProjectIdentifier: dest });
+    // Bionic re-IDs a chat when it moves across projects; the reply carries the new id (verified live).
+    const newId = (r && r.sessionId) || sessionId;
+    return { session: { id: newId, project: dest }, moved: r || null };
+  }
+  if (MODE === 'parts') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --parts <projectId> <sessionId>');
+    const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, 100);
+    const messages = (page.entries || []).filter((e) => e.type === 'message' && e.message && !e.hidden);
+    return {
+      messages: messages.map((e) => ({ role: e.message.role, parts: (e.message.parts || []).map((p) => p && p.type).filter(Boolean) })),
+    };
+  }
+  if (MODE === 'side-chat') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --side-chat <projectId> <sessionId> [entryId]');
+    const sc = { device, projectIdentifier };
+    let entryId = String(extra || '').trim();
+    if (!entryId) {
+      // Branch from the latest forkPoint (Bionic only allows a side chat after a completed assistant turn).
+      const page = await agent('entriesPage', sc, sessionId, null, 200);
+      const forks = (page.entries || []).filter((e) => e && e.type === 'forkPoint');
+      entryId = forks.length ? String(forks[forks.length - 1].id) : '';
+    }
+    if (!entryId) throw new Error('This chat has no completed assistant turn yet. Send a message first, or create the side chat in the Bionic app.');
+    const r = await agent('rpc', 'createSideChat', { device, projectIdentifier, sessionId, chatEntryId: entryId });
+    return { sideChat: { id: (r && r.sessionId) || '', parentSessionId: sessionId, entryId } };
+  }
+  throw new Error(`Unknown one-shot mode: ${MODE}`);
 }
 
 async function runOneShot() {

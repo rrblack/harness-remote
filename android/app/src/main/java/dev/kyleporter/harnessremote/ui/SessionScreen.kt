@@ -119,6 +119,7 @@ import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.BridgeEvent
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.Outgoing
+import dev.kyleporter.harnessremote.net.baseName
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -402,9 +403,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                                         session?.model?.ifBlank { null } ?: harness?.name,
                                         session?.thinking?.ifBlank { null }?.let { "effort $it" },
                                         if (session?.review == true) "reviewer" else null,
-                                    ).joinToString(" · ") + if (harness?.models != null) "  ▾" else "",
+                                    ).joinToString(" · ") + if (harness?.models != null || harness?.id == "bionic") "  ▾" else "",
                                     color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.effort == true) { showSettings = true },
+                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
                                 )
                             }
                         }
@@ -592,18 +593,34 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
 
     if (showSettings && session != null && harness != null) {
+        val isBionic = harness.id == "bionic"
         SessionSettingsDialog(
             client = client,
             harnessModels = harness.models.orEmpty(),
-            showEffort = harness.effort,
+            showEffort = harness.effort && !isBionic,
             currentModel = session.model,
             currentProvider = session.provider,
             currentEffort = session.thinking,
             busy = busy,
+            bionic = isBionic,
+            cwd = session.cwd,
+            onBionicNewChat = { model, effort ->
+                act {
+                    val ns = if (model.isNotBlank()) client.bionicNewChatWithModel(id, model, effort) else client.bionicNewChatWithEffort(id, effort)
+                    showSettings = false
+                    hub.route.value = Route.Session(ns.id)
+                }
+            },
+            onBionicDownload = { path ->
+                act {
+                    val file = client.downloadFile(path, java.io.File(context.cacheDir, "downloads/${baseName(path)}"))
+                    shareDownloaded(context, file)
+                }
+            },
             onDismiss = { showSettings = false },
             onModel = { model, provider -> act { client.setModel(id, model, provider) } },
             onEffort = { level -> act { client.setEffort(id, level) } },
-            showReviewer = harness.mode == "rpc",
+            showReviewer = harness.mode == "rpc" && !isBionic,
             reviewOn = session.review,
             reviewModel = session.reviewModel,
             onReview = { enabled, model, provider -> act { client.setReview(id, enabled, model, provider) } },
@@ -633,6 +650,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
     }
+}
+
+/** Opens a downloaded file with the app of the user's choice (the FileProvider grants read access). */
+private fun shareDownloaded(context: android.content.Context, file: java.io.File) {
+    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+    val type = context.contentResolver.getType(uri) ?: "*/*"
+    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, type)
+        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(
+        android.content.Intent.createChooser(intent, "Open ${file.name}").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+    )
 }
 
 @Composable

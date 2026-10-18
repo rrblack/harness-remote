@@ -1,24 +1,33 @@
 package dev.kyleporter.harnessremote.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.foundation.layout.Row
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -27,8 +36,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.DirListing
+import kotlinx.coroutines.launch
 import dev.kyleporter.harnessremote.net.EFFORT_LEVELS
 import dev.kyleporter.harnessremote.net.ModelCatalog
+import dev.kyleporter.harnessremote.net.childPath
 import dev.kyleporter.harnessremote.net.providerLabel
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -44,6 +56,10 @@ fun SessionSettingsDialog(
     currentProvider: String,
     currentEffort: String,
     busy: Boolean,
+    bionic: Boolean = false,
+    cwd: String = "",
+    onBionicNewChat: (model: String, effort: String) -> Unit = { _, _ -> },
+    onBionicDownload: (path: String) -> Unit = {},
     onDismiss: () -> Unit,
     onModel: (model: String, provider: String) -> Unit,
     onEffort: (level: String) -> Unit,
@@ -65,6 +81,7 @@ fun SessionSettingsDialog(
                 Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (bionic) BionicSection(client, cwd, busy, onBionicNewChat, onBionicDownload)
                 if (showEffort) {
                     Text("EFFORT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -111,7 +128,7 @@ fun SessionSettingsDialog(
                         Text("A smaller, faster model works well as the reviewer.", color = Gray, fontSize = 11.sp)
                     }
                 }
-                if (harnessModels.isNotEmpty()) {
+                if (harnessModels.isNotEmpty() && !bionic) {
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     when (val cat = catalog) {
                         null -> Text(failed ?: "Loading models…", color = Gray, fontSize = 13.sp)
@@ -141,4 +158,120 @@ fun SessionSettingsDialog(
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
     )
+}
+
+private fun fmtSize(b: Long): String = when {
+    b >= 1_048_576 -> "%.1f MB".format(b / 1_048_576.0)
+    b >= 1_024 -> "${b / 1_024} KB"
+    else -> "$b B"
+}
+
+/**
+ * Bionic cannot change an existing chat's model or effort, so the picker starts a new chat in the
+ * same project. The model chips are the models already in use in Bionic on this computer.
+ * The file browser lists a folder's files and taps one to download it through the bridge.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BionicSection(
+    client: BridgeClient,
+    cwd: String,
+    busy: Boolean,
+    onNewChat: (model: String, effort: String) -> Unit,
+    onDownload: (path: String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var model by remember { mutableStateOf("") }
+    var effort by remember { mutableStateOf("") }
+    var knownModels by remember { mutableStateOf<List<String>?>(null) }
+    var modelsErr by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        runCatching { client.bionicList() }
+            .onSuccess { o ->
+                val byProject = o.optJSONObject("sessionsByProject")
+                val set = LinkedHashSet<String>()
+                byProject?.keys()?.forEach { key ->
+                    byProject.optJSONArray(key)?.let { a ->
+                        (0 until a.length()).forEach { i -> a.getJSONObject(i).optString("model").takeIf { it.isNotBlank() }?.let(set::add) }
+                    }
+                }
+                knownModels = set.toList()
+            }
+            .onFailure { modelsErr = it.message ?: "Could not read Bionic's models" }
+    }
+
+    Text("MODEL + EFFORT · NEW CHAT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    when (val m = knownModels) {
+        null -> Text(modelsErr ?: "Loading models…", color = Gray, fontSize = 13.sp)
+        else -> if (m.isEmpty()) {
+            Text("No model in use in Bionic yet. Type one below.", color = Gray, fontSize = 12.sp)
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                m.forEach { id ->
+                    FilterChip(
+                        selected = model == id,
+                        onClick = { model = if (model == id) "" else id },
+                        label = { Text(id, fontSize = 12.sp) },
+                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
+                    )
+                }
+            }
+        }
+    }
+    androidx.compose.material3.OutlinedTextField(
+        value = model, onValueChange = { model = it }, label = { Text("Model id (publisher/name)") },
+        singleLine = true, modifier = Modifier.fillMaxWidth(),
+    )
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        EFFORT_LEVELS.forEach { level ->
+            FilterChip(
+                selected = effort == level,
+                onClick = { effort = if (effort == level) "" else level },
+                label = { Text(level, fontSize = 12.sp) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
+            )
+        }
+    }
+    TextButton(enabled = !busy && (model.isNotBlank() || effort.isNotBlank()), onClick = { onNewChat(model.trim(), effort) }) {
+        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Start a new chat with this")
+    }
+    Text("Bionic can't change a chat's model or effort in place, so this starts a new chat in the same project.", color = Gray, fontSize = 11.sp)
+
+    Text("DOWNLOAD A FILE FROM THE COMPUTER", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    var path by remember { mutableStateOf(cwd) }
+    var listing by remember { mutableStateOf<DirListing?>(null) }
+    var dErr by remember { mutableStateOf<String?>(null) }
+    androidx.compose.material3.OutlinedTextField(
+        value = path, onValueChange = { path = it }, label = { Text("Folder or file") },
+        singleLine = true, modifier = Modifier.fillMaxWidth(),
+        trailingIcon = {
+            TextButton(onClick = {
+                scope.launch {
+                    dErr = null
+                    runCatching { client.listDir(path.trim().ifBlank { null }) }
+                        .onSuccess { listing = it }
+                        .onFailure { dErr = it.message }
+                }
+            }) { Text("List") }
+        },
+    )
+    listing?.let { l ->
+        if (l.files.isEmpty()) {
+            Text("No files in ${l.path}", color = Gray, fontSize = 12.sp)
+        } else {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 200.dp)) {
+                items(l.files, key = { it.name }) { f ->
+                    Text(
+                        "${f.name} · ${fmtSize(f.size)}",
+                        Modifier.fillMaxWidth().clickable { onDownload(childPath(l.path, f.name)) }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Text("Tap a file to download it to the phone.", color = Gray, fontSize = 11.sp)
+        }
+    }
+    dErr?.let { Text(it, color = Red, fontSize = 12.sp) }
+    TextButton(enabled = !busy && path.isNotBlank(), onClick = { onDownload(path.trim()) }) { Text("Download this path") }
 }

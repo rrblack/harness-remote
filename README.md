@@ -44,7 +44,7 @@ Leave the window open while you use the app. The bridge is a server: after the s
 It prints something like:
 
 ```
-Harness Bridge 0.2.0 listening on http://0.0.0.0:8787
+Harness Bridge 0.9.3 listening on http://0.0.0.0:8787
 Harnesses:
   ✓ Pi
   ✓ Aider
@@ -110,6 +110,7 @@ Most presets can run on either model server. You pick a model from the LM Studio
 | `ollama-chat` | `ollama run <tag>` in a PTY | n/a | positional |
 | `shell` | your login shell in a PTY | n/a | n/a. **Disabled by default** |
 | `bionic` | `node bridge/bionic-driver.mjs <folder>`, one long-lived process per session that drives the Bionic app over its debug port ([Bionic](#bionic)) | Bionic's own model | n/a |
+| `vibe` | `py claude_cli.py --rpc …`, one long-lived process per session ([Vibe](#vibe-claude-api)) | n/a | n/a (Claude API) |
 
 Presets whose command isn't installed show up greyed out in the app, with the reason.
 
@@ -188,16 +189,32 @@ Notes:
 
 - **Questions:** Bionic's questions arrive as approval cards with Bionic's own choices. If you turned off "Ask before commands and edits" for the session, Bionic's permission requests are allowed once automatically. Everything else, including shell-command confirmations, still asks. Change Bionic's shell mode in the Bionic app if you want fewer prompts.
 - **Messages sent while Bionic works** go into Bionic's queue as steering messages. ⚡ Send now stops the current run first.
-- **Not supported yet:** photos (only the text is sent), the model and effort pickers, file downloads, side chats, and renaming or moving chats.
+- **Working on a Bionic chat from the phone:**
+  - **Photos:** attach up to 4 in any chat; Bionic's agent sees them (it runs on a model through LM Studio, so pick a vision-capable model for the chat if the photos matter).
+  - **Rename, move, side chat:** the ⋮ menu on a chat card in the Bionic hub. Rename changes the title in Bionic itself. Move picks the destination project (Bionic re-IDs the chat on a cross-project move; the bridge follows the new id and the chat keeps working, but the phone's session is now the new chat id). Side chat starts a new Bionic chat that branches from the current point and opens it as its own session.
+  - **Model and effort:** in a Bionic chat, tap the status line under the title to open the Bionic section of the settings dialog. Pick a model (the models already in use in your Bionic chats are offered as chips, or type any `publisher/name`) and/or an effort level. **This starts a new chat with that model and effort** in the same project, because Bionic can't change an existing chat's model in place. The app moves you into the new chat.
+  - **File downloads:** the same settings section has a folder path and a file list (browse with the folder browser, same rules as New session). Tap a file to download it to the phone (max 256 MB, paths outside the bridge's roots are refused), then the phone offers an app to open it with.
 - **Projects can't be deleted from the phone.** Bionic only deletes projects from its own window (its delete action needs the window that asked for it), so remove a project in the Bionic app on the PC.
 - **Chat titles:** Bionic renames a chat after its first message. The phone keeps the title it had when you opened or started the chat (*New Bionic chat* for new ones); rename it on the phone if you like. The hub list always shows Bionic's current names.
 - The driver needs Node.js 22 or newer (it uses the built-in WebSocket). The bridge itself still runs on Node 18.
 - A restarted bridge reconnects each phone session to the same Bionic session (the mapping is kept in `~/.harness-remote/bionic-sessions.json`).
-- **Bionic updates can break this.** The integration relies on Bionic internals, not a public API. The driver finds what it needs by name rather than by position, and checks every request against Bionic's own schemas, so many updates keep working. If an update changes the internals too much, the session says the integration needs to be re-verified for that Bionic version, and retries every 30 s. Run `node bridge/bionic-e2e.mjs` (folder sessions) and `node bridge/bionic-app-e2e.mjs` (the hub: list, open with history, new project, new chat) with Bionic open (debug port on) to check a new version. Each prints `E2E PASS` or the reason for the failure. The hub test keeps a project named *Harness Remote E2E* in Bionic for its runs and deletes the test chat it creates.
+- **Bionic updates can break this.** The integration relies on Bionic internals, not a public API. The driver finds what it needs by name rather than by position, and checks every request against Bionic's own schemas, so many updates keep working. If an update changes the internals too much, the session says the integration needs to be re-verified for that Bionic version, and retries every 30 s. Run `node bridge/bionic-e2e.mjs` (folder sessions), `node bridge/bionic-app-e2e.mjs` (the hub: list, open with history, new project, new chat) and `node bridge/phase2-e2e.mjs` (rename, photos, side chat, move, new chat with a model/effort, vibe, and the file endpoint) with Bionic open (debug port on) to check a new version. Each prints `E2E PASS` or the reason for the failure. The hub tests keep a project named *Harness Remote E2E* in Bionic for their runs and delete the test chats they create.
 - The driver also has command-line modes, handy for checking things by hand: `node bridge/bionic-driver.mjs --list`, `--attach <projectId> <chatId>`, `--create-in <projectId>`, `--create-project <name> <folder>` and `--delete-session <projectId> <chatId>`.
 - Anything that can reach port 9222 on the computer can control Bionic. The debug port only listens on `127.0.0.1`, so don't forward it or expose it on the network.
 
 Bionic's models run on the LM Studio runtime, so you can also use them with every other harness. Any model LM Studio's server lists (Developer → Start server, or `lms server start`) shows up in the app's **LM Studio** list. If a model you downloaded in Bionic doesn't appear there, open it in LM Studio, or point LM Studio's models folder at the same location.
+
+## Vibe (Claude API)
+
+The `vibe` harness runs a real Claude agent from the phone: it starts Kyle's `claude_cli.py` harness (default `C:\Users\Kyle\Documents\Claude Projects\Coding Harness\claude_cli.py`, override with `VIBE_SCRIPT` in the bridge environment or a config harness entry) in `--rpc` mode, so the phone sees it work exactly like pi: streamed thinking, each tool call with its output, the reply as it's written, and permission cards for anything that isn't read-only (Yes / allow this session / No).
+
+- **Model and effort:** by default it runs **opus 5.5 at high effort**. The app's effort picker works in vibe sessions (off / minimal / low / medium / high, mapped to the model's thinking levels and applied to the next turn). To change the model or the default effort, edit the preset's `args` (`-m opus`, `-e high`) in `~/.harness-remote/config.json` or in the bridge's `PRESETS`.
+- **Spends Claude credits.** It calls the Anthropic API with the key from `anthropic_key.txt` next to the script (or `ANTHROPIC_API_KEY` in the bridge's environment). Every turn costs credits, so this is the one preset that talks to the cloud. The key is read by the script on the computer, not sent to the phone.
+- **Photos:** attached photos go to Claude as image input.
+- **Subagents and tools:** the harness gives Claude its file and shell tools plus a `spawn_subagent` tool, so it can farm work out to smaller models while the main thread keeps thinking.
+- **Prompt caching:** the harness sends `cache_control` breakpoints with every request, so a long conversation mostly pays cache-read rates instead of full input rates after the first turn. The session is one long-lived process with its own conversation, so the cached prefix keeps growing and hitting.
+- **Big outputs:** it runs with a 64k output-token cap and writes big files in sections, so a long report doesn't die mid-write.
+- No local model is needed for vibe; the app hides the local model picker for it.
 
 ## Configuration
 
@@ -300,7 +317,11 @@ JSON over a WebSocket at `/ws` (`Authorization: Bearer <token>`). Requests carry
 | `bionic-open {project, session, title?}` | opens an existing Bionic chat as a session (history, then live): `{t:"created", session}` |
 | `bionic-create {project}` | starts a new chat in a Bionic project: `{t:"created", session}` |
 | `bionic-new-project {name, folder}` | creates a Bionic project: `{t:"bionic-project", project{id, name}}` |
-| `ls {path}` | `{t:"ls", path, parent, dirs[], git}` |
+| `bionic-rename {id \| project, session, name}` | renames a Bionic chat (an open session by `id`, or a hub chat by its raw Bionic ids): `{t:"ok", session?}` |
+| `bionic-move {id \| project, session, toProject}` | moves a Bionic chat to another project (Bionic re-IDs the chat): `{t:"ok", bionicSession}` |
+| `bionic-side-chat {id \| project, session, entry?}` | creates a side chat branching from the current point: `{t:"created", session}` |
+| `bionic-set-model {id, model, effort?}` · `bionic-set-effort {id, level}` | Bionic can't change an open chat's model or effort in place, so each starts a **new** chat with it: `{t:"created", session}` |
+| `ls {path}` | `{t:"ls", path, parent, dirs[], files[{name, size}], git}` |
 | `create {harness, cwd, model, provider, title, permissions: "ask"\|"auto", review}` | `{t:"created", session}` |
 | `subscribe {id, after}` | `{t:"history", events[]}`, then live `{t:"event", id, ev}` |
 | `send {id, text, images?, interrupt?, cid?}` (a repeated `cid` is acknowledged and not run again) · `set-model {id, model, provider}` · `set-effort {id, level}` · `set-review {id, enabled, model?, provider?}` · `stdin {id, data}` · `stop {id}` · `restart {id}` · `rename {id, title}` · `delete {id}` | `{t:"ok"}` or `{t:"error", error}` |
@@ -308,7 +329,7 @@ JSON over a WebSocket at `/ws` (`Authorization: Bearer <token>`). Requests carry
 
 Event kinds: `user`, `out`, `err`, `status`, `exit`, plus, for RPC harnesses, `think`, `text`, `tool {toolId, tool}`, `toolres {toolId, isError, durationMs}`, `ask {askId, method, options}`, `answer {askId}` and `review {verdict: "ok"|"concern"|"error"}`. A `user` event sent with ⚡ has `interrupt: true`. `{t:"activity", id, activity}` reports what the agent is doing right now.
 
-The bridge also pushes `{t:"sessions", sessions[]}` whenever any session changes state (`idle` / `running` / `waiting` / `exited`). `ping` replies `pong`. HTTP: `GET /` (browser page), `GET /local-token`, `GET /health`, `POST /pair {code}`.
+The bridge also pushes `{t:"sessions", sessions[]}` whenever any session changes state (`idle` / `running` / `waiting` / `exited`). `ping` replies `pong`. HTTP: `GET /` (browser page), `GET /local-token`, `GET /health`, `GET /file?path=` (a single file to the phone: token-checked, confined to the bridge's roots, 256 MB max), `POST /pair {code}`.
 
 ## Limitations
 
