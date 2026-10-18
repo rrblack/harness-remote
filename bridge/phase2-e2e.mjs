@@ -12,6 +12,8 @@
 //   5. start a new chat with an effort level (bionic-set-effort, the model/effort fallback)
 //   6. a vibe (Claude API) session answers a prompt
 //   6b. a vibe session switches model + effort in place (set-model / set-effort; no prompt, no credits)
+//   6c. the vibe live view: one haiku/low turn with a forced run_shell call streams a tool card, its result,
+//       the "Running run_shell" status line and the reply, live (thinking is logged, not required)
 //   7. the /file endpoint streams a file from the throwaway project's workspace (token + download scope
 //      checked: Bionic projects and open-session folders only, never the bridge config; non-ASCII names)
 // Cleanup deletes the test bridge sessions and Bionic chats. Prints "E2E PASS" or "E2E FAIL: <step> — <detail>".
@@ -30,6 +32,7 @@ const BRIDGE = path.join(HERE, 'harness-bridge.mjs');
 const DRIVER = path.join(HERE, 'bionic-driver.mjs');
 const PROMPT = 'Reply with exactly this line and nothing else: BRIDGE TEST OK. Do not use any tools.';
 const VIBE_PROMPT = 'Reply with exactly this line and nothing else: VIBE OK. Do not use any tools.';
+const VIBE_TOOL_PROMPT = 'Use the run_shell tool to run exactly this command: echo TOOL CALL WORKED. Then reply with exactly this one line and nothing else: VIBE TOOLS OK.';
 const SRC_NAME = 'Harness Remote E2E';
 const SRC_DIR = 'C:\\Users\\Kyle\\Documents\\Claude Projects\\HR-E2E-workdir';
 const DST_NAME = 'Harness Remote E2E Move';
@@ -109,6 +112,7 @@ async function connectWs(token) {
   ws = new WebSocket(`ws://127.0.0.1:${wsPort}/ws`, { headers: { authorization: `Bearer ${token}` } });
   ws.onmessage = (m) => {
     const o = JSON.parse(String(m.data));
+    o._rx = Date.now(); // when this client saw it: proves events stream live instead of arriving in one burst
     msgs.push(o);
     for (const w of [...waiters]) if (w.test(o)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(o); }
   };
@@ -322,6 +326,50 @@ async function main() {
   await request('delete', { id: swid }, 15000);
   bridgeSid.splice(bridgeSid.indexOf(swid), 1);
   log('  vibe switched to haiku + low effort in place (no restart, no prompt sent)');
+
+  step = 'step 6c (vibe live tool view)';
+  // What the phone and the PC page render while Claude works: the tool card with its command, the result,
+  // the status line and the reply. One cheap haiku/low turn; auto permissions, so no approval card.
+  const tcwd = path.join(TMP, 'vibe-tool-workdir');
+  fs.mkdirSync(tcwd, { recursive: true });
+  const tc = await request('create', { harness: 'vibe', cwd: tcwd, permissions: 'auto', review: false, title: 'Phase2 vibe tools' });
+  check(tc.t === 'created' && tc.session, `vibe create: unexpected reply ${JSON.stringify(tc).slice(0, 200)}`);
+  const tid = tc.session.id;
+  bridgeSid.push(tid);
+  await request('subscribe', { id: tid, after: 0 });
+  check((await request('set-model', { id: tid, model: 'haiku', provider: '' })).t === 'ok', 'set-model haiku was refused');
+  check((await request('set-effort', { id: tid, level: 'low' })).t === 'ok', 'set-effort low was refused');
+  const tSeq = lastSeq(tid);
+  await request('send', { id: tid, text: VIBE_TOOL_PROMPT });
+  const turn = () => msgs.filter((o) => o.t === 'event' && o.id === tid && (o.ev.seq || 0) > tSeq);
+  const replyOf = (list) => list.filter((o) => o.ev.kind === 'text').map((o) => o.ev.text).join('');
+  let outcome = 'timeout';
+  for (const t0 = Date.now(); Date.now() - t0 < 240000; await sleep(200)) {
+    const list = turn();
+    if (list.some((o) => o.ev.kind === 'err' || o.ev.kind === 'exit')) { outcome = 'error'; break; }
+    if (/VIBE TOOLS OK/.test(replyOf(list))) { outcome = 'done'; break; }
+  }
+  const tev = turn();
+  const trace = () => JSON.stringify(tev.map((o) => ({ k: o.ev.kind, tool: o.ev.tool, t: String(o.ev.text || '').slice(0, 60), isError: o.ev.isError })).slice(-20));
+  check(outcome === 'done', `the vibe tool turn did not finish (${outcome}): ${errorsOf(tid).join(' | ')} | ${trace()}`);
+  const toolEv = tev.find((o) => o.ev.kind === 'tool' && o.ev.tool === 'run_shell' && String(o.ev.text || '').trim());
+  check(toolEv, `no 'tool' event for run_shell carrying its command: ${trace()}`);
+  const resEv = tev.find((o) => o.ev.kind === 'toolres' && o.ev.isError === false && /TOOL CALL WORKED/.test(o.ev.text || ''));
+  check(resEv, `no successful 'toolres' with "TOOL CALL WORKED": ${trace()}`);
+  check(/VIBE TOOLS OK/.test(replyOf(tev)), `final text has no "VIBE TOOLS OK": ${JSON.stringify(replyOf(tev).slice(0, 200))}`);
+  // Live, not one burst at the end: the tool card reaches the client well before the reply written after it.
+  const replyEv = tev.find((o) => o.ev.kind === 'text' && o.ev.seq > resEv.ev.seq);
+  check(replyEv && toolEv.ev.seq < resEv.ev.seq, `tool card, result and reply are out of order: ${trace()}`);
+  const gap = replyEv._rx - toolEv._rx;
+  check(gap >= 150, `the tool card and the reply reached the client ${gap} ms apart: events are not streaming live`);
+  const act = msgs.find((o) => o.t === 'activity' && o.id === tid && o.activity && o.activity.phase === 'running' && /run_shell/.test(o.activity.label || ''));
+  check(act, 'no "Running run_shell" activity was broadcast (the status line under the chat)');
+  log(`  vibe live view: tool card run_shell("${toolEv.ev.text}"), result "TOOL CALL WORKED", reply "VIBE TOOLS OK"; card arrived ${gap} ms before the reply; status "${act.activity.label}"`);
+  // Soft check: adaptive thinking means the model decides whether to think, so no think event is not a failure.
+  const thinks = tev.filter((o) => o.ev.kind === 'think');
+  log(`  thinking (soft): ${thinks.length ? `${thinks.length} think event(s), ${thinks.reduce((n, o) => n + String(o.ev.text || '').length, 0)} chars` : 'none this turn (adaptive thinking: the model chose not to think)'}`);
+  await request('delete', { id: tid }, 15000);
+  bridgeSid.splice(bridgeSid.indexOf(tid), 1);
 
   step = 'step 7 (/file endpoint)';
   // /file serves Bionic project files and open-session folders only, so the test file lives in the

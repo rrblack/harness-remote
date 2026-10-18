@@ -456,6 +456,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             fallback = activity,
                             turnStartLocal = session.runningSince + client.clockOffset,
                             clockOffset = client.clockOffset,
+                            apiHarness = harness?.apiModels != null,
                         )
                     }
                 }
@@ -1020,7 +1021,7 @@ private fun formatTokens(chars: Long): String {
 }
 
 @Composable
-private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long) {
+private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, apiHarness: Boolean = false) {
     if (waiting) {
         Text(
             if (waitingOnCard) "● Waiting for your approval below" else "● Waiting for your input",
@@ -1057,7 +1058,9 @@ private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity
         }
         if (live?.phase == "waiting" && secs >= 20) {
             Text(
-                "Nothing from the model yet. LM Studio may be loading the model or reading a long prompt; check its window for progress.",
+                // A cloud API harness (vibe) has no LM Studio window to check; it is usually Claude deciding how to answer.
+                if (apiHarness) "Nothing from Claude yet. It may be thinking before it answers; its reasoning shows here only when the API streams it."
+                else "Nothing from the model yet. LM Studio may be loading the model or reading a long prompt; check its window for progress.",
                 color = Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 18.dp, top = 2.dp),
             )
         }

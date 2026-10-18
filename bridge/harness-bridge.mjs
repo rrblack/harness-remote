@@ -1067,7 +1067,8 @@ function piRecordHandler(s, p) {
     s.activity.chars += n;
     if (!activityTimer) activityTimer = setTimeout(() => { activityTimer = null; broadcastActivity(s); }, 1000);
   };
-  const waitingLabel = () => `Waiting for ${s.model || 'the model'}`;
+  // A vibe session on its default model has no s.model; name that model (opus) instead of "the model".
+  const waitingLabel = () => `Waiting for ${s.model || (p.harness && p.harness.defaultModel) || 'the model'}`;
   return (o) => {
     switch (o.type) {
       case 'agent_start':
