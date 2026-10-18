@@ -29,7 +29,8 @@
 // stdout carries JSON records only. stderr is shown to the phone user as error text, so it is
 // kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
 //
-// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), BIONIC_PROJECTS_DIR
+// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), VIBE_HOME (folder of claude_cli.py, for the live
+// Claude work log; default ~/Documents/Claude Projects/Coding Harness), BIONIC_PROJECTS_DIR
 // (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
 // HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
 // Bionic session so a restarted driver continues the same Bionic chat), BIONIC_ATTACH_PROJECT /
@@ -39,6 +40,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
 const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
@@ -393,8 +395,10 @@ function onDisconnect(ws) {
   scheduleAttach(5000);
 }
 
+let lostConnection = false; // tell the phone when we are back
 function lostBionic(why) {
-  fail('connection', `${why}. Reconnecting…`);
+  lostConnection = true;
+  fail('connection', `${why}. Reconnecting… (a message sent now waits for Bionic, or fails with the reason)`);
   if (run.active) settle(true);
 }
 
@@ -431,6 +435,7 @@ async function doAttach() {
     if (bionic.sessionId) await watch();
     attached = true;
     lastAttachError = '';
+    if (lostConnection) { lostConnection = false; out({ type: 'note', text: 'Reconnected to Bionic' }); }
     debug(`attached (modules ${r.modules}, found ${JSON.stringify(r.found)}), project ${project}`);
     clearInterval(pingTimer);
     pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
@@ -641,7 +646,7 @@ async function replayHistory() {
   try {
     hist = await loadHistory();
   } catch (e) {
-    if (e.message !== replayFailure) out({ type: 'response', success: false, command: 'attach', error: e.message });
+    if (e.message !== replayFailure) out({ type: 'response', success: false, command: 'attach', error: `Could not load this Bionic chat: ${e.message}. Retrying.` });
     replayFailure = e.message;
     if (run.active) settle(false);
     e.reported = true;
@@ -698,6 +703,7 @@ function settle(aborted) {
     if (t.started && !t.ended) endTool(uid, true, aborted ? 'Interrupted' : (t.result || ''));
     clearTimeout(t.timer);
   }
+  vibeStop();
   run.active = false;
   run.tools.clear();
   run.parts.clear();
@@ -717,6 +723,7 @@ function startTool(uid, name, args) {
   t.name = name || t.name;
   if (args) t.args = args;
   out({ type: 'tool_execution_start', toolCallId: uid, toolName: t.name, args: t.args || {} });
+  vibeOnToolStart(uid, t.args);
 }
 
 function endTool(uid, isError, text) {
@@ -724,9 +731,153 @@ function endTool(uid, isError, text) {
   if (!t || t.ended || !run.active) return;
   t.ended = true;
   clearTimeout(t.timer);
+  vibeOnToolEnd(uid);
   out({ type: 'tool_execution_end', toolCallId: uid, toolName: t.name, isError: !!isError,
     durationMs: Math.round(t.durationMs ?? (Date.now() - (t.started || Date.now()))),
     result: { content: [{ type: 'text', text: String(text ?? '') }] } });
+}
+
+// ---------------------------------------------------------------- live work log of a delegated Claude run
+
+// Bionic sends a shell command's output only when the command ends (its watch stream has no tool output
+// packets), so a Claude run delegated through the vibe skill (claude_cli.py -T) shows nothing while it
+// works, in Bionic and on the phone. The vibe harness appends its work log to vibe_trace.log as it goes:
+// tail that file and send it as the running tool's live output (the phone shows it under the tool card,
+// like pi's bash output). A detached run (Start-Process, nohup, &) keeps feeding whichever tool runs
+// next (the model's poll calls) until its vibe_result.json appears or the Bionic run ends.
+const VIBE_HOME = process.env.VIBE_HOME || path.join(os.homedir(), 'Documents', 'Claude Projects', 'Coding Harness');
+const VIBE_LIVE_MAX = 6000;
+// Runs claude_cli.py (py/python, or Start-Process ... -ArgumentList 'claude_cli.py ...'), not just names it (git add, grep, cat).
+const VIBE_RUNS = /(^|[\s"'&|;(\\/])(py|python[\d.]*)(\.exe)?["']?\s+[^\n;|]*?claude_cli\.py|-ArgumentList\s+[^\n]*?claude_cli\.py/i;
+const VIBE_DETACHED = /Start-Process|\bnohup\b|\bsetsid\b|\bdisown\b|\bstart\s+("[^"]*"\s+)?\/b\b|(^|[^&])&\s*$/im;
+let vibe = null; // the delegated run being followed
+
+const winPath = (p) => { const m = /^\/([a-zA-Z])\/(.*)$/.exec(p); return path.normalize(m ? `${m[1]}:/${m[2]}` : p); };
+const commandOf = (args) => (args && typeof args === 'object' ? Object.values(args).filter((v) => typeof v === 'string').join('\n') : String(args || ''));
+
+// Folder of the claude_cli.py the command runs (its trace log and result file live next to it).
+function vibeDirOf(cmd) {
+  const cands = [];
+  // A match may not run across another drive letter ("cd C:\a && py C:\b\claude_cli.py" must give C:\b).
+  for (const m of cmd.matchAll(/([A-Za-z]:[\\/](?:(?![A-Za-z]:[\\/])[^"'\n\r])*?|\/[a-zA-Z]\/[^"'\n\r]*?)[\\/]claude_cli\.py/g)) cands.push(m[1]);
+  for (const m of cmd.matchAll(/-WorkingDirectory\s+(?:"([^"]+)"|'([^']+)'|(\S+))/gi)) cands.push(m[1] || m[2] || m[3]);
+  for (const m of cmd.matchAll(/(?:^|[;&|\n]\s*)cd\s+(?:\/d\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/gi)) cands.push(m[1] || m[2] || m[3]);
+  for (const c of cands) {
+    const dir = winPath(c.trim());
+    try { if (fs.existsSync(path.join(dir, 'claude_cli.py'))) return dir; } catch {}
+  }
+  return VIBE_HOME;
+}
+
+function vibeOnToolStart(uid, args) {
+  const cmd = commandOf(args);
+  if (VIBE_RUNS.test(cmd)) {
+    vibeStop();
+    if (!/(^|[\s'",])(-[a-z]*T[a-z]*|--trace)(?=[\s'",]|$)/.test(cmd)) {
+      progress(uid, 'This Claude call runs without -T, so it writes no live work log. Its output arrives when it finishes.');
+      return;
+    }
+    const dir = vibeDirOf(cmd);
+    const tl = /--trace-log\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd);
+    const log = tl ? path.resolve(dir, winPath(tl[1] || tl[2] || tl[3])) : path.join(dir, 'vibe_trace.log');
+    let offset = 0;
+    try { offset = fs.statSync(log).size; } catch {}
+    vibe = {
+      log, resultFile: path.join(dir, 'vibe_result.json'), offset, decoder: new StringDecoder('utf8'), pend: '', inThink: false,
+      text: `Waiting for Claude to start (Bionic may review the command first). Live work log, ${log}:\n`, started: Date.now(), lastGrow: Date.now(),
+      launcher: uid, detached: VIBE_DETACHED.test(cmd), timer: null, finished: false, shownTo: new Set(),
+    };
+    vibe.timer = setInterval(vibePoll, 700);
+    debug(`following Claude's work log ${log} (detached: ${vibe.detached})`);
+  }
+  if (vibe) vibePush();
+}
+
+function vibeOnToolEnd(uid) {
+  if (!vibe) return;
+  if (vibe.launcher === uid && !vibe.detached) return vibeStop();
+  // A detached run goes on after its launch command returns. Once it has finished, stop after the
+  // final work log was shown on a tool card (the launch itself or the model's next poll).
+  if (vibe.finished && vibe.shownTo.has(uid)) vibeStop();
+}
+
+// A detached run wrote its result: stop reading, keep the final log for the current or next tool card.
+function vibeFinish(v) {
+  clearInterval(v.timer);
+  v.timer = null;
+  v.finished = true;
+  v.text += `${v.pend && !v.pend.startsWith('{') ? `${v.pend}\n` : ''}Claude finished.\n`;
+  v.pend = '';
+  vibePush();
+}
+
+function vibeStop() {
+  if (!vibe) return;
+  clearInterval(vibe.timer);
+  vibe = null;
+}
+
+function vibeAppend(v, chunk) {
+  const lines = (v.pend + chunk).split('\n');
+  v.pend = lines.pop();
+  for (const raw of lines) {
+    const l = raw.replace(/\r$/, '');
+    let rec = null;
+    if (l.startsWith('{"type"')) { try { rec = JSON.parse(l); } catch {} }
+    if (rec && rec.type === 'thinking_delta') {
+      if (!v.inThink) { v.text += '[thinking] '; v.inThink = true; }
+      v.text += rec.delta || '';
+    } else {
+      if (v.inThink) { v.text += '\n'; v.inThink = false; }
+      v.text += `${l}\n`;
+    }
+  }
+  if (v.text.length > VIBE_LIVE_MAX) v.text = v.text.slice(-VIBE_LIVE_MAX);
+}
+
+function vibePoll() {
+  const v = vibe;
+  if (!v) return;
+  try {
+    const st = fs.statSync(v.log);
+    if (st.size < v.offset) { v.offset = 0; v.decoder = new StringDecoder('utf8'); v.pend = ''; } // truncated or replaced
+    if (st.size > v.offset) {
+      const n = Math.min(st.size - v.offset, 512 * 1024);
+      const buf = Buffer.alloc(n);
+      const fd = fs.openSync(v.log, 'r');
+      let got = 0;
+      try { got = fs.readSync(fd, buf, 0, n, v.offset); } finally { fs.closeSync(fd); }
+      v.offset += got;
+      vibeAppend(v, v.decoder.write(buf.subarray(0, got)));
+      v.lastGrow = Date.now();
+      vibePush();
+    }
+  } catch (e) { if (e.code !== 'ENOENT') debug(`work log: ${e.message}`); }
+  if (v.detached && !v.finished) {
+    let done = false;
+    try { const r = fs.statSync(v.resultFile); done = r.size > 0 && r.mtimeMs >= v.started - 1000; } catch {}
+    if (done) vibeFinish(v);
+    else if (Date.now() - v.lastGrow > 30 * 60000) vibeStop(); // nothing for 30 minutes: give up
+  }
+}
+
+// Live output for one tool (cumulative; the bridge shows it under the running tool card).
+function progress(uid, text) {
+  const t = run.tools.get(uid);
+  if (!run.active || !t || !t.started || t.ended) return;
+  out({ type: 'tool_execution_update', toolCallId: uid, toolName: t.name, partialResult: { content: [{ type: 'text', text } ] } });
+}
+
+// The work log so far goes to every tool that is running now.
+function vibePush() {
+  const v = vibe;
+  if (!v) return;
+  const tail = v.pend && !v.pend.startsWith('{') ? v.pend : '';
+  for (const [uid, t] of run.tools) {
+    if (!t.started || t.ended) continue;
+    progress(uid, v.text + tail);
+    if (v.finished) v.shownTo.add(uid);
+  }
 }
 
 const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.text : `[${p.type}${p.fileName ? ` ${p.fileName}` : ''}]`)).join('\n');
@@ -753,6 +904,7 @@ function rewatch() {
       // Without the live stream we can't tell when the run ends: release the phone and reattach.
       fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
       attached = false;
+      lostConnection = true;
       if (run.active) settle(run.interrupting);
       scheduleAttach(5000);
     });
@@ -990,7 +1142,7 @@ async function submitAnswers() {
   try {
     await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: a.answers } });
   } catch (e) {
-    out({ type: 'response', success: false, command: 'submitElicitationResponse', error: e.message });
+    out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
   }
 }
 
@@ -1057,14 +1209,14 @@ async function sendPrompt(msg) {
 
 // appendUserMessageAndRunUntilWaiting resolves when Bionic is waiting again; the run state stream
 // usually reports idle first, this is the backstop.
-function appendAndRun(text, imageParts, mayRecreate) {
+function appendAndRun(text, imageParts, mayRecreate, retried = false) {
   const g = run.gen;
   const parts = [];
   if (text) parts.push({ type: 'text', text });
   if (imageParts && imageParts.length) parts.push(...imageParts);
   if (!parts.length) parts.push({ type: 'text', text: '' });
   const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts } };
-  rememberOwn(text);
+  if (!retried) rememberOwn(text);
   agent('rpc', 'appendUserMessageAndRunUntilWaiting', params).then(() => {
     if (g !== run.gen) return;
     run.rpcDone = true;
@@ -1079,6 +1231,23 @@ function appendAndRun(text, imageParts, mayRecreate) {
       bionic.sessionId = null;
       saveMapping(null);
       try { await ensureSession(); return appendAndRun(text, imageParts, false); } catch (e2) { e = e2; }
+    }
+    if (!run.interrupting && /interrupt/i.test(e.message)) {
+      if (!run.sawRunning && !retried && attached) {
+        // Bionic was still finishing a stop when this message arrived: give it a moment, then send once more.
+        debug(`message refused (${e.message}) before the run started; retrying once`);
+        await sleep(1500);
+        if (g !== run.gen || !run.active) return;
+        if (run.interrupting || !attached) return settle(true); // stopped or disconnected meanwhile: don't send it
+        return appendAndRun(text, imageParts, mayRecreate, true);
+      }
+      if (run.sawRunning) {
+        // The run was stopped on the PC (the Stop button in Bionic), not by the phone. Not a rejection.
+        out({ type: 'note', text: `Stopped on the PC (Bionic: ${e.message.replace(/\.$/, '')}). Send a message to continue.` });
+      } else {
+        out({ type: 'response', success: false, command: 'prompt', error: `Bionic stopped this message before it ran (${e.message.replace(/\.$/, '')}). Send it again.` });
+      }
+      return settle(true);
     }
     if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
     settle(run.interrupting);

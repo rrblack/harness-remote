@@ -1,0 +1,26 @@
+# Delegating to Claude from Bionic (visible in the app and in the Bionic chat)
+
+Use `delegate.mjs` (this folder). It runs Claude as a normal **vibe session through the Harness Bridge**,
+so the run shows live in the phone app / bridge page, and every `wait` prints Claude's new thinking,
+tool calls and replies into the Bionic chat. Do NOT launch `claude_cli.py` detached with a watchdog
+script any more: those runs only write log files and are invisible.
+
+```
+cd "C:\Users\Kyle\Documents\Claude Projects\Remote Access App"
+node delegate.mjs start --cwd "<folder Claude works in>" --prompt-file "<prompt.txt>" --model opus --effort high --title "<short title>"
+   -> SESSION <id>
+node delegate.mjs wait <id>          # blocks up to 100 s, prints what is new
+   exit 0 DONE | 3 RUNNING (call wait again) | 4 KILLED (idle) | 5 WAITING (question, answer in the app) | 1 error
+node delegate.mjs result <id>        # final reply of the last turn
+node delegate.mjs send <id> --prompt "<follow-up>"   # next turn, same session (keeps context)
+node delegate.mjs stop <id>
+```
+
+- Watchdog policy is built in: no activity for 300 s (`--idle`) -> stop. A tool call still running counts as
+  activity. There is NO total time cap; keep calling `wait` until it returns 0, 4 or 5.
+- Permissions are auto (same as the old `-y`). Effort low|medium|high; models haiku|sonnet|opus|fable.
+- Thinking is visible because claude_cli.py now requests `thinking.display = "summarized"` (the 5.5 API
+  default is "omitted", which streamed empty thinking).
+- Output per wait is capped (`--think-cap 2000`, `--text-cap 6000` chars) to protect Bionic's context; the
+  app always has the full stream.
+- Needs the bridge running on this PC (port and token from ~\.harness-remote\config.json).
