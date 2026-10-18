@@ -5,12 +5,19 @@
 //
 // Starts its own bridge on port 8791 with a throwaway config (never touches the bridge on 8787),
 // then over the WebSocket protocol:
-//   1. bionic-list: projects and chats, the built-in "No Project" project has chats
-//   2. bionic-open the most recent "No Project" chat: the replayed history has user + assistant text
+//   1. bionic-list: projects and chats, the built-in "No Project" project is listed
+//   2. fixture: create a bionic session on the "No Project" workspace folder, send a harmless prompt,
+//      expect "BRIDGE TEST OK"; then bionic-open THAT chat: the replayed history has user + assistant text
 //   3. bionic-new-project "Harness Remote E2E" (reused if it already exists)
 //   4. bionic-create a chat in it, send a harmless prompt, expect "BRIDGE TEST OK"
 //   5. cleanup: delete the bridge session, delete the test chat in Bionic (driver --delete-session)
 //   6. bionic-list again: the project is still there, the test chat is gone
+// Chat ids come ONLY from the driver's map in this run's temp config dir (<TMP>/bionic-sessions.json),
+// never from a chat's name: the production bridge (the phone) creates chats with the same names.
+// Cleanup (always, also on failure or timeout): bridge-deletes the fixture session, then deletes ONLY
+// the Bionic chats this run created (nothing that existed before the run, nothing in the production
+// bridge's map; see e2e-cleanup.mjs). Then checks the "No Project" chat set: every chat there before
+// the run is still there, and none of this run's chats is left (chats the phone adds meanwhile are fine).
 // Prints "E2E PASS" or "E2E FAIL: <step> — <detail>". Exit code 0 / 1.
 
 import { spawn } from 'node:child_process';
@@ -18,6 +25,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allChatIds, checkNoProjectSets, cleanupTrackedChats, listBionic, noProjectIds, productionChatIds, readMapEntry } from './e2e-cleanup.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(HERE, 'harness-bridge.mjs');
@@ -29,6 +37,9 @@ const PROJECT_NAME = 'Harness Remote E2E';
 const PROJECT_DIR = 'C:\\Users\\Kyle\\Documents\\Claude Projects\\HR-E2E-workdir';
 const PROMPT = 'Reply with exactly this line and nothing else: BRIDGE TEST OK. Do not use any tools.';
 const TMP = path.join(os.tmpdir(), 'harness-remote-bionic-app-e2e');
+const MAP_FILE = path.join(TMP, 'bionic-sessions.json'); // the driver's bridge-session -> Bionic-chat map
+// The "No Project" workspace folder: a bionic session started there makes a chat in "No Project".
+const WORKSPACE = path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects', NO_PROJECT, 'workspace');
 
 const log = (m) => console.log(m);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -38,16 +49,49 @@ const check = (cond, detail) => { if (!cond) throw new Fail(detail); };
 
 let bridge = null;
 let ws = null;
+const tracked = [];          // Bionic chats this run creates: {label, mapFile, key} into this run's own map
+let fixtureSid = null;       // the step 2 fixture's bridge session, until it is deleted
+let beforeIds = null;        // "No Project" chat ids at the start
+let preexisting = new Set(); // every chat id (all projects) at the start: never deleted
+// A chat id from our own map may be deleted only if it is new in this run and not the phone's.
+const mayDelete = (id) => !!id && !preexisting.has(id) && !productionChatIds().has(id);
 const cleanup = () => {
   try { ws && ws.close(); } catch {}
   try { bridge && bridge.exitCode === null && bridge.kill(); } catch {}
 };
-const finish = (ok, detail) => {
+let finishing = false;
+const finish = async (ok, detail) => {
+  if (finishing) return;
+  finishing = true;
+  clearTimeout(watchdog);
+  const failStep = step;
+  // The fixture's bridge session goes first, while the bridge is still up (stops its driver).
+  if (fixtureSid) {
+    try { await request('delete', { id: fixtureSid }, 10000); } catch (e) { log(`  WARNING (cleanup): could not delete the fixture bridge session: ${e.message || e}`); }
+    fixtureSid = null;
+  }
   cleanup();
+  if (beforeIds) { // nothing can have been created before the start list
+    log('Cleanup: this run\'s Bionic chats');
+    const timedOut = { trackedIds: new Set(), deleted: [], skipped: [], remaining: [], afterIds: null };
+    const r = await Promise.race([cleanupTrackedChats({ tracked, preexisting, log }), sleep(120000).then(() => timedOut)]);
+    log(`  this run created ${r.trackedIds.size} chat(s): ${[...r.trackedIds].join(', ') || 'none'}; deleted by cleanup: ${r.deleted.length}`);
+    log(`No Project chats: ${beforeIds.size} before, ${r.afterIds ? r.afterIds.size : '?'} after`);
+    const problems = [
+      ...(r === timedOut ? ['the cleanup timed out'] : []),
+      ...checkNoProjectSets(beforeIds, r.afterIds, r.trackedIds),
+      ...(r.remaining.length ? [`${r.remaining.length} chat(s) this run created are still listed: ${r.remaining.join(', ')}`] : []),
+      ...r.skipped.map((x) => `tracked chat ${x.id} was not deleted (${x.why})`),
+    ];
+    for (const p of problems) log(`  WARNING (check): ${p}`);
+    if (!problems.length) log('  set check: every pre-existing "No Project" chat is still there; none of this run\'s chats is left');
+    if (ok && problems.length) { ok = false; step = 'cleanup'; detail = problems.join('; '); }
+  }
+  if (!ok && step !== 'cleanup') step = failStep;
   console.log(ok ? 'E2E PASS' : `E2E FAIL: ${step} — ${detail}`);
   process.exit(ok ? 0 : 1);
 };
-const watchdog = setTimeout(() => finish(false, 'overall timeout (6 minutes)'), 360000);
+const watchdog = setTimeout(() => finish(false, 'overall timeout (8 minutes)'), 480000);
 
 async function bionicUp() {
   try { const r = await fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(3000) }); return r.ok; } catch { return false; }
@@ -113,6 +157,11 @@ const errorsOf = (sid) => events(sid).filter((e) => e.kind === 'err' || e.kind =
 async function main() {
   step = 'setup';
   check(await bionicUp(), 'Bionic debug port closed');
+  const startList = await listBionic((m) => log(`  WARNING: ${m}`));
+  check(startList, 'could not list the Bionic chats at the start');
+  beforeIds = noProjectIds(startList);
+  preexisting = allChatIds(startList);
+  log(`No Project chats at start: ${beforeIds.size}`);
   await startBridge();
   const hello = await connectWs();
   const h = hello.harnesses.find((x) => x.id === 'bionic');
@@ -123,13 +172,37 @@ async function main() {
   check(Array.isArray(list1.projects) && list1.projects.length > 0, 'no projects listed');
   const np = (list1.sessionsByProject || {})[NO_PROJECT] || [];
   check(list1.projects.some((p) => p.id === NO_PROJECT), `project ${NO_PROJECT} ("No Project") is missing`);
-  check(np.length > 0, '"No Project" has no chats');
   log(`  ${list1.projects.length} projects; "No Project" has ${np.length} chats`);
 
+  step = 'step 2 (fixture chat in "No Project")';
+  // Never opens a pre-existing chat: make one through the bridge's normal create/send path.
+  check(fs.existsSync(WORKSPACE), `the "No Project" workspace folder ${WORKSPACE} does not exist`);
+  const fixture = await request('create', { harness: 'bionic', cwd: WORKSPACE, permissions: 'ask', review: false });
+  check(fixture.t === 'created' && fixture.session, `unexpected reply ${JSON.stringify(fixture).slice(0, 200)}`);
+  fixtureSid = fixture.session.id;
+  const fixtureKey = `control-${fixtureSid}.json`;
+  tracked.push({ label: 'step 2 fixture', mapFile: MAP_FILE, key: fixtureKey });
+  await request('subscribe', { id: fixtureSid, after: 0 });
+  await request('send', { id: fixtureSid, text: PROMPT });
+  const fixtureText = () => events(fixtureSid).filter((e) => e.kind === 'text').map((e) => e.text).join('');
+  for (let i = 0; i < 600 && !(/BRIDGE TEST OK/.test(fixtureText()) && stateOf(fixtureSid) === 'idle'); i++) await sleep(200);
+  const fst = stateOf(fixtureSid);
+  log(`  fixture: state ${fst}; reply ${JSON.stringify(fixtureText().trim().slice(0, 120))}`);
+  check(fst === 'idle', `the fixture session did not return to idle within 120s (state ${fst})${errorsOf(fixtureSid).length ? ` (errors: ${errorsOf(fixtureSid).join(' | ')})` : ''}`);
+  check(/BRIDGE TEST OK/.test(fixtureText()), `fixture reply did not contain "BRIDGE TEST OK": ${JSON.stringify(fixtureText().slice(0, 200))}${errorsOf(fixtureSid).length ? ` (errors: ${errorsOf(fixtureSid).join(' | ')})` : ''}`);
+  // Its Bionic chat id: only the driver's map in our own temp dir (like step 4), never a name lookup.
+  const fixtureChat = readMapEntry(MAP_FILE, fixtureKey);
+  check(fixtureChat, `the driver did not record the fixture's Bionic chat in ${MAP_FILE}`);
+  check(mayDelete(fixtureChat.sessionId), `the fixture's chat ${fixtureChat.sessionId} is not new in this run`);
+  check(fixtureChat.project === NO_PROJECT, `the fixture chat was made in project ${fixtureChat.project}, not "No Project"`);
+  log(`  fixture Bionic chat ${fixtureChat.sessionId} in "No Project"`);
+  // Stop the fixture's driver before attaching to the same chat.
+  await request('delete', { id: fixtureSid });
+  fixtureSid = null;
+
   step = 'step 2 (bionic-open + history)';
-  const recent = [...np].sort((a, b) => b.updatedAt - a.updatedAt)[0];
-  log(`  opening "${recent.name}" (${recent.id})`);
-  const opened = await request('bionic-open', { project: NO_PROJECT, session: recent.id, title: 'HR E2E attach test' });
+  log(`  opening the fixture chat (${fixtureChat.sessionId})`);
+  const opened = await request('bionic-open', { project: NO_PROJECT, session: fixtureChat.sessionId, title: 'HR E2E attach test' });
   check(opened.t === 'created' && opened.session && opened.session.harness === 'bionic', `unexpected reply ${JSON.stringify(opened).slice(0, 200)}`);
   const sid1 = opened.session.id;
   const hist = await request('subscribe', { id: sid1, after: 0 });
@@ -160,6 +233,8 @@ async function main() {
   const created = await request('bionic-create', { project: project.id });
   check(created.t === 'created' && created.session, `unexpected reply ${JSON.stringify(created).slice(0, 200)}`);
   const sid2 = created.session.id;
+  const step4Chat = { label: 'step 4', mapFile: MAP_FILE, key: `control-${sid2}.json` };
+  tracked.push(step4Chat);
   await request('subscribe', { id: sid2, after: 0 });
   await request('send', { id: sid2, text: PROMPT });
   const textOf = () => events(sid2).filter((e) => e.kind === 'text').map((e) => e.text).join('');
@@ -169,11 +244,11 @@ async function main() {
   check(st !== 'running' && st !== 'waiting', `the session did not settle within 120s${errorsOf(sid2).length ? ` (errors: ${errorsOf(sid2).join(' | ')})` : ''}`);
   check(/BRIDGE TEST OK/.test(textOf()), `reply did not contain "BRIDGE TEST OK": ${JSON.stringify(textOf().slice(0, 200))}${errorsOf(sid2).length ? ` (errors: ${errorsOf(sid2).join(' | ')})` : ''}`);
   // The driver records which Bionic chat it created, keyed by the session's control file.
-  let bionicSid = null;
-  try { bionicSid = JSON.parse(fs.readFileSync(path.join(TMP, 'bionic-sessions.json'), 'utf8'))[`control-${sid2}.json`].sessionId; } catch {}
+  // Only from our own map, never by name: the phone's chats can have the same name.
+  const bionicSid = (readMapEntry(MAP_FILE, `control-${sid2}.json`) || {}).sessionId;
   const mid = (await request('bionic-list')).sessionsByProject[project.id] || [];
-  if (!bionicSid) bionicSid = (mid.find((s) => /Harness Remote chat/.test(s.name)) || {}).id;
-  check(bionicSid, 'could not find the Bionic chat id of the new chat');
+  check(bionicSid, `the driver did not record the new chat's Bionic id in ${MAP_FILE}`);
+  check(mayDelete(bionicSid), `the chat ${bionicSid} is not new in this run; not deleting it`);
   check(mid.some((s) => s.id === bionicSid), `the new chat ${bionicSid} is not listed in the project`);
   log(`  Bionic chat ${bionicSid}; project now has ${mid.length} chats (was ${countBefore})`);
 
@@ -187,6 +262,7 @@ async function main() {
   });
   check(del.code === 0 && del.r && del.r.ok === true, `--delete-session failed: ${del.out.trim().slice(0, 300)}`);
   log('  test chat deleted in Bionic');
+  step4Chat.expectGone = true; // deleted here; the final cleanup only verifies it is gone
 
   step = 'step 6 (bionic-list again)';
   const list3 = await request('bionic-list');
@@ -199,11 +275,9 @@ async function main() {
 
 try {
   await main();
-  clearTimeout(watchdog);
-  finish(true);
+  await finish(true);
 } catch (e) {
-  clearTimeout(watchdog);
   let detail = e instanceof Fail ? e.message : (e && e.stack) || String(e);
   if (!(await bionicUp())) detail = `Bionic debug port closed (${detail})`;
-  finish(false, detail);
+  await finish(false, detail);
 }
