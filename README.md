@@ -190,6 +190,7 @@ Notes:
 - **Questions:** Bionic's questions arrive as approval cards with Bionic's own choices. If you turned off "Ask before commands and edits" for the session, Bionic's permission requests are allowed once automatically. Everything else, including shell-command confirmations, still asks. Change Bionic's shell mode in the Bionic app if you want fewer prompts.
 - **Messages sent while Bionic works** go into Bionic's queue as steering messages. ⚡ Send now stops the current run first.
 - **Working on a Bionic chat from the phone:**
+  - **Claude work log:** when Bionic runs the vibe harness (a Claude call through `claude_cli.py -T`), the driver tails the run's live work log and streams it under the running tool card (`[run]`, `[tool]`, `[thinking]` lines, ending with *Claude finished.*), so a long Claude call shows progress instead of sitting silent. A stop in Bionic shows *Stopped on the PC* and the next message is delivered (one automatic retry if the run never started), not a fake rejection.
   - **Photos:** attach up to 4 in any chat; Bionic's agent sees them (it runs on a model through LM Studio, so pick a vision-capable model for the chat if the photos matter).
   - **Rename, move, side chat:** the ⋮ menu on a chat card in the Bionic hub. Rename changes the title in Bionic itself. Move picks the destination project (Bionic re-IDs the chat on a cross-project move; the bridge follows the new id and the chat keeps working, but the phone's session is now the new chat id). Side chat starts a new Bionic chat that branches from the current point and opens it as its own session.
   - **Model and effort:** in a Bionic chat, tap the status line under the title to open the Bionic section of the settings dialog. Pick a model (the models already in use in your Bionic chats are offered as chips, or type any `publisher/name`) and/or an effort level. **This starts a new chat with that model and effort** in the same project, because Bionic can't change an existing chat's model in place. The app moves you into the new chat.
@@ -215,6 +216,10 @@ The `vibe` harness runs a real Claude agent from the phone: it starts the [vibe]
 - **Prompt caching:** the harness sends `cache_control` breakpoints with every request, so a long conversation mostly pays cache-read rates instead of full input rates after the first turn. The session is one long-lived process with its own conversation, so the cached prefix keeps growing and hitting.
 - **Big outputs:** it runs with a 64k output-token cap and writes big files in sections, so a long report doesn't die mid-write.
 - No local model is needed for vibe; the app hides the local model picker for it.
+
+### Delegating to Claude from Bionic
+
+The Bionic agent can delegate work to a Claude agent and watch it happen: `bridge/delegate.mjs` runs a vibe session through this bridge, so the run shows live in the app (and the bridge page) like any other session, and each `wait` prints Claude's new thinking, tool calls and replies back into the Bionic chat. Built-in watchdog: no activity for 5 minutes stops the run; there is no total time cap. `bridge/DELEGATE.md` documents the protocol. This is the way to delegate from Bionic; launching the harness detached with a log file is retired.
 
 ## Configuration
 

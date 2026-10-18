@@ -1146,6 +1146,10 @@ function piRecordHandler(s, p) {
         if (!o.parentToolCallId) { p.lastTool = o.toolName; setActivity('running', `Running ${o.toolName}`); }
         streamFlush();
         pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined });
+        // The arguments preview streamed while the call was written is not output: clear it, so the card
+        // says "Running… no output yet" until real output (tool_execution_update) arrives.
+        p.progress.delete(o.toolCallId);
+        broadcastProgress(s, o.toolCallId, '');
         return;
       case 'tool_execution_update': {
         const text = contentText(o.partialResult);
@@ -1187,10 +1191,11 @@ function piRecordHandler(s, p) {
         }
         return;
       case 'extension_error':
-        pushEvent(s, { kind: 'err', text: `Extension error (${o.event}): ${o.error}\n` });
+        pushEvent(s, { kind: 'err', text: `${p.harness && p.harness.id === 'bionic' ? 'Bionic' : 'Extension error'} (${o.event}): ${o.error}\n` });
         return;
       case 'response':
-        if (o.success === false) pushEvent(s, { kind: 'err', text: `pi rejected ${o.command}: ${o.error || 'unknown error'}\n` });
+        // bionic-driver errors already say what happened and what to do; pi's are prefixed with the command.
+        if (o.success === false) pushEvent(s, { kind: 'err', text: p.harness && p.harness.id === 'bionic' ? `${o.error || 'Bionic reported an unknown error'}\n` : `pi rejected ${o.command}: ${o.error || 'unknown error'}\n` });
         return;
       default:
     }
