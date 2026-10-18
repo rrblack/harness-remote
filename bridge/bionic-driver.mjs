@@ -179,6 +179,17 @@ const AGENT = String.raw`(function (ID, BINDING) {
       }
     } catch (e) {}
 
+    // Values a new chat's settings may take, so the driver can drop an unsupported one (and say so)
+    // instead of failing createSession. An enum or a union of string literals.
+    const createEnums = {};
+    try {
+      const req = shapeOf(shapeOf(iface.rpcEndpoints.get('createSession').parameter).request);
+      const rl = shapeOf(req.inferenceConfig).reasoningLevel;
+      let levels = enumOf(rl);
+      if (!levels.length) levels = optionsOf(rl).map(literalOf).filter((v) => typeof v === 'string');
+      if (levels.length) createEnums.reasoningLevel = levels;
+    } catch (e) {}
+
     // Same tunnel and credentials as Bionic's own UI (the passkey is a constant in the bundle).
     const connectNs = (ns, ifc) => {
       const [r1, i1] = d.B.BufferedEvent.create();
@@ -191,7 +202,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
     A.client = A.ns.sessions.client;
     A.device = d.L.localDeviceLocation;
     A.pingTimer = setInterval(() => { if (Date.now() - A.lastPing > 45000) A.dispose(); }, 15000);
-    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, device: A.device };
+    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, createEnums, device: A.device };
     return A.attached;
   };
 
@@ -487,18 +498,38 @@ async function openSession() {
     return;
   }
   // A new Bionic chat can carry a model + effort (the existing session can't change them later).
-  const request = { sessionName: SESSION_NAME };
-  const newModel = String(process.env.BIONIC_NEW_MODEL || '').trim();
-  const newEffort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
-  if (newModel) request.modelSpecifier = { type: 'indexed', indexedModelIdentifier: newModel };
-  if (newEffort) request.inferenceConfig = { reasoningLevel: newEffort };
-  let r;
-  try {
-    r = await agent('rpc', 'createSession', { ...scope(), request });
-  } catch (e) {
-    if (MODE !== 'create-in' || !/does not match this Bionic version/.test(e.message)) throw e;
-    r = await agent('rpc', 'createSession', { ...scope(), request: { sessionName: SESSION_NAME } }); // this Bionic names chats itself
+  // A value this Bionic rejects is dropped on its own (the other one is kept) and the phone is told.
+  let model = String(process.env.BIONIC_NEW_MODEL || '').trim();
+  let effort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
+  const dropped = [];
+  const levels = (meta.createEnums && meta.createEnums.reasoningLevel) || [];
+  if (effort && levels.length && !levels.includes(effort)) {
+    dropped.push(`effort "${effort}" (this Bionic accepts ${levels.join(', ')})`);
+    effort = '';
   }
+  const request = () => {
+    const q = { sessionName: SESSION_NAME };
+    if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
+    if (effort) q.inferenceConfig = { reasoningLevel: effort };
+    return q;
+  };
+  let r;
+  for (;;) {
+    try {
+      r = await agent('rpc', 'createSession', { ...scope(), request: request() });
+      break;
+    } catch (e) {
+      const m = String(e.message || e);
+      if (MODE !== 'create-in' || !/does not match this Bionic version/.test(m) || (!model && !effort)) throw e;
+      const why = m.replace(/^[\s\S]*?does not match this Bionic version: /, '');
+      // The schema issue names the failing field. One that names neither drops both (the old behavior), but still says so.
+      const badEffort = !!effort && /inferenceConfig|reasoningLevel/.test(m);
+      const badModel = !!model && /modelSpecifier/.test(m);
+      if (effort && (badEffort || !badModel)) { dropped.push(`effort "${effort}" (${why})`); effort = ''; }
+      if (model && (badModel || !badEffort)) { dropped.push(`model "${model}" (${why})`); model = ''; }
+    }
+  }
+  if (dropped.length) out({ type: 'note', text: `This new Bionic chat started without ${dropped.join(' and ')}. Bionic's default is used instead.` });
   bionic.sessionId = r.sessionId;
   bionic.restored = false;
   saveMapping(r.sessionId);

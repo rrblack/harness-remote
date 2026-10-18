@@ -1513,12 +1513,14 @@ function bionicTarget(msg, need) {
 function setBionicSessionInMap(sessionId, project, bionicId) {
   try {
     const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
-    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+    let map = {};
+    // A missing map just starts empty; an unreadable one is left alone (it holds other sessions' chats).
+    try { map = JSON.parse(fs.readFileSync(mapFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
     map[`control-${sessionId}.json`] = { project, sessionId: bionicId, at: Date.now() };
     const tmp = `${mapFile}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
     fs.renameSync(tmp, mapFile);
-  } catch (e) { warn(`could not update the Bionic session map: ${e.message}`); }
+  } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
 }
 
 // Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
@@ -2108,18 +2110,28 @@ async function handle(c, raw) {
         // Bionic re-IDs the chat on a cross-project move; the old id is dead. Re-adopt the new one
         // everywhere, then restart the attached driver (it still holds the old id in memory).
         const newId = (r.session && r.session.id) || t.sessionId;
-        if (t.s) {
-          t.s.bionicProject = dest;
-          t.s.bionicSession = newId;
-          t.s.bionicMode = 'attach'; // respawn attaches to the chat by id instead of creating
-          t.s.bionicReplayed = true; // the transcript already has the history; do not replay it again
-          setBionicSessionInMap(t.s.id, dest, newId);
-          const p = procs.get(t.s.id);
-          if (p) { quietKill(p); startProcess(t.s, harnessList().find((x) => x.id === 'bionic'), null); }
-          pushEvent(t.s, { kind: 'status', text: 'Moved to another Bionic project' });
-          broadcastSessions();
-          return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
+        // Every bridge session on the old chat moves with it: the one this came from (msg.id) and any opened
+        // from the hub or created on the phone (matched through resolveBionicSession). A session left on the
+        // old id would watch a dead chat, and its restarted driver would make a new empty chat in the old project.
+        const onChat = [...sessions.values()].filter((x) => {
+          if (x.harness !== 'bionic') return false;
+          const b = resolveBionicSession(x);
+          return !!b && b.project === t.project && b.sessionId === t.sessionId;
+        });
+        if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
+        const bh = harnessList().find((x) => x.id === 'bionic');
+        for (const x of onChat) {
+          x.bionicProject = dest;
+          x.bionicSession = newId;
+          x.bionicMode = 'attach'; // respawn attaches to the chat by id instead of creating
+          x.bionicReplayed = true; // the transcript already has the history; do not replay it again
+          setBionicSessionInMap(x.id, dest, newId);
+          const p = procs.get(x.id);
+          if (p) { quietKill(p); startProcess(x, bh, null); } // the live driver still holds the old id
+          pushEvent(x, { kind: 'status', text: 'Moved to another Bionic project' });
         }
+        if (onChat.length) broadcastSessions();
+        if (t.s) return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
         return reply({ t: 'ok', bionicSession: newId });
       }
       case 'bionic-side-chat': {
@@ -2236,7 +2248,48 @@ function json(res, status, obj) {
 
 // ---------------------------------------------------------------- http server
 
+// Every HTTP request goes through here: an unexpected exception answers 500 instead of becoming an
+// unhandled rejection, which would take the whole bridge (and every running session) down.
 async function onRequest(req, res) {
+  try {
+    await routeRequest(req, res);
+  } catch (e) {
+    let where = '';
+    try { where = new URL(req.url, 'http://x').pathname; } catch {} // never log the query (it can hold a token)
+    console.error(`HTTP ${req.method} ${where || '(bad URL)'} failed: ${(e && e.stack) || e}`);
+    try {
+      if (!res.headersSent) json(res, 500, { error: `The bridge hit an unexpected error: ${(e && e.message) || e}` });
+      else res.destroy();
+    } catch {}
+  }
+}
+
+// GET /file serves only Bionic's projects store (it holds each project's workspace, the folder Bionic's
+// agent works in) and the folders of sessions open on this bridge; never the bridge's own config folder.
+// Not the bridge roots: those default to the whole computer, which would expose ~/.ssh and API keys.
+const isUnder = (child, dir) => samePath(child).startsWith(samePath(dir.endsWith(path.sep) ? dir : dir + path.sep));
+
+function fileScopeDirs() {
+  const dirs = [];
+  const add = (p) => { try { const r = realpath(p); if (safeIsDir(r)) dirs.push(r); } catch {} };
+  add(BIONIC_PROJECTS_DIR);
+  // Each project's workspace by its real path too, in case it is a link to a folder elsewhere.
+  try { for (const id of fs.readdirSync(BIONIC_PROJECTS_DIR)) add(path.join(BIONIC_PROJECTS_DIR, id, 'workspace')); } catch {}
+  let home = '';
+  try { home = realpath(os.homedir()); } catch {}
+  for (const s of sessions.values()) {
+    let r;
+    try { r = realpath(s.cwd); } catch { continue; }
+    // A session in a drive root or the user folder (a Bionic chat whose project folder is missing falls
+    // back to home) must not open the whole drive or ~/.ssh.
+    if (samePath(r) === samePath(path.parse(r).root)) continue;
+    if (home && (samePath(r) === samePath(home) || isUnder(home, r))) continue;
+    if (safeIsDir(r)) dirs.push(r);
+  }
+  return dirs;
+}
+
+async function routeRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
     res.writeHead(200, {
@@ -2280,25 +2333,37 @@ async function onRequest(req, res) {
   }
   if (req.method === 'GET' && url.pathname === '/file') {
     // Streams a single file from the computer to the phone. Token-checked (Bearer or ?token=) and
-    // confined to the bridge's roots, the same way the folder browser is. Paths escape and symlinks
-    // are resolved by insideRoots() before the file is read.
+    // limited to fileScopeDirs(): Bionic project files and the folders of open sessions, never the
+    // bridge config folder. The path is checked after realpath, so ".." and symlinks can't escape.
     const token = (req.headers.authorization || '').startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
     if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
     const want = String(url.searchParams.get('path') || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
     if (!want) return json(res, 400, { error: 'Missing ?path=' });
-    const real = insideRoots(path.resolve(want));
-    if (!real) return json(res, 403, { error: 'That file is outside the folders this bridge allows' });
+    const resolved = path.resolve(want);
+    let real = null;
+    try { real = realpath(resolved); } catch {}
+    const target = real || resolved; // a missing file is judged by where it would be (404 inside the scope, 403 outside)
+    let cfgDir = path.dirname(configPath);
+    try { cfgDir = realpath(cfgDir); } catch {}
+    if (isUnder(target, cfgDir) || isUnder(resolved, path.dirname(configPath)) || !fileScopeDirs().some((d) => isUnder(target, d))) {
+      return json(res, 403, { error: 'Only files in Bionic projects or in the folder of a session open on this bridge can be downloaded' });
+    }
+    if (!real) return json(res, 404, { error: 'No such file' });
     let st;
     try { st = fs.statSync(real); } catch { return json(res, 404, { error: 'No such file' }); }
     if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
     if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
     const ext = path.extname(real).toLowerCase();
     const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip' };
-    const safeName = path.basename(real).replace(/["\\\r\n]/g, '_');
+    // Header values must be Latin-1 (Node throws ERR_INVALID_CHAR otherwise), so filename= is plain ASCII
+    // and filename* (RFC 6266 / 5987) carries the real UTF-8 name for clients that read it.
+    const name = path.basename(real);
+    const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_').trim() || 'download';
+    const utf8Name = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     res.writeHead(200, {
       'content-type': MIME[ext] || 'application/octet-stream',
       'content-length': st.size,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`,
       'cache-control': 'no-store',
     });
     const stream = fs.createReadStream(real);

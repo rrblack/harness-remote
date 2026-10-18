@@ -12,7 +12,8 @@
 //   5. start a new chat with an effort level (bionic-set-effort, the model/effort fallback)
 //   6. a vibe (Claude API) session answers a prompt
 //   6b. a vibe session switches model + effort in place (set-model / set-effort; no prompt, no credits)
-//   7. the /file endpoint streams a file (token + roots checked)
+//   7. the /file endpoint streams a file from the throwaway project's workspace (token + download scope
+//      checked: Bionic projects and open-session folders only, never the bridge config; non-ASCII names)
 // Cleanup deletes the test bridge sessions and Bionic chats. Prints "E2E PASS" or "E2E FAIL: <step> — <detail>".
 // Exit code 0 / 1.
 
@@ -35,6 +36,7 @@ const DST_NAME = 'Harness Remote E2E Move';
 const DST_DIR = 'C:\\Users\\Kyle\\Documents\\Claude Projects\\HR-E2E-move';
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const TMP = path.join(os.tmpdir(), 'harness-remote-phase2-e2e');
+const BIONIC_PROJECTS = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 
 const log = (m) => console.log(m);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -52,10 +54,12 @@ let bridge = null;
 let ws = null;
 const bridgeSid = [];   // bridge session ids to delete
 const bionicChats = []; // [project, session] pairs to delete in Bionic
+const tempFiles = [];   // files written into the throwaway project's workspace
 // Delete the throwaway Bionic chats BEFORE the process exits: fire-and-forget children die with
 // the shell's process tree on Windows, so a leftover chat would survive every failed run.
 async function cleanup() {
   try { ws && ws.close(); } catch {}
+  for (const f of tempFiles) { try { fs.unlinkSync(f); } catch {} }
   try { bridge && bridge.exitCode === null && bridge.kill(); } catch {}
   for (const [proj, sid] of bionicChats) {
     try { await driverOneShot(['--delete-session', proj, sid], 15000); } catch {}
@@ -320,7 +324,12 @@ async function main() {
   log('  vibe switched to haiku + low effort in place (no restart, no prompt sent)');
 
   step = 'step 7 (/file endpoint)';
-  const fpath = path.join(TMP, 'download-me.txt');
+  // /file serves Bionic project files and open-session folders only, so the test file lives in the
+  // throwaway project's workspace (the folder Bionic's agent works in).
+  const fdir = path.join(BIONIC_PROJECTS, src.id, 'workspace');
+  fs.mkdirSync(fdir, { recursive: true });
+  const fpath = path.join(fdir, 'hr-e2e-download-me.txt');
+  tempFiles.push(fpath);
   fs.writeFileSync(fpath, 'phase2 file download test');
   const fileRes = await fetch(`http://127.0.0.1:${port}/file?path=${encodeURIComponent(fpath)}`, { headers: { authorization: `Bearer ${token}` } });
   check(fileRes.status === 200, `GET /file answered ${fileRes.status}`);
@@ -331,7 +340,34 @@ async function main() {
   check(noTok.status === 401, `GET /file without a token should be 401 (got ${noTok.status})`);
   const outside = await fetch(`http://127.0.0.1:${port}/file?path=${encodeURIComponent('C:\\Windows\\System32\\drivers\\etc\\hosts')}`, { headers: { authorization: `Bearer ${token}` } });
   check(outside.status === 403 || outside.status === 404, `a file outside roots should be refused (got ${outside.status})`);
-  log('  /file streams the file, and refuses no-token / out-of-root requests');
+  const fileGet = (p) => fetch(`http://127.0.0.1:${port}/file?path=${encodeURIComponent(p)}`, { headers: { authorization: `Bearer ${token}` } });
+  // A name outside Latin-1 used to crash the whole bridge (ERR_INVALID_CHAR in the header).
+  const uname = 'hr-e2e r\u00e9sum\u00e9 \u2013 \u5831\u544a \u2713.txt';
+  const upath = path.join(fdir, uname);
+  tempFiles.push(upath);
+  fs.writeFileSync(upath, 'unicode name');
+  const uRes = await fileGet(upath);
+  check(uRes.status === 200, `GET /file for a non-ASCII name answered ${uRes.status}`);
+  const ucd = uRes.headers.get('content-disposition') || '';
+  const ustar = /filename\*=UTF-8''([^;\s]+)/.exec(ucd);
+  check(ustar && decodeURIComponent(ustar[1]) === uname, `filename* does not carry the real name (${ucd})`);
+  check(/filename="[\x20-\x7e]+"/.test(ucd), `filename= is not plain ASCII (${ucd})`);
+  check((await uRes.text()) === 'unicode name', 'non-ASCII file body mismatch');
+  const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.status, () => 0);
+  check(health === 200, 'the bridge is not answering after the non-ASCII download');
+  // A file in the folder of an open session (the vibe session above) is allowed.
+  const vfile = path.join(vcwd, 'session-file.txt');
+  fs.writeFileSync(vfile, 'session folder file');
+  const vRes = await fileGet(vfile);
+  check(vRes.status === 200 && (await vRes.text()) === 'session folder file', `a file in an open session's folder should download (got ${vRes.status})`);
+  // Outside the scope: a plain temp folder no session uses, and the bridge's own config.
+  const loose = path.join(TMP, 'download-me.txt');
+  fs.writeFileSync(loose, 'not for the phone');
+  const looseRes = await fileGet(loose);
+  check(looseRes.status === 403, `a file outside Bionic projects and session folders should be 403 (got ${looseRes.status})`);
+  const cfgRes = await fileGet(path.join(cfgDir, 'config.json'));
+  check(cfgRes.status === 403, `the bridge config should be 403 (got ${cfgRes.status})`);
+  log('  /file streams the file (also with a non-ASCII name), and refuses no-token / out-of-scope / config requests');
 
   step = 'cleanup';
   for (const id of [...bridgeSid]) { try { await request('delete', { id }, 15000); } catch (e) { log(`  delete ${id}: ${e.message}`); } }
