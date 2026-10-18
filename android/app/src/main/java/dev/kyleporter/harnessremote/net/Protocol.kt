@@ -48,6 +48,9 @@ data class HarnessInfo(
     val available: Boolean,
     val reason: String?,
     val command: String,
+    /** Cloud API models the harness can switch between in place (vibe); null for local-model harnesses. */
+    val apiModels: List<String>? = null,
+    val defaultModel: String = "",
 )
 
 data class Hello(
@@ -206,6 +209,8 @@ fun parseHarness(o: JSONObject) = HarnessInfo(
     available = o.optBoolean("available"),
     reason = o.strOrNull("reason"),
     command = o.str("command"),
+    apiModels = o.optJSONArray("apiModels").strings().ifEmpty { null },
+    defaultModel = o.str("defaultModel"),
 )
 
 fun parseHello(o: JSONObject) = Hello(

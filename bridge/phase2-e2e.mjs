@@ -11,6 +11,7 @@
 //   4. move the chat to another project (bionic-move)
 //   5. start a new chat with an effort level (bionic-set-effort, the model/effort fallback)
 //   6. a vibe (Claude API) session answers a prompt
+//   6b. a vibe session switches model + effort in place (set-model / set-effort; no prompt, no credits)
 //   7. the /file endpoint streams a file (token + roots checked)
 // Cleanup deletes the test bridge sessions and Bionic chats. Prints "E2E PASS" or "E2E FAIL: <step> — <detail>".
 // Exit code 0 / 1.
@@ -296,6 +297,27 @@ async function main() {
   const vst = await waitForSettle(vsid, 240000, vSeq);
   check(/VIBE OK/.test(textOf(vsid)), `vibe reply did not contain "VIBE OK" (settled as "${vst}"): ${JSON.stringify(textOf(vsid).slice(0, 200))} (${errorsOf(vsid).join(' | ')})`);
   log(`  vibe answered: ${JSON.stringify(textOf(vsid).trim().slice(0, 80))}`);
+
+  step = 'step 6b (vibe model/effort switch)';
+  check(Array.isArray(hv.apiModels) && hv.apiModels.includes('haiku') && hv.defaultModel === 'opus', `hello does not carry vibe's apiModels/defaultModel: ${JSON.stringify({ apiModels: hv.apiModels, defaultModel: hv.defaultModel })}`);
+  const swcwd = path.join(TMP, 'vibe-switch-workdir');
+  fs.mkdirSync(swcwd, { recursive: true });
+  const swc = await request('create', { harness: 'vibe', cwd: swcwd, permissions: 'ask', review: false, title: 'Phase2 vibe switch' });
+  check(swc.t === 'created' && swc.session, `vibe create: unexpected reply ${JSON.stringify(swc).slice(0, 200)}`);
+  const swid = swc.session.id;
+  bridgeSid.push(swid);
+  const sm = await request('set-model', { id: swid, model: 'haiku', provider: '' });
+  check(sm.t === 'ok', `set-model haiku: unexpected reply ${JSON.stringify(sm).slice(0, 200)}`);
+  await wait((o) => o.t === 'event' && o.id === swid && o.ev.kind === 'status' && /haiku/.test(o.ev.text || ''), 10000, 'a status event naming haiku');
+  const bad = await request('set-model', { id: swid, model: 'qwen3:8b', provider: '' }).then(() => null, (e) => e);
+  check(bad && /Pick one of/.test(bad.message), `set-model with a non-API model should be refused (${bad ? bad.message : 'it was accepted'})`);
+  const sef = await request('set-effort', { id: swid, level: 'low' });
+  check(sef.t === 'ok', `set-effort low: unexpected reply ${JSON.stringify(sef).slice(0, 200)}`);
+  const swsum = (await request('list')).sessions.find((x) => x.id === swid);
+  check(swsum && swsum.model === 'haiku' && swsum.thinking === 'low', `session summary did not keep the choice: ${JSON.stringify(swsum && { model: swsum.model, thinking: swsum.thinking })}`);
+  await request('delete', { id: swid }, 15000);
+  bridgeSid.splice(bridgeSid.indexOf(swid), 1);
+  log('  vibe switched to haiku + low effort in place (no restart, no prompt sent)');
 
   step = 'step 7 (/file endpoint)';
   const fpath = path.join(TMP, 'download-me.txt');

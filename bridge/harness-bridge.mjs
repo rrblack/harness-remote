@@ -244,6 +244,10 @@ const PRESETS = [
     // Not requiresModel: it is a Claude API model, not a local one, so the app hides the local picker.
     args: [VIBE_SCRIPT, '--rpc', '-d', '{cwd}', '--session-id', 'harness-remote-{session}', '-m', 'opus', '-e', 'high', '-t', '65536'],
     effort: true,
+    // Claude API models the phone can switch between mid-session (set_model record; claude_cli.py resolves
+    // the aliases). The baked -m/-e above are only the defaults: startProcess re-applies the session's choice.
+    apiModels: ['haiku', 'sonnet', 'opus', 'fable', 'fast', 'smart'],
+    defaultModel: 'opus',
   },
 ];
 const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
@@ -328,6 +332,8 @@ function publicHarness(h) {
     models: providersOf(h).length ? providersOf(h) : null,
     requiresModel: !!h.requiresModel,
     effort: !!h.effort,
+    apiModels: Array.isArray(h.apiModels) && h.apiModels.length ? h.apiModels.map(String) : null,
+    defaultModel: h.defaultModel ? String(h.defaultModel) : '',
     images: h.mode === 'rpc' ? 'native' : 'files',
     available: !unavailableReason(h),
     reason: unavailableReason(h),
@@ -1373,6 +1379,12 @@ function startProcess(s, harness, prompt) {
   const p = { child, harness: h, rpc, buf: { out: '', err: '' }, flushTimer: null, waitTimer: null, tail: '' };
   procs.set(s.id, p);
   if (!rpc) setState(s, 'running');
+  // API-model harnesses (vibe) start with the preset's baked -m/-e; send the session's own choice first thing
+  // (before any prompt) so a restarted process matches what the phone shows. pi and bionic have no apiModels.
+  if (rpc && Array.isArray(h.apiModels) && h.apiModels.length) {
+    if (s.model) rpcWrite(p, { type: 'set_model', model: s.model });
+    if (s.thinking) rpcWrite(p, { type: 'set_thinking_level', level: s.thinking });
+  }
 
   const flush = () => {
     p.flushTimer = null;
@@ -1688,6 +1700,18 @@ function quietKill(p) {
 function setModel(s, model, provider) {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
+  if (Array.isArray(h.apiModels) && h.apiModels.length) {
+    // Cloud API harness (vibe): switch in place, like /model on the PC. No restart, no provider; the
+    // conversation stays in the process and the new model answers from the next turn.
+    const want = String(model ?? '').trim();
+    if (!h.apiModels.includes(want)) throw new Error(`${h.name || h.id} can't use "${want}". Pick one of: ${h.apiModels.join(', ')}`);
+    s.model = want;
+    const p = procs.get(s.id);
+    if (p && p.rpc) rpcWrite(p, { type: 'set_model', model: want }); // not running: applied on the next spawn
+    pushEvent(s, { kind: 'status', text: `Model: ${want}` });
+    broadcastSessions();
+    return;
+  }
   const providers = providersOf(h);
   if (!model) throw new Error('Pick a model');
   s.model = String(model);
