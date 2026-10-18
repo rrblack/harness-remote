@@ -2,6 +2,7 @@ package dev.kyleporter.harnessremote.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,8 +16,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
@@ -24,12 +31,19 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -38,13 +52,20 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,58 +83,54 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
-/** Every project and chat of the Bionic desktop app on the connected computer, like Bionic's own sidebar. */
+/**
+ * Every project and chat of the Bionic desktop app on the connected computer, like Bionic's own sidebar.
+ * Screen actions live in the top bar, a chat's actions in the dropdown on its ⋮, and results and errors
+ * in a snackbar, so the list only ever holds projects and chats.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BionicScreen(hub: Hub, client: BridgeClient) {
     val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
     var catalog by remember { mutableStateOf<BionicCatalog?>(null) }
     var loading by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var loadFailed by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf<String?>(null) }
     var newProject by remember { mutableStateOf(false) }
     var again by remember { mutableStateOf(false) }
-    var menuChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var menuFor by remember { mutableStateOf<String?>(null) } // chat id whose dropdown is open
     var renameChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var moveChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
 
-    // A refresh asked for while one is running (e.g. right after creating a project) runs once more after it.
+    fun say(text: String) {
+        scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
+    }
+
+    // A refresh asked for while one is running (e.g. right after a rename) runs once more after it.
     fun refresh() {
         if (loading) { again = true; return }
+        loading = true
         scope.launch {
-            loading = true
             do {
                 again = false
                 runCatching { parseBionicList(client.bionicList()) }
-                    .onSuccess { catalog = it; error = null }
-                    .onFailure { error = it.message ?: "Could not read Bionic's chats" }
+                    .onSuccess { catalog = it; loadFailed = false }
+                    .onFailure { loadFailed = true; say(it.message ?: "Could not read Bionic's chats") }
             } while (again)
             loading = false
         }
     }
 
     // Opening a chat or starting one creates a bridge session; then the normal chat screen takes over.
+    // busy is set before launching, so a second tap in the same frame can't start a second chat.
     fun open(label: String, block: suspend () -> SessionSummary) {
         if (busy != null) return
+        busy = label
         scope.launch {
-            busy = label
-            error = null
             runCatching { block() }
                 .onSuccess { hub.route.value = Route.Session(it.id) }
-                .onFailure { error = it.message ?: "Could not open the chat" }
-            busy = null
-        }
-    }
-
-    // Rename and move act on the chat inside Bionic; when done the hub list refreshes.
-    fun act(label: String, block: suspend () -> Unit) {
-        if (busy != null) return
-        scope.launch {
-            busy = label
-            error = null
-            runCatching { block() }
-                .onSuccess { refresh() }
-                .onFailure { error = it.message ?: "Bionic did not do that" }
+                .onFailure { say(it.message ?: "Could not open the chat") }
             busy = null
         }
     }
@@ -122,43 +139,50 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
 
     Scaffold(
         containerColor = Black,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
-                navigationIcon = {
-                    IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-                },
-                title = { Text("Bionic", fontWeight = FontWeight.SemiBold) },
-                actions = {
-                    TextButton(onClick = { newProject = true }) {
-                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("New project")
-                    }
-                    IconButton(onClick = { refresh() }) { Icon(Icons.Filled.Refresh, "Refresh") }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
-            )
+            Column {
+                TopAppBar(
+                    navigationIcon = {
+                        IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    },
+                    title = {
+                        Column {
+                            Text("Bionic", fontWeight = FontWeight.SemiBold)
+                            busy?.let { Text(it, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = { newProject = true }) {
+                            Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("New project")
+                        }
+                        IconButton(onClick = { refresh() }) { Icon(Icons.Filled.Refresh, "Refresh") }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
+                )
+                // Work in progress shows here, under the title, never as a row in the list.
+                if (busy != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Red)
+            }
         },
     ) { pad ->
         PullToRefreshBox(isRefreshing = loading, onRefresh = { refresh() }, modifier = Modifier.fillMaxSize().padding(pad)) {
             LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp)) {
-                error?.let { e -> item(key = "error") { Text(e, color = Red, modifier = Modifier.padding(bottom = 12.dp)) } }
-                busy?.let { b ->
-                    item(key = "busy") {
-                        Row(Modifier.padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = OffWhite)
-                            Spacer(Modifier.width(10.dp))
-                            Text(b, color = Gray)
-                        }
-                    }
-                }
                 val c = catalog
                 when {
                     c == null -> item(key = "loading") {
-                        Text(if (loading) "Asking Bionic for its projects…" else "Pull down to load Bionic's projects.", color = Gray)
+                        Text(
+                            when {
+                                loading -> "Asking Bionic for its projects…"
+                                loadFailed -> "Could not load Bionic's projects. Pull down to try again."
+                                else -> "Pull down to load Bionic's projects."
+                            },
+                            color = Gray,
+                        )
                     }
                     c.projects.isEmpty() -> item(key = "empty") {
-                        Text("No Bionic projects yet — create one or open Bionic on your PC.", color = Gray)
+                        Text("No Bionic projects yet. Create one with New project, or open Bionic on your PC.", color = Gray)
                     }
                     else -> c.projects.forEach { p ->
                         item(key = "p:${p.id}") {
@@ -179,20 +203,37 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
                                 Row(Modifier.fillMaxWidth().clickable(enabled = busy == null) {
                                     open("Opening ${chat.name}…") { client.bionicOpen(p.id, chat.id, chat.name) }
                                 }, verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp).weight(1f)) {
-                                        Text(chat.name, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Column(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp).weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(chat.name, Modifier.weight(1f, fill = false), fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            if (chat.updatedAt > 0) {
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(chat.updatedAt)), color = Gray, fontSize = 11.sp, maxLines = 1)
+                                            }
+                                        }
                                         Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            listOfNotNull(
-                                                chat.model.ifBlank { null },
-                                                if (chat.updatedAt > 0) DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(chat.updatedAt)) else null,
-                                            ).joinToString(" · "),
-                                            color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                        )
+                                        Text(chatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
-                                    IconButton(onClick = { menuChat = p to chat }, enabled = busy == null) {
-                                        Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                                    Box {
+                                        IconButton(onClick = { menuFor = chat.id }, enabled = busy == null) {
+                                            Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                                        }
+                                        val canMove = c.projects.size > 1
+                                        DropdownMenu(expanded = menuFor == chat.id, onDismissRequest = { menuFor = null }) {
+                                            DropdownMenuItem(text = { Text("Rename…") }, onClick = { menuFor = null; renameChat = p to chat })
+                                            DropdownMenuItem(
+                                                text = { Text(if (canMove) "Move to another project…" else "Move (no other project)") },
+                                                enabled = canMove,
+                                                onClick = { menuFor = null; moveChat = p to chat },
+                                            )
+                                            DropdownMenuItem(text = { Text("New side chat") }, onClick = {
+                                                menuFor = null
+                                                open("Starting a side chat…") { client.bionicSideChatIn(p.id, chat.id) }
+                                            })
+                                        }
                                     }
+                                    // The whole card opens the chat; the chevron says so.
+                                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Gray, modifier = Modifier.padding(end = 10.dp))
                                 }
                             }
                         }
@@ -205,103 +246,162 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
     if (newProject) {
         NewBionicProjectDialog(hub, client, onDismiss = { newProject = false }, onCreated = {
             newProject = false
+            say("Project created")
             refresh()
         })
     }
 
-    // Chat options: rename, move, side chat. All act inside Bionic; the hub list follows.
-    menuChat?.let { (p, chat) ->
-        AlertDialog(
-            onDismissRequest = { menuChat = null },
-            containerColor = Surface,
-            title = { Text(chat.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = { Text("What do you want to do with this chat?", color = Gray, fontSize = 13.sp) },
-            confirmButton = {},
-            dismissButton = {
-                Column {
-                    TextButton(onClick = { menuChat = null; renameChat = p to chat }) { Text("Rename") }
-                    if (catalog?.projects.orEmpty().size > 1) {
-                        TextButton(onClick = { menuChat = null; moveChat = p to chat }) { Text("Move to another project") }
-                    }
-                    TextButton(onClick = {
-                        menuChat = null
-                        open("Starting a side chat…") { client.bionicSideChatIn(p.id, chat.id) }
-                    }) { Text("New side chat") }
-                    TextButton(onClick = { menuChat = null }) { Text("Cancel", color = Gray) }
-                }
-            },
-        )
-    }
-
     renameChat?.let { (p, chat) ->
-        var name by remember(chat.id) { mutableStateOf(chat.name) }
-        AlertDialog(
-            onDismissRequest = { if (busy == null) renameChat = null },
-            containerColor = Surface,
-            title = { Text("Rename chat") },
-            text = {
-                OutlinedTextField(
-                    value = name, onValueChange = { name = it.take(120) }, label = { Text("Name") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = busy == null && name.isNotBlank(),
-                    onClick = {
-                        renameChat = null
-                        act("Renaming in Bionic…") { client.bionicRenameChat(p.id, chat.id, name.trim()) }
-                    },
-                ) { Text("Rename") }
-            },
-            dismissButton = { TextButton(onClick = { renameChat = null }, enabled = busy == null) { Text("Cancel") } },
-        )
+        key(chat.id) {
+            RenameChatDialog(
+                chat = chat,
+                onRename = { name -> client.bionicRenameChat(p.id, chat.id, name) },
+                onDone = { name -> renameChat = null; say("Renamed to \u201c$name\u201d"); refresh() },
+                onDismiss = { renameChat = null },
+            )
+        }
     }
 
     moveChat?.let { (p, chat) ->
-        MoveChatDialog(
-            projects = catalog?.projects.orEmpty(),
-            currentProject = p,
-            chatName = chat.name,
-            busy = busy != null,
-            onMove = { dest -> moveChat = null; act("Moving to ${dest.name}…") { client.bionicMoveChat(p.id, chat.id, dest.id) } },
-            onDismiss = { if (busy == null) moveChat = null },
-        )
+        key(chat.id) {
+            MoveChatDialog(
+                projects = catalog?.projects.orEmpty(),
+                currentProject = p,
+                chat = chat,
+                onMove = { dest -> client.bionicMoveChat(p.id, chat.id, dest.id) },
+                onDone = { dest -> moveChat = null; say("Moved to ${dest.name}"); refresh() },
+                onDismiss = { moveChat = null },
+            )
+        }
     }
 }
 
-/** Pick the destination project for a Bionic chat move. Bionic re-IDs the chat on a cross-project move. */
+/** "project · model · effort", as Bionic reports them for this chat. */
+private fun chatSubtitle(p: BionicProject, chat: BionicChat): String =
+    listOf(p.name, chat.model.ifBlank { "default model" }, "effort ${chat.effort.ifBlank { "default" }}").joinToString(" · ")
+
+/**
+ * Stays open while Bionic renames the chat (spinner on the button); a failure is shown inline so the
+ * user can fix the name and retry. The keyboard's Done submits.
+ */
+@Composable
+private fun RenameChatDialog(chat: BionicChat, onRename: suspend (String) -> Unit, onDone: (String) -> Unit, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf(TextFieldValue(chat.name, TextRange(0, chat.name.length))) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val focus = remember { FocusRequester() }
+
+    fun submit() {
+        val n = name.text.trim()
+        if (busy || n.isEmpty()) return
+        if (n == chat.name) { onDismiss(); return }
+        busy = true
+        error = null
+        scope.launch {
+            runCatching { onRename(n) }
+                .onSuccess { onDone(n) }
+                .onFailure { error = it.message ?: "Bionic could not rename the chat"; busy = false }
+        }
+    }
+
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Surface,
+        title = { Text("Rename chat") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = if (it.text.length > 120) it.copy(text = it.text.take(120)) else it; error = null },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    enabled = !busy,
+                    isError = error != null,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+                error?.let { Text(it, color = Red, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy && name.text.isNotBlank(), onClick = { submit() }) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Rename")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+/**
+ * Pick a destination, read what the move does, then confirm. Bionic gives a chat a new id when it moves
+ * across projects; the bridge re-points an open copy on the phone, so the user only needs the plain effect.
+ */
 @Composable
 private fun MoveChatDialog(
     projects: List<BionicProject>,
     currentProject: BionicProject,
-    chatName: String,
-    busy: Boolean,
-    onMove: (dest: BionicProject) -> Unit,
+    chat: BionicChat,
+    onMove: suspend (dest: BionicProject) -> Unit,
+    onDone: (dest: BionicProject) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val others = projects.filter { it.id != currentProject.id }
+    var dest by remember { mutableStateOf(others.singleOrNull()) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {},
+        onDismissRequest = { if (!busy) onDismiss() },
         containerColor = Surface,
-        title = { Text("Move \u201c${chatName}\u201d to…") },
+        title = { Text("Move \u201c${chat.name}\u201d", maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (others.isEmpty()) {
                     Text("There is no other project to move it to.", color = Gray, fontSize = 13.sp)
                 } else {
-                    others.forEach { dest ->
-                        Text(
-                            dest.name,
-                            Modifier.fillMaxWidth().clickable(enabled = !busy) { onMove(dest) }
-                                .padding(vertical = 10.dp, horizontal = 4.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                        HorizontalDivider(color = SurfaceHigh)
+                    Text("From ${currentProject.name} to:", color = Gray, fontSize = 13.sp)
+                    Column(Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState())) {
+                        others.forEach { p ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .selectable(selected = dest?.id == p.id, enabled = !busy, role = Role.RadioButton) { dest = p; error = null }
+                                    .padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(selected = dest?.id == p.id, onClick = null, enabled = !busy, colors = RadioButtonDefaults.colors(selectedColor = Red))
+                                Spacer(Modifier.width(8.dp))
+                                Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            HorizontalDivider(color = SurfaceHigh)
+                        }
+                    }
+                    dest?.let { d ->
+                        Text("The chat keeps its history. It will open in ${d.name}.", color = OffWhite, fontSize = 13.sp)
+                        Text("If this chat is open on the phone, it follows the move.", color = Gray, fontSize = 11.sp)
                     }
                 }
-                Text("Moving re-IDs the chat in Bionic. The conversation itself is unchanged.", color = Gray, fontSize = 11.sp)
+                error?.let { Text(it, color = Red, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy && dest != null,
+                onClick = {
+                    val d = dest ?: return@TextButton
+                    busy = true
+                    error = null
+                    scope.launch {
+                        runCatching { onMove(d) }
+                            .onSuccess { onDone(d) }
+                            .onFailure { error = it.message ?: "Bionic could not move the chat"; busy = false }
+                    }
+                },
+            ) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Move")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },

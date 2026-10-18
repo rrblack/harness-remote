@@ -51,6 +51,12 @@ data class HarnessInfo(
     /** Cloud API models the harness can switch between in place (vibe); null for local-model harnesses. */
     val apiModels: List<String>? = null,
     val defaultModel: String = "",
+    /** The effort a session runs at before the user picks one (vibe: high); blank when the harness has none. */
+    val defaultEffort: String = "",
+    /** Effort levels the target accepts; null means the app's own [EFFORT_LEVELS]. */
+    val effortLevels: List<String>? = null,
+    /** Every turn is billed to an API key (vibe / Claude API). */
+    val spendsCredits: Boolean = false,
 )
 
 data class Hello(
@@ -211,7 +217,21 @@ fun parseHarness(o: JSONObject) = HarnessInfo(
     command = o.str("command"),
     apiModels = o.optJSONArray("apiModels").strings().ifEmpty { null },
     defaultModel = o.str("defaultModel"),
+    defaultEffort = o.str("defaultEffort"),
+    effortLevels = o.optJSONArray("effortLevels").strings().ifEmpty { null },
+    spendsCredits = o.optBoolean("spendsCredits"),
 )
+
+/**
+ * "Claude opus · effort high · spends credits" for a harness that bills an API key (vibe), so the
+ * user always sees which Claude is being paid for; null for every other harness.
+ */
+fun paidLabel(h: HarnessInfo?, model: String, effort: String): String? {
+    if (h == null || !h.spendsCredits) return null
+    val m = model.ifBlank { h.defaultModel }.ifBlank { "default model" }
+    val e = effort.ifBlank { h.defaultEffort }.ifBlank { "default" }
+    return "Claude $m · effort $e · spends credits"
+}
 
 fun parseHello(o: JSONObject) = Hello(
     host = o.str("host"),
@@ -292,17 +312,26 @@ fun parseListing(o: JSONObject) = DirListing(
 /** A project in the Bionic desktop app, and one of its chats (from bionic-list). */
 data class BionicProject(val id: String, val name: String)
 
-data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long)
+/** [effort] is the chat's reasoning level as Bionic reports it; blank means Bionic's default. */
+data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "")
 
-data class BionicCatalog(val projects: List<BionicProject>, val sessionsByProject: Map<String, List<BionicChat>>)
+/** [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown. */
+data class BionicCatalog(
+    val projects: List<BionicProject>,
+    val sessionsByProject: Map<String, List<BionicChat>>,
+    val effortLevels: List<String> = emptyList(),
+)
+
+/** Used when neither bionic-list nor hello has said which levels Bionic accepts: levels every Bionic takes. */
+val BIONIC_FALLBACK_EFFORTS = listOf("low", "medium", "high")
 
 fun parseBionicList(o: JSONObject): BionicCatalog {
     val projects = o.optJSONArray("projects").mapObjects { BionicProject(it.str("id"), it.str("name").ifBlank { "Untitled project" }) }
     val byProject = o.optJSONObject("sessionsByProject")
     val chats = projects.associate { p ->
         p.id to byProject?.optJSONArray(p.id).mapObjects {
-            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"))
+            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"))
         }.sortedByDescending { it.updatedAt }
     }
-    return BionicCatalog(projects, chats)
+    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings())
 }
