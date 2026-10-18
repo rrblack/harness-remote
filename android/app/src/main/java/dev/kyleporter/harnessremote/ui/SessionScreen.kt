@@ -400,12 +400,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                                 Spacer(Modifier.width(8.dp))
                                 Text(
                                     listOfNotNull(
-                                        session?.model?.ifBlank { null } ?: harness?.name,
+                                        session?.model?.ifBlank { null } ?: harness?.defaultModel?.ifBlank { null } ?: harness?.name,
                                         session?.thinking?.ifBlank { null }?.let { "effort $it" },
                                         if (session?.review == true) "reviewer" else null,
-                                    ).joinToString(" · ") + if (harness?.models != null || harness?.id == "bionic") "  ▾" else "",
+                                    ).joinToString(" · ") + if (harness?.models != null || harness?.apiModels != null || harness?.id == "bionic") "  ▾" else "",
                                     color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
+                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.apiModels != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
                                 )
                             }
                         }
@@ -597,6 +597,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         SessionSettingsDialog(
             client = client,
             harnessModels = harness.models.orEmpty(),
+            apiModels = harness.apiModels,
+            defaultModel = harness.defaultModel,
             showEffort = harness.effort && !isBionic,
             currentModel = session.model,
             currentProvider = session.provider,
