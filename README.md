@@ -44,7 +44,7 @@ Leave the window open while you use the app. The bridge is a server: after the s
 It prints something like:
 
 ```
-Harness Bridge 0.9.3 listening on http://0.0.0.0:8787
+Harness Bridge 1.2.0 listening on http://0.0.0.0:8787
 Harnesses:
   ✓ Pi
   ✓ Aider

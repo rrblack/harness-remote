@@ -4,13 +4,19 @@
 //   node bridge/bionic-e2e.mjs [--quick] [--no-bridge] [project-workspace-folder]
 //
 // Stage 1 (driver): spawns bionic-driver.mjs exactly like the bridge does, attaches, resolves the
-//   project, creates (or reuses) a Bionic session named "Harness Remote E2E test", sends a harmless
+//   project, creates a fresh Bionic session named "Harness Remote E2E test", sends a harmless
 //   prompt, checks the streamed records and that the run settles. Then checks stop: a longer prompt
 //   is interrupted with "abort" and must settle with aborted:true (skipped with --quick).
 // Stage 2 (bridge): starts harness-bridge.mjs on a free localhost port with a throwaway config,
 //   checks the "bionic" harness is listed and available, creates a bionic session through the
 //   bridge's normal create/send path and waits for the reply and the idle state; also checks the
 //   bionic-start message answers "already running" (it never launches a second Bionic) (skip: --no-bridge).
+// Cleanup (always, also on failure or timeout): deletes ONLY the Bionic chats this run created, as the
+//   driver recorded them in this run's own temp maps (<TMP>/bionic-sessions.json for stage 1,
+//   <TMP>/bridge/bionic-sessions.json for stage 2). No chat is ever picked by name, nothing that existed
+//   before the run and nothing in the production bridge's map is deleted (see e2e-cleanup.mjs).
+//   Then checks the "No Project" chat set: every chat there before the run is still there, and none of
+//   this run's chats is left (chats the user adds from the phone meanwhile don't matter).
 //
 // Prints "E2E PASS" or "E2E FAIL: <reason>". Exit code 0 / 1.
 
@@ -21,6 +27,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { allChatIds, checkNoProjectSets, cleanupTrackedChats, dropMapEntry, listBionic, noProjectIds, readMapEntry } from './e2e-cleanup.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DRIVER = path.join(HERE, 'bionic-driver.mjs');
@@ -40,15 +47,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 class Fail extends Error {}
 const check = (cond, reason) => { if (!cond) throw new Fail(reason); };
 
+// Bionic chats this run creates, as {label, mapFile, key} into the driver's bionic-sessions.json
+// (resolved at cleanup time, so a chat created just before a failure is still found).
+const tracked = [];
+const children = new Set(); // driver / bridge processes, killed before cleanup on a timeout
+const STAGE1_MAP = path.join(TMP, 'bionic-sessions.json');
+const STAGE1_KEY = 'control-e2e.json';
+
 // ---------------------------------------------------------------- stage 1: driver over stdio
 
 function startDriver() {
   // Same shape as the bridge: node <driver> <cwd>, cwd set, HARNESS_REMOTE_* env. The control path
-  // only keys the Bionic-session map, so repeated runs reuse one Bionic test session.
+  // only keys the Bionic-session map; main() clears our entry first, so every run makes a fresh chat.
   const child = spawn(process.execPath, [DRIVER, CWD, 'Harness Remote E2E test'], {
     cwd: CWD, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     env: { ...process.env, HARNESS_REMOTE_PERMISSIONS: 'ask', HARNESS_REMOTE_CONTROL: path.join(TMP, 'control-e2e.json') },
   });
+  children.add(child);
+  child.on('close', () => children.delete(child));
+  tracked.push({ label: 'stage 1 (driver)', mapFile: STAGE1_MAP, key: STAGE1_KEY });
   const d = { child, records: [], raw: [], stderr: '', waiters: [] };
   let buf = '';
   child.stdout.on('data', (c) => {
@@ -128,6 +145,8 @@ async function driverStage() {
     const code = await Promise.race([exited, sleep(8000).then(() => 'timeout')]);
     check(code === 0, `driver did not exit cleanly after stdin closed (${code})`);
     log('  driver exited cleanly');
+    const made = readMapEntry(STAGE1_MAP, STAGE1_KEY);
+    log(`  stage 1 Bionic chat: ${made ? `${made.sessionId} (project ${made.project})` : 'not recorded'}`);
   } finally {
     if (d.child.exitCode === null) d.child.kill();
   }
@@ -152,6 +171,8 @@ async function bridgeStage() {
   try { cfg = JSON.parse(fs.readFileSync(configFile, 'utf8')); } catch {}
   fs.writeFileSync(configFile, JSON.stringify({ ...cfg, token, port, host: '127.0.0.1', roots: 'all', rootsChosen: true, transcripts: false, harnesses: [] }, null, 2));
   const child = spawn(process.execPath, [BRIDGE, '--config', configFile, '--port', String(port), '--host', '127.0.0.1'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  children.add(child);
+  child.on('close', () => children.delete(child));
   let bout = '';
   child.stdout.on('data', (c) => { bout += c; });
   child.stderr.on('data', (c) => { bout += c; });
@@ -193,6 +214,8 @@ async function bridgeStage() {
 
     const created = await request('create', { harness: 'bionic', cwd: CWD, permissions: 'ask', review: false });
     const sid = created.session.id;
+    const MAP2 = path.join(dir, 'bionic-sessions.json'); // this bridge's config dir
+    tracked.push({ label: 'stage 2 (bridge session)', mapFile: MAP2, key: `control-${sid}.json` });
     await request('send', { id: sid, text: PROMPT });
     const evs = () => msgs.filter((o) => o.t === 'event' && o.id === sid).map((o) => o.ev);
     const idle = () => msgs.some((o) => o.t === 'sessions' && o.sessions.some((s) => s.id === sid && s.state === 'idle')) && evs().some((e) => e.kind === 'text');
@@ -204,7 +227,9 @@ async function bridgeStage() {
     check(/BRIDGE TEST OK/.test(text), `bridge transcript did not contain the reply: ${JSON.stringify(text.slice(0, 200))}`);
     check(!errs.length, `bridge transcript has errors: ${errs.join(' | ')}`);
     log(`  reply through the bridge: ${JSON.stringify(text.trim())}`);
-    await request('delete', { id: sid }); // stops the driver; the Bionic session itself stays in the app
+    await request('delete', { id: sid }); // stops the driver; the Bionic chat itself stays: cleanup deletes it
+    const made = readMapEntry(MAP2, `control-${sid}.json`);
+    log(`  stage 2 Bionic chat: ${made ? `${made.sessionId} (project ${made.project})` : 'not recorded'}`);
   } finally {
     try { ws && ws.close(); } catch {}
     child.kill();
@@ -213,15 +238,62 @@ async function bridgeStage() {
 
 // ---------------------------------------------------------------- main
 
-const watchdog = setTimeout(() => { console.log('E2E FAIL: overall timeout (10 minutes)'); process.exit(1); }, 600000);
+let cleanupRun = null;
+let beforeIds = null;          // "No Project" chat ids at the start
+let preexisting = new Set();   // every chat id (all projects) at the start: never deleted
+function cleanup() {
+  if (!cleanupRun) cleanupRun = (async () => {
+    for (const c of children) { try { c.kill(); } catch {} }
+    log('Cleanup: this run\'s Bionic chats');
+    const r = await cleanupTrackedChats({ tracked, preexisting, log });
+    log(`  this run created ${r.trackedIds.size} chat(s): ${[...r.trackedIds].join(', ') || 'none'}; deleted ${r.deleted.length}`);
+    log(`No Project chats: ${beforeIds ? beforeIds.size : '?'} before, ${r.afterIds ? r.afterIds.size : '?'} after`);
+    return r;
+  })();
+  return cleanupRun;
+}
+
+const watchdog = setTimeout(async () => {
+  console.log('E2E FAIL: overall timeout (10 minutes)');
+  try { await Promise.race([cleanup(), sleep(90000)]); } catch {}
+  process.exit(1);
+}, 600000);
+
+let failure = null;
+const startList = await listBionic((m) => log(`  WARNING: ${m}`));
+if (!startList) {
+  // Nothing was created yet, so there is nothing to clean up.
+  clearTimeout(watchdog);
+  console.log('E2E FAIL: could not list the Bionic chats at the start (is Bionic running with its debug port?)');
+  process.exit(1);
+}
+beforeIds = noProjectIds(startList);
+preexisting = allChatIds(startList);
+log(`No Project chats at start: ${beforeIds.size}`);
+// Stage 1's control file is reused across runs; forget any chat an earlier run left in the map so the
+// driver creates a new one (an old chat is not this run's to delete).
+const stale = readMapEntry(STAGE1_MAP, STAGE1_KEY);
+if (stale) { log(`  WARNING: an earlier run left chat ${stale.sessionId} in the stage 1 map; not reusing (or deleting) it`); dropMapEntry(STAGE1_MAP, STAGE1_KEY); }
 try {
   await driverStage();
   if (!NO_BRIDGE) await bridgeStage();
-  clearTimeout(watchdog);
-  console.log('E2E PASS');
-  process.exit(0);
 } catch (e) {
-  clearTimeout(watchdog);
-  console.log(`E2E FAIL: ${e instanceof Fail ? e.message : (e && e.stack) || e}`);
+  failure = e;
+} finally {
+  const r = await cleanup();
+  const problems = [
+    ...checkNoProjectSets(beforeIds, r.afterIds, r.trackedIds),
+    ...(r.remaining.length ? [`${r.remaining.length} chat(s) this run created are still listed: ${r.remaining.join(', ')}`] : []),
+    ...r.skipped.map((x) => `tracked chat ${x.id} was not deleted (${x.why})`),
+  ];
+  for (const p of problems) log(`  WARNING (check): ${p}`);
+  if (!failure && problems.length) failure = new Fail(problems.join('; '));
+  if (!problems.length) log('  set check: every pre-existing "No Project" chat is still there; none of this run\'s chats is left');
+}
+clearTimeout(watchdog);
+if (failure) {
+  console.log(`E2E FAIL: ${failure instanceof Fail ? failure.message : (failure && failure.stack) || failure}`);
   process.exit(1);
 }
+console.log('E2E PASS');
+process.exit(0);
