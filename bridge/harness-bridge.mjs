@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const VERSION = '0.9.3';
 const PROTOCOL = 1;
@@ -221,7 +222,18 @@ const PRESETS = [
     args: ['-i'],
     disabled: true,
   },
+  {
+    id: 'bionic',
+    name: 'Bionic',
+    description: 'Bionic desktop app: browse all chats, open any of them, new chats and new projects. Bionic must run with the debug port (see README).',
+    mode: 'rpc',
+    command: 'node',
+    // bionic-driver.mjs speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
+    args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs'), '{cwd}'],
+  },
 ];
+const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
+const BIONIC_PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 
 function providersOf(h) {
   if (h.backends) return Object.keys(h.backends).filter((k) => PROVIDERS.includes(k));
@@ -480,6 +492,37 @@ function startLmStudio() {
       else reject(new Error(stripAnsi(out).trim() || `lms exited with code ${code}`));
     });
   });
+}
+
+// Bionic only opens its debug port when launched with the flag, and while it runs a second launch
+// just focuses the open window (single-instance lock), so the running copy must have the flag.
+async function startBionic() {
+  const port = Number((config.bionic && config.bionic.port) || process.env.BIONIC_CDP_PORT || 9222);
+  const probe = () => fetchJson(`http://127.0.0.1:${port}/json/version`, 2000);
+  try { await probe(); return `Bionic is already running with its debug port (${port}).`; } catch {}
+  const exe = (config.bionic && config.bionic.path) || process.env.BIONIC_PATH ||
+    (IS_WIN ? path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Bionic', 'Bionic.exe') : '');
+  if (!exe || !fs.existsSync(exe)) throw new Error(`Bionic was not found${exe ? ` at ${exe}` : ''}. Set "bionic": { "path": "..." } in ${configPath}.`);
+  if (/["\r\n]/.test(exe)) throw new Error('The Bionic path in the config contains a quote or line break');
+  if (IS_WIN) {
+    const running = await new Promise((resolve) => {
+      let out = '';
+      const t = spawn('tasklist', ['/FI', `IMAGENAME eq ${path.basename(exe)}`, '/NH'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      t.stdout.on('data', (d) => { out += d; });
+      t.on('error', () => resolve(false));
+      t.on('close', () => resolve(out.toLowerCase().includes(path.basename(exe).toLowerCase())));
+    });
+    if (running) throw new Error(`Bionic is running without its debug port. Quit Bionic completely (including the tray icon), then try again.`);
+    spawn('cmd.exe', ['/d', '/s', '/c', `start "" "${exe}" --remote-debugging-port=${port}`], { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, detached: true }).on('error', () => {}).unref();
+  } else {
+    spawn(exe, [`--remote-debugging-port=${port}`], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  }
+  await new Promise((r) => setTimeout(r, 10000));
+  for (let i = 0; i < 10; i++) {
+    try { await probe(); return `Bionic started with its debug port (${port}).`; } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`Bionic was launched but its debug port ${port} is not answering. If it was already open, quit it completely and try again.`);
 }
 
 // pi only sees models listed in its models.json, so add the one the phone picked.
@@ -1006,6 +1049,10 @@ function piRecordHandler(s, p) {
       case 'turn_start':
         setActivity('waiting', waitingLabel());
         return;
+      // From bionic-driver: chat history being replayed, and messages typed in the Bionic app.
+      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
+      case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
+      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
       case 'agent_settled':
         setActivity(null);
         calls.clear();
@@ -1141,7 +1188,7 @@ function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events }));
+    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
     try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
   }, 1000);
 }
@@ -1259,6 +1306,12 @@ function startProcess(s, harness, prompt) {
   const template = h.mode === 'turn' && s.turns > 0 && h.continueArgs ? h.continueArgs : h.args || [];
   let cmd = which(h.command) || h.command;
   let args = buildArgs(template, h, vars);
+  // Bionic chats opened from the hub: the driver gets the Bionic ids instead of a folder.
+  const bionicMode = h.id === 'bionic' && (s.bionicMode === 'attach' || s.bionicMode === 'create-in');
+  if (bionicMode) {
+    const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
+    args = s.bionicMode === 'attach' ? [driver, '--attach', s.bionicProject, s.bionicSession] : [driver, '--create-in', s.bionicProject];
+  }
   if (h.pty) [cmd, args] = wrapPty(cmd, args);
   try {
     [cmd, args] = resolveLaunch(cmd, args);
@@ -1274,6 +1327,11 @@ function startProcess(s, harness, prompt) {
     env.HARNESS_REMOTE_PERMISSIONS = s.permissions === 'auto' ? 'auto' : 'ask';
     env.HARNESS_REMOTE_CONTROL = controlPath(s);
     writeControl(s);
+  }
+  if (bionicMode) {
+    env.BIONIC_ATTACH_PROJECT = s.bionicProject;
+    if (s.bionicSession) env.BIONIC_ATTACH_SESSION = s.bionicSession;
+    if (s.bionicReplayed) env.BIONIC_NO_REPLAY = '1'; // the history is already in this transcript
   }
   if (h.pty) env.TERM = env.TERM && env.TERM !== 'dumb' ? env.TERM : 'xterm-256color';
 
@@ -1371,6 +1429,78 @@ function startProcess(s, harness, prompt) {
   });
   child.on('close', (code, signal) => finish(code, signal, null));
   return p;
+}
+
+// ---------------------------------------------------------------- Bionic hub (all projects and chats)
+
+function bionicHarness() {
+  const h = harnessList().find((x) => x.id === 'bionic');
+  if (!h) throw new Error('The Bionic harness is not configured on this bridge');
+  const reason = unavailableReason(h);
+  if (reason) throw new Error(`Bionic: ${reason}`);
+  return h;
+}
+
+// Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
+function bionicOneShot(args, timeoutMs = 30000) {
+  const h = bionicHarness();
+  const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
+  return new Promise((resolve) => {
+    let out = '', err = '', done = false, timer = null;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    const tail = () => { const t = stripAnsi(err).trim(); return t ? ` (${t.slice(-400)})` : ''; };
+    let child;
+    try {
+      child = spawn(process.execPath, [driver, ...args], { env: buildEnv(h, {}), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) {
+      return finish({ ok: false, error: `Could not start the Bionic driver: ${e.message}` });
+    }
+    timer = setTimeout(() => { try { child.kill(); } catch {} finish({ ok: false, error: `Bionic did not answer within ${timeoutMs / 1000}s${tail()}` }); }, timeoutMs);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => finish({ ok: false, error: `Could not start the Bionic driver: ${e.message}` }));
+    child.on('close', (code) => {
+      const last = out.split('\n').map((l) => l.trim()).filter(Boolean).pop();
+      let r = null;
+      try { r = JSON.parse(last); } catch {}
+      if (r && r.type === 'result') return finish(r);
+      finish({ ok: false, error: `The Bionic driver exited with code ${code} without a result${tail()}` });
+    });
+  });
+}
+
+// A bridge session whose process is the driver attached to (or creating) a Bionic chat.
+function createBionicSession(c, msg, mode) {
+  const h = bionicHarness();
+  const project = msg.project;
+  if (typeof project !== 'string' || !project.trim()) throw new Error('Missing Bionic project id');
+  if (mode === 'attach' && (typeof msg.session !== 'string' || !msg.session.trim())) throw new Error('Missing Bionic chat id');
+  if (mode === 'attach') {
+    // Already open on the bridge: reuse that session instead of a second copy with its own replay.
+    const open = [...sessions.values()].find((x) => x.bionicMode === 'attach' && x.bionicProject === project && x.bionicSession === msg.session);
+    if (open) {
+      c.subs.add(open.id);
+      if (!procs.get(open.id)) startProcess(open, h, null);
+      return open;
+    }
+  }
+  // Bookkeeping only (the driver gets the ids): the project's folder in Bionic's store.
+  const cwd = [path.join(BIONIC_PROJECTS_DIR, project, 'workspace'), path.join(BIONIC_PROJECTS_DIR, project)].find(safeIsDir) || os.homedir();
+  const id = crypto.randomBytes(6).toString('hex');
+  const now = Date.now();
+  const s = {
+    id, harness: h.id, cwd, model: '', provider: '', permissions: msg.permissions === 'auto' ? 'auto' : 'ask', review: false, reviewModel: '', reviewProvider: '',
+    turns: 0, state: 'idle', seq: 0, events: [],
+    title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
+    createdAt: now, updatedAt: now,
+    bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
+  };
+  sessions.set(id, s);
+  pushEvent(s, { kind: 'status', text: mode === 'attach' ? 'Attached to a Bionic chat' : 'New Bionic chat' });
+  c.subs.add(id);
+  startProcess(s, h, null); // started now: the history (or the new chat) comes from the driver
+  broadcastSessions();
+  return s;
 }
 
 // Harnesses without native image input get the photos as files, referenced by path in the prompt.
@@ -1832,6 +1962,30 @@ async function handle(c, raw) {
         const output = await startLmStudio();
         return reply({ t: 'models', output, ...(await listModels()) });
       }
+      case 'bionic-start': return reply({ t: 'ok', output: await startBionic() });
+      case 'bionic-list': {
+        const r = await bionicOneShot(['--list']);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject });
+      }
+      case 'bionic-open': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
+      case 'bionic-create': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'create-in')) });
+      case 'bionic-new-project': {
+        const name = String(msg.name ?? '').trim();
+        if (!name) throw new Error('The project needs a name');
+        if (/[\x00-\x1f]/.test(name) || String(msg.folder ?? '').includes('\0')) throw new Error('The project name or folder contains control characters');
+        if (name.length > 80) throw new Error('The project name is too long (80 characters max)');
+        const want = String(msg.folder ?? '').trim().replace(/^"(.*)"$/, '$1');
+        if (!want) throw new Error('Pick a working folder for the project');
+        const folder = path.resolve(want);
+        if (!safeIsDir(folder)) throw new Error(`There is no folder ${folder} on this computer`);
+        const dir = insideRoots(folder);
+        if (!dir) throw new Error(`${folder} is outside the folders this bridge allows ("roots" in ${configPath})`);
+        bionicHarness();
+        const r = await bionicOneShot(['--create-project', name, dir]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'bionic-project', project: r.project });
+      }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
         const s = createSession(msg);
@@ -2051,7 +2205,7 @@ function shutdown() {
   for (const s of sessions.values()) stopSession(s, 'SIGTERM');
   clearTimeout(saveTimer);
   saveTimer = null;
-  const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state: state === 'running' || state === 'waiting' ? 'idle' : state, seq, events }));
+  const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state: state === 'running' || state === 'waiting' ? 'idle' : state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
   try { saveJson(sessionsPath, data, 0o600); } catch {}
   if (transcriptDirty.size) flushTranscripts();
   process.exit(0);

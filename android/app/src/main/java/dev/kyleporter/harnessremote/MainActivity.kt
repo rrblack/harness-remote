@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import dev.kyleporter.harnessremote.service.EXTRA_SESSION
+import dev.kyleporter.harnessremote.ui.BionicScreen
 import dev.kyleporter.harnessremote.ui.HarnessTheme
 import dev.kyleporter.harnessremote.ui.NewSessionScreen
 import dev.kyleporter.harnessremote.ui.ServersScreen
@@ -35,7 +36,7 @@ class MainActivity : ComponentActivity() {
                 val c = client
                 BackHandler(enabled = route != Route.Servers) {
                     hub.route.value = when (route) {
-                        is Route.Session, Route.NewSession -> Route.Sessions
+                        is Route.Session, Route.NewSession, Route.Bionic -> Route.Sessions
                         else -> Route.Servers
                     }
                 }
@@ -43,6 +44,7 @@ class MainActivity : ComponentActivity() {
                     c == null || route == Route.Servers -> ServersScreen(hub)
                     route == Route.Sessions -> SessionsScreen(hub, c)
                     route == Route.NewSession -> NewSessionScreen(hub, c)
+                    route == Route.Bionic -> BionicScreen(hub, c)
                     route is Route.Session -> SessionScreen(hub, c, (route as Route.Session).id)
                 }
             }

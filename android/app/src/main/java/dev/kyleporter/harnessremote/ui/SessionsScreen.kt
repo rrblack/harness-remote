@@ -1,5 +1,6 @@
 package dev.kyleporter.harnessremote.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,6 +59,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val sessions by client.sessions.collectAsState()
     val scope = rememberCoroutineScope()
     val harnessNames = hello?.harnesses?.associate { it.id to it.name }.orEmpty()
+    val bionic = hello?.harnesses?.any { it.id == "bionic" && it.available } == true
 
     Scaffold(
         containerColor = Black,
@@ -99,6 +101,10 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 TextButton(onClick = { hub.disconnect() }) { Text("Back to computers") }
             }
             sessions.isEmpty() -> Column(Modifier.fillMaxSize().padding(pad).padding(24.dp), verticalArrangement = Arrangement.Center) {
+                if (bionic) {
+                    BionicCard { hub.route.value = Route.Bionic }
+                    Spacer(Modifier.height(16.dp))
+                }
                 Text("No sessions yet", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -114,6 +120,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 }
             }
             else -> LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
+                if (bionic) item(key = "bionic-hub") { BionicCard { hub.route.value = Route.Bionic } }
                 items(sessions, key = { it.id }) { s ->
                     Card(
                         Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable { hub.route.value = Route.Session(s.id) },
@@ -152,6 +159,22 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** Entry to the Bionic hub: every project and chat of the Bionic desktop app on this computer. */
+@Composable
+private fun BionicCard(onClick: () -> Unit) {
+    Card(
+        Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = Surface),
+        border = BorderStroke(1.dp, Red.copy(alpha = 0.6f)),
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text("Bionic · desktop app chats", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("All projects and chats on this PC", color = Gray, fontSize = 12.sp)
         }
     }
 }

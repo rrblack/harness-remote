@@ -26,6 +26,7 @@ sealed interface Route {
     data object Servers : Route
     data object Sessions : Route
     data object NewSession : Route
+    data object Bionic : Route
     data class Session(val id: String) : Route
 }
 
@@ -74,7 +75,7 @@ class Hub(private val app: Application) {
                 when (r) {
                     is Route.Session -> prefs.edit().putString("lastSession", r.id).apply()
                     Route.Sessions, Route.Servers -> prefs.edit().remove("lastSession").apply()
-                    Route.NewSession -> {}
+                    Route.NewSession, Route.Bionic -> {}
                 }
             }
         }

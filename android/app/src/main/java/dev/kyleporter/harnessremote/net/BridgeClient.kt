@@ -273,6 +273,26 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
         return s
     }
 
+    /** All Bionic projects and their chats. The bridge asks Bionic each time, so allow it a while. */
+    suspend fun bionicList(): JSONObject = request("bionic-list", timeoutMs = 45_000)
+
+    /** Opens an existing Bionic chat as a bridge session: its history arrives as events, then it follows live. */
+    suspend fun bionicOpen(project: String, session: String, title: String): SessionSummary =
+        adopt(request("bionic-open") { put("project", project); put("session", session); put("title", title) })
+
+    /** Starts a new chat in a Bionic project. */
+    suspend fun bionicCreate(project: String): SessionSummary = adopt(request("bionic-create") { put("project", project) })
+
+    suspend fun bionicNewProject(name: String, folder: String): JSONObject =
+        request("bionic-new-project", timeoutMs = 45_000) { put("name", name); put("folder", folder) }
+
+    private fun adopt(r: JSONObject): SessionSummary {
+        val s = parseSession(r.getJSONObject("session"))
+        subscribed.add(s.id)
+        eventFlows.getOrPut(s.id) { MutableStateFlow(emptyList()) }
+        return s
+    }
+
     /**
      * Sends a message, or keeps it in the outbox when the bridge can't be reached right now. Throws only when
      * the bridge refused the message. Each message carries an id so a retry after a dropped reply is not run twice.

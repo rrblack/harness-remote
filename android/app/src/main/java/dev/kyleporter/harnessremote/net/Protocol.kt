@@ -280,3 +280,21 @@ fun parseListing(o: JSONObject) = DirListing(
     git = o.optBoolean("git"),
     drives = o.optJSONArray("drives").strings(),
 )
+
+/** A project in the Bionic desktop app, and one of its chats (from bionic-list). */
+data class BionicProject(val id: String, val name: String)
+
+data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long)
+
+data class BionicCatalog(val projects: List<BionicProject>, val sessionsByProject: Map<String, List<BionicChat>>)
+
+fun parseBionicList(o: JSONObject): BionicCatalog {
+    val projects = o.optJSONArray("projects").mapObjects { BionicProject(it.str("id"), it.str("name").ifBlank { "Untitled project" }) }
+    val byProject = o.optJSONObject("sessionsByProject")
+    val chats = projects.associate { p ->
+        p.id to byProject?.optJSONArray(p.id).mapObjects {
+            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"))
+        }.sortedByDescending { it.updatedAt }
+    }
+    return BionicCatalog(projects, chats)
+}
