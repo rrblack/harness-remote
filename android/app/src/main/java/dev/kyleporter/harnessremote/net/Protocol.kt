@@ -143,8 +143,21 @@ data class ModelInfo(val provider: String, val name: String, val params: String,
 
 data class Photo(val data: String, val mimeType: String, val thumb: String)
 
-/** A file of any type attached to a message: original name, MIME type, base64 [data] and its decoded [size]. */
-data class FileAttachment(val name: String, val mimeType: String, val data: String, val size: Long)
+/**
+ * A file of any type attached to a message: original name, MIME type and its [size] in bytes.
+ * Small files (up to INLINE_FILE_BYTES) carry their bytes as base64 [data]. Bigger ones carry only the content
+ * [uri] they were picked from ([data] is empty); they are streamed to the bridge over POST /upload right before
+ * the message goes out, and [uploadId] is set once the bridge has stored them ([uploadedAt], phone clock).
+ */
+data class FileAttachment(
+    val name: String,
+    val mimeType: String,
+    val data: String,
+    val size: Long,
+    val uri: String? = null,
+    val uploadId: String? = null,
+    val uploadedAt: Long = 0,
+)
 
 /** "512 B", "1.5 KB", "12 MB". */
 fun humanSize(bytes: Long): String {

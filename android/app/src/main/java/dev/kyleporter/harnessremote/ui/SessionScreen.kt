@@ -322,6 +322,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val outbox by client.outbox.collectAsState()
     val unsent = outbox.filter { it.sessionId == id }
     val outboxError by client.outboxError.collectAsState()
+    val uploadProgress by client.uploadProgress.collectAsState()
     val sent = remember { mutableStateMapOf<String, String>() }
     val session = sessions.find { it.id == id }
     val harness = hello?.harnesses?.find { it.id == session?.harness }
@@ -354,18 +355,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
         }
     }
-    // Files of any type. The phone's cap is per message (see PHONE_MAX_FILE_BYTES); the bridge's is per file.
+    // Files of any type, each up to the smaller of the phone's and the bridge's per-file cap. Files over 1 MiB
+    // stream to the bridge in chunks when the message goes out (see loadFile and net/FileUpload.kt).
     val files = remember { mutableStateListOf<FileAttachment>() }
     val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
-            val room = (fileLimit - files.sumOf { it.size }).coerceAtLeast(0)
-            runCatching { loadFile(context, uri, room) }
+            runCatching { loadFile(context, uri, fileLimit) }
                 .onSuccess { files += it }
                 .onFailure {
                     error = when {
-                        it is FileTooBig && files.isNotEmpty() && it.size <= fileLimit ->
-                            "${it.name} doesn't fit: attachments are limited to ${humanSize(fileLimit)} per message"
                         it is FileTooBig ->
                             "${it.name} is ${if (it.size > 0) humanSize(it.size) else "too big"}: files up to ${humanSize(fileLimit)} can be sent from the phone"
                         else -> "Could not read that file: ${it.message}"
@@ -493,7 +492,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
-                    UnsentBubble(msg, connected = conn == ConnState.Connected) {
+                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
                         client.cancelOutgoing(msg.cid)
                         if (input.isBlank()) input = msg.text
                     }
@@ -761,7 +760,7 @@ private fun shareDownloaded(context: android.content.Context, file: java.io.File
 }
 
 @Composable
-private fun UnsentBubble(msg: Outgoing, connected: Boolean, onCancel: () -> Unit) {
+private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = null, onCancel: () -> Unit) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         if (msg.files.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
@@ -776,9 +775,9 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, onCancel: () -> Unit
             color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
         )
         Text(
-            if (connected) "sending…" else "not sent yet · goes out when the connection is back · tap to cancel",
+            if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending…" else "not sent yet · goes out when the connection is back · tap to cancel",
             color = Amber, fontSize = 10.sp,
-            modifier = Modifier.clickable(enabled = !connected, onClick = onCancel),
+            modifier = Modifier.clickable(enabled = !connected || upload != null, onClick = onCancel),
         )
     }
 }
