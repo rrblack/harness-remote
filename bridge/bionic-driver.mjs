@@ -1590,9 +1590,9 @@ function commandRisk(command, depth = 0) {
   }
   let risky = null;
   if (depth < 3) {
-    for (const p of rawParts) {
-      if (!SHELLS.has(p.head)) continue;
-      const r = commandRisk(innerCommand(p.text), depth + 1);
+    for (const p of quotedParts(cmd)) { // quote-aware: "a; b" inside -Command stays one argument
+      if (!SHELLS.has(normHead(p.toks[0]))) continue;
+      const r = commandRisk(innerCommand(p.raw), depth + 1);
       if (r && r.level === 'destructive') return r;
       if (r) risky = risky || r;
     }
@@ -1850,9 +1850,80 @@ function ownRepoShipping(command, cwd) {
   return shipping > 0 && !commandRisk(rest.join(' ; '));
 }
 
+// ---- Restarting Kyle's harness bridge (the node process listening on 8787 / running harness-bridge.mjs) is a
+// standing-approved routine: normal class, no reviewer. Every kill in the command must provably target the bridge
+// (a variable / subexpression / for-loop / pipeline fed by the 8787 or harness-bridge lookup, or a literal PID that
+// is the live 8787 listener). Those kills are blanked and the rest is classified as usual, so relaunching through
+// start-bridge-hidden.ps1 / start-bridge.cmd stays normal and anything else in the command keeps its own class.
+const BRIDGE_MARK = /:?8787\b|harness-bridge/i;
+let bridgePidCache = { pid: '', at: 0 };
+function bridgePid() {
+  if (Date.now() - bridgePidCache.at < 10000) return bridgePidCache.pid;
+  let pid = '';
+  try {
+    const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const line = out.split(/\r?\n/).find((l) => /:8787\s/.test(l) && /LISTENING/i.test(l));
+    if (line) pid = line.trim().split(/\s+/).pop();
+  } catch {}
+  bridgePidCache = { pid, at: Date.now() };
+  return pid;
+}
+// Variables (PowerShell $x = ..., bash X=...) whose value comes from the bridge lookup, followed through assignments.
+function bridgeVars(text) {
+  const assigns = [];
+  for (const m of text.matchAll(/\$(\w+)\s*=(?![=~])\s*([^;\n]+)/g)) assigns.push([m[1].toLowerCase(), m[2]]);
+  for (const m of text.matchAll(/(?:^|[\s;&(])([A-Za-z_]\w*)=([^;\n&]+)/g)) assigns.push([m[1].toLowerCase(), m[2]]);
+  const vars = new Set();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [name, rhs] of assigns) {
+      if (vars.has(name)) continue;
+      if (BRIDGE_MARK.test(rhs) || [...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`, 'i').test(rhs))) { vars.add(name); changed = true; }
+    }
+  }
+  return vars;
+}
+// Command with every verified bridge kill replaced by "true", or null if some kill cannot be shown to hit the bridge.
+// { sanitized, kills }.
+function blankBridgeKills(command) {
+  const text = String(command);
+  if (!/(stop-process|spps|taskkill|kill)/i.test(text)) return null;
+  const vars = bridgeVars(text);
+  const forBridge = /\bfor\s+\/f\b[^\n]*\bin\s*\([^)]*8787[^)]*\)\s*do\b/i.test(text);
+  let kills = 0, ok = true;
+  const sanitized = text.replace(/(^|[\s;&|{("\x27])(stop-process|spps|taskkill|kill)(\.exe)?\b([^;&|\n{}]*(?:\([^)]*\)[^;&|\n{}]*)*)/gi, (all, pre, head, exe, args, offset) => {
+    kills++;
+    if (/(-name|-processname|\/im\b|\/\/im\b|-im\b)/i.test(args)) { ok = false; return all; }
+    const idm = /(?:-id|\/pid|\/\/pid|-pid)\s*[:=]?\s*/i.exec(args);
+    let target = '';
+    if (idm) {
+      const rest = args.slice(idm.index + idm[0].length);
+      if (/^\$?\(/.test(rest)) { let d = 0, j = 0; for (; j < rest.length; j++) { if (rest[j] === '(') d++; else if (rest[j] === ')' && --d === 0) break; } target = rest.slice(0, j + 1); }
+      else target = (rest.match(/^\S+/) || [''])[0].replace(/["')]+$/, '');
+    } else if (/kill/i.test(head) && !/taskkill/i.test(head)) target = (args.trim().split(/\s+/).find((x) => x && !/^-/.test(x)) || '').replace(/["')]+$/, '');
+    let good = false;
+    if (!target) {
+      // Stop-Process fed by a pipeline: the statement before it must be the bridge lookup.
+      const stmt = text.slice(0, offset).split(/[;\n{]/).pop();
+      good = pre === '|' || /\|\s*$/.test(stmt) ? BRIDGE_MARK.test(stmt) || [...vars].some((v) => new RegExp(`\\$${v}\\b`, 'i').test(stmt)) : false;
+    } else if (/^\d+$/.test(target)) good = target === bridgePid();
+    else if (/^%%?\w+%?$/.test(target)) good = forBridge;
+    else if (/^\$\(|^\(/.test(target)) good = BRIDGE_MARK.test(target) || [...vars].some((v) => new RegExp(`\\$${v}\\b`, 'i').test(target));
+    else { const v = (target.match(/^\$\{?(\w+)/) || [])[1]; good = !!v && vars.has(v.toLowerCase()); }
+    if (!good) { ok = false; return all; }
+    return `${pre}true`;
+  });
+  return ok && kills ? { sanitized, kills } : null;
+}
+function bridgeRestart(command) {
+  const b = blankBridgeKills(command);
+  return !!b && !commandRisk(b.sanitized);
+}
+
 // Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
 function classifyCommand(command, bionicSaysDestructive, cwd) {
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
+  if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
   if (!risk && bionicSaysDestructive) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
   if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
