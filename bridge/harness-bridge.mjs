@@ -12,11 +12,16 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
 const MAX_IMAGES = 6;
+// File attachments (any type) on a send: count per message and size per file (decoded bytes).
+// 10 MiB, not more: the phone's OkHttp WebSocket refuses any one message over 16 MiB (and drops the
+// connection), and base64 makes a file 4/3 larger. Keep in step with PHONE_MAX_FILE_BYTES in the app (ui/Files.kt).
+const MAX_FILES = 8;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_PROMPT = 100 * 1024;
 const MAX_EVENTS = 4000;
@@ -1618,12 +1623,85 @@ function saveUploads(s, images) {
   });
 }
 
-function sendToSession(s, text, images = [], thumbs = [], interrupt = false) {
+function humanSize(n) {
+  if (n < 1024) return `${n} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+// The name the user sees (chips, the prompt line): the original name without folders or control characters.
+function displayFileName(name) {
+  return String(name ?? '').split(/[\\/]/).pop().replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 200);
+}
+
+// The name on disk: a safe basename ('' if nothing usable is left). No folders, no characters Windows
+// refuses, no trailing dots/spaces, no reserved device names.
+function safeFileName(name) {
+  let base = displayFileName(name).replace(/[<>:"|?*]/g, '_').replace(/[. ]+$/, '');
+  if (!base.replace(/\./g, '')) return '';
+  if (/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(base)) base = `_${base}`;
+  if (base.length > 150) {
+    const ext = path.extname(base).slice(0, 20);
+    base = base.slice(0, 150 - ext.length) + ext;
+  }
+  return base;
+}
+
+// Validates msg.files of a send: [{name, mimeType, data (base64)}] -> [{name, diskName, mimeType, bytes, size}].
+function parseFiles(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list)) throw new Error('files must be a list');
+  if (list.length > MAX_FILES) throw new Error(`Too many files: ${MAX_FILES} per message at most`);
+  return list.map((f, i) => {
+    if (!f || typeof f !== 'object') throw new Error(`File ${i + 1} is not valid`);
+    const name = displayFileName(f.name);
+    const diskName = safeFileName(f.name);
+    if (!name || !diskName) throw new Error(`File ${i + 1} has no usable file name`);
+    const data = f.data;
+    if (typeof data !== 'string' || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw new Error(`${name}: the file data is not valid base64`);
+    const size = (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
+    if (size > MAX_FILE_BYTES) throw new Error(`${name} is too big (${size} bytes): a file can be at most ${humanSize(MAX_FILE_BYTES)}`);
+    const bytes = Buffer.from(data, 'base64');
+    const m = typeof f.mimeType === 'string' ? f.mimeType.trim().toLowerCase() : '';
+    const mimeType = m.length <= 100 && /^[\w.+-]+\/[\w.+-]+$/.test(m) ? m : 'application/octet-stream';
+    return { name, diskName, mimeType, bytes, size: bytes.length };
+  });
+}
+
+// Files go next to the photos, under their own name so the agent sees a recognisable path.
+// Never overwrites: a name that is taken becomes "name (2).ext", "name (3).ext", ...
+function saveFiles(s, files) {
+  const dir = path.join(os.tmpdir(), 'harness-remote-uploads', s.id);
+  fs.mkdirSync(dir, { recursive: true });
+  return files.map((f) => {
+    const ext = path.extname(f.diskName);
+    const stem = ext ? f.diskName.slice(0, -ext.length) : f.diskName;
+    for (let n = 1; n <= 1000; n++) {
+      const file = path.join(dir, n === 1 ? f.diskName : `${stem} (${n})${ext}`);
+      try {
+        fs.writeFileSync(file, f.bytes, { flag: 'wx' });
+        return { name: f.name, mimeType: f.mimeType, size: f.size, path: file };
+      } catch (e) {
+        if (e.code !== 'EEXIST') throw new Error(`Could not save ${f.name}: ${e.message}`);
+      }
+    }
+    throw new Error(`Could not save ${f.name}: too many files with that name`);
+  });
+}
+
+function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = []) {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
   const running = procs.get(s.id);
   const typed = text;
-  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...extra });
+  // Every harness gets attached files as paths on disk. Saved first, so a failed save sends nothing.
+  const saved = files.length ? saveFiles(s, files) : [];
+  const fileInfo = saved.length ? { files: saved.slice(0, MAX_FILES).map((f) => f.name), fileSizes: saved.slice(0, MAX_FILES).map((f) => f.size) } : {};
+  if (saved.length) text = `${text}${text ? '\n\n' : ''}${saved.map((f) => `Attached file: ${f.path} (${f.name}, ${humanSize(f.size)}, ${f.mimeType})`).join('\n')}`;
+  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...fileInfo, ...extra });
   if (h.mode === 'rpc') {
     const p = running || startProcess(s, h, null);
     if (!p) return;
@@ -1900,6 +1978,7 @@ function transcriptMarkdown(s) {
       const note = e.interrupt ? ' (sent with ⚡, interrupting the agent)' : e.steer ? ' (steering)' : e.queued ? ' (queued)' : '';
       out.push('---', '', `**You** · ${when(e.ts)}${note}`, '', ...String(e.text || '').split('\n').map((l) => `> ${l}`), '');
       if (e.thumbs?.length) out.push(`_${e.thumbs.length} photo${e.thumbs.length > 1 ? 's' : ''} attached_`, '');
+      if (e.files?.length) out.push(`_Attached file${e.files.length > 1 ? 's' : ''}:_ ${e.files.map((n, i) => `\`${String(n).replace(/\x60/g, "'")}\`${Number.isFinite(e.fileSizes?.[i]) ? ` (${humanSize(e.fileSizes[i])})` : ''}`).join(', ')}`, '');
     } else if (e.kind === 'tool') {
       const t = tools.get(e.toolId);
       if (t) { if (e.text) t.summary = e.text; } else {
@@ -2056,6 +2135,7 @@ function hello() {
   return {
     t: 'hello', protocol: PROTOCOL, version: VERSION, host: os.hostname(), platform: process.platform, now: Date.now(),
     roots: realRoots(), harnesses: harnessList().map(publicHarness), sessions: sortedSummaries(),
+    files: { max: MAX_FILES, maxBytes: MAX_FILE_BYTES },
   };
 }
 
@@ -2203,13 +2283,14 @@ async function handle(c, raw) {
         const images = (Array.isArray(msg.images) ? msg.images : []).slice(0, MAX_IMAGES)
           .filter((i) => i && typeof i.data === 'string' && /^image\/(jpeg|png|webp)$/.test(i.mimeType));
         const thumbs = (Array.isArray(msg.thumbs) ? msg.thumbs : []).slice(0, MAX_IMAGES).filter((t) => typeof t === 'string' && t.length < 40000);
-        if (!text.trim() && !images.length) throw new Error('Empty message');
+        const files = parseFiles(msg.files);
+        if (!text.trim() && !images.length && !files.length) throw new Error('Empty message');
         if (Buffer.byteLength(text) > MAX_PROMPT) throw new Error('Message is too long (100 KB max)');
         const s = need(msg.id);
         const cid = typeof msg.cid === 'string' ? msg.cid.slice(0, 64) : '';
         // A phone that lost the connection mid-send retries with the same cid; don't run the message twice.
         if (cid && s.recentCids?.includes(cid)) return reply({ t: 'ok', duplicate: true });
-        sendToSession(s, text, images, thumbs, msg.interrupt === true);
+        sendToSession(s, text, images, thumbs, msg.interrupt === true, files);
         if (cid) s.recentCids = [...(s.recentCids || []).slice(-49), cid];
         return reply({ t: 'ok' });
       }
@@ -2536,6 +2617,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--red)}
 .user .b{background:#2c1416;border-radius:14px;padding:8px 14px;max-width:80%;white-space:pre-wrap;word-wrap:break-word}
 .user .n{font-size:12px;color:var(--amber);margin-top:3px}
 .user img{width:72px;height:72px;object-fit:cover;border-radius:8px;margin-left:6px}
+.user .file{display:inline-block;background:#1c1c1c;border:1px solid #3a3a3a;border-radius:8px;padding:3px 9px;margin:4px 0 0 6px;font-size:12px;color:var(--gray);white-space:nowrap;max-width:260px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
 .say{margin:10px auto;word-wrap:break-word}
 .say p{margin:0 0 8px}.say h1,.say h2,.say h3{font-size:1.05em;margin:10px 0 6px}
 .say pre,.out{background:#161616;border-radius:6px;padding:10px;overflow-x:auto;font:12.5px/1.4 var(--mono);white-space:pre}
@@ -2754,6 +2836,7 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
   function harnessOf(s) { if (!hello || !s) return null; for (var i = 0; i < hello.harnesses.length; i++) if (hello.harnesses[i].id === s.harness) return hello.harnesses[i]; return null; }
   function base(p) { return String(p || '').split(/[\\/]/).filter(Boolean).pop() || p; }
   function busy(s) { return s && (s.state === 'running' || s.state === 'waiting'); }
+  function hsize(n) { if (n < 1024) return n + ' B'; var u = ['KB', 'MB', 'GB'], v = n / 1024, i = 0; while (v >= 1024 && i < 2) { v /= 1024; i++; } return (v < 10 ? v.toFixed(1) : Math.round(v)) + ' ' + u[i]; }
 
   function renderList() {
     var box = $('list'); box.textContent = '';
@@ -2878,6 +2961,7 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
       if (it.type === 'user') {
         var u = el('div', 'user'), b = el('div', 'b', it.e.text || '');
         (it.e.thumbs || []).forEach(function (t) { if (/^[A-Za-z0-9+\/=]+$/.test(t)) { var im = el('img'); im.src = 'data:image/jpeg;base64,' + t; b.appendChild(im); } });
+        (it.e.files || []).forEach(function (n, j) { var sz = (it.e.fileSizes || [])[j]; var f = el('span', 'file', '\ud83d\udcce ' + n + (typeof sz === 'number' ? ' \u00b7 ' + hsize(sz) : '')); f.title = String(n); b.appendChild(f); });
         u.appendChild(b);
         if (it.e.interrupt) u.appendChild(el('div', 'n', 'interrupted the agent to send this now'));
         else if (it.e.steer) u.appendChild(el('div', 'n', 'steering: read after the current step'));
