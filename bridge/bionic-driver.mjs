@@ -4,6 +4,7 @@
 //   node bionic-driver.mjs <session-folder> [bionic-session-name]   one bridge session = one new Bionic chat
 //   node bionic-driver.mjs --attach <projectId> <sessionId>          open an existing chat: replay it, then follow it
 //   node bionic-driver.mjs --create-in <projectId>                   new chat in that project, then like the above
+//                                                                    (unnamed: Bionic names it from the first message)
 //   node bionic-driver.mjs --list                                    one-shot: all projects and their chats
 //   node bionic-driver.mjs --create-project <name> <folder>          one-shot: new Bionic project
 //   node bionic-driver.mjs --delete-session <projectId> <sessionId>  one-shot: delete a chat in Bionic
@@ -39,6 +40,10 @@
 // on a restart: epoch ms of the last transcript event; the driver first sends the chat entries Bionic made
 // after it), BIONIC_RECENT_USER (JSON list of the transcript's last user messages, so a catch-up does not
 // repeat them), BIONIC_HEALTH_MS (how often the live stream is checked, default 30000).
+//
+// Naming (--create-in): the chat is created without a name so Bionic names it from the first message, like
+// its desktop UI. Once the name exists the driver prints {"type":"session_name","name"} and also sets the bridge
+// session title over the bridge WebSocket (rename), only while that title is still the default.
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -58,7 +63,11 @@ const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
 const CWD = path.resolve(MODE === 'folder' ? (ARGS[0] || process.cwd()) : process.cwd());
-const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : 'Harness Remote chat';
+// create-in: no name, Bionic names the chat from its first message. attach never creates.
+const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : null;
+const PLACEHOLDER_NAME = 'New chat'; // only if a Bionic build requires a name at creation
+const LEGACY_NAME = 'Harness Remote chat'; // what older drivers pinned
+const DEFAULT_BRIDGE_TITLE = 'New Bionic chat'; // the bridge's title for a create-in session nobody named
 const HISTORY_CAP = 600;
 const ID = `d${process.pid.toString(36)}${Date.now().toString(36)}`; // unique per driver lifetime
 const BINDING = `__hrBionicEmit_${ID}`;
@@ -259,6 +268,15 @@ const AGENT = String.raw`(function (ID, BINDING) {
       effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
       updatedAt: Number(s.updatedTimestamp) || 0,
     })).sort((a, b) => b.updatedAt - a.updatedAt);
+  };
+
+  // Raw name fields of one chat (null if not listed).
+  A.sessionName = async (scope, sessionId) => {
+    const v = await signalOnce('sessions', 'sessionsList', scope, 10000);
+    const m = v.itemsBySessionId;
+    const s = m && typeof m.get === 'function' ? m.get(sessionId) : (m || {})[sessionId];
+    if (!s) return null;
+    return { user: String(s.userSessionName || ''), name: String(s.sessionName || ''), suggested: String(s.suggestedSessionName || '') };
   };
 
   // One page of a chat's history, trimmed so huge tool outputs don't bloat the CDP reply.
@@ -472,6 +490,7 @@ async function doAttach() {
       }
       await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
       knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
+      if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
     }
     attached = true;
     lastAttachError = '';
@@ -565,8 +584,11 @@ async function openSession() {
     dropped.push(`effort "${effort}" (this Bionic accepts ${levels.join(', ')})`);
     effort = '';
   }
+  let placeholder = false;
   const request = () => {
-    const q = { sessionName: SESSION_NAME };
+    const q = {};
+    if (SESSION_NAME) q.sessionName = SESSION_NAME;
+    else if (placeholder) q.sessionName = PLACEHOLDER_NAME;
     if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
     if (effort) q.inferenceConfig = { reasoningLevel: effort };
     return q;
@@ -578,6 +600,8 @@ async function openSession() {
       break;
     } catch (e) {
       const m = String(e.message || e);
+      // A build that requires a name: retry with a placeholder, renamed once Bionic suggests one.
+      if (MODE === 'create-in' && !SESSION_NAME && !placeholder && /does not match this Bionic version/.test(m) && /sessionName/.test(m)) { placeholder = true; continue; }
       if (MODE !== 'create-in' || !/does not match this Bionic version/.test(m) || (!model && !effort)) throw e;
       const why = m.replace(/^[\s\S]*?does not match this Bionic version: /, '');
       // The schema issue names the failing field. One that names neither drops both (the old behavior), but still says so.
@@ -590,6 +614,7 @@ async function openSession() {
   if (dropped.length) out({ type: 'note', text: `This new Bionic chat started without ${dropped.join(' and ')}. Bionic's default is used instead.` });
   bionic.sessionId = r.sessionId;
   bionic.restored = false;
+  naming.placeholder = placeholder;
   saveMapping(r.sessionId);
   debug(`created Bionic session ${r.sessionId} (${r.resolvedProgramId})`);
 }
@@ -770,6 +795,7 @@ function settle(aborted) {
   run.parts.clear();
   ask = null;
   out(aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
+  scheduleNameCheck();
   if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
 }
 
@@ -796,6 +822,67 @@ function endTool(uid, isError, text) {
   out({ type: 'tool_execution_end', toolCallId: uid, toolName: t.name, isError: !!isError,
     durationMs: Math.round(t.durationMs ?? (Date.now() - (t.started || Date.now()))),
     result: { content: [{ type: 'text', text: String(text ?? '') }] } });
+}
+
+// ---------------------------------------------------------------- chat name (--create-in)
+
+// Bionic names an unnamed chat after its first turn, sometimes seconds after the run ends: poll for a while.
+const naming = { done: MODE !== 'create-in', placeholder: false, timer: null, until: 0 };
+function scheduleNameCheck() {
+  if (naming.done || !bionic.sessionId || shuttingDown) return;
+  naming.until = Date.now() + 120000;
+  clearTimeout(naming.timer);
+  naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 1500);
+}
+
+async function checkName() {
+  naming.timer = null;
+  if (naming.done || !bionic.sessionId || shuttingDown) return;
+  let n = null;
+  try { if (attached) n = await agent('sessionName', scope(), bionic.sessionId); } catch (e) { debug(`session name: ${e.message}`); }
+  if (n) {
+    const pinned = n.user || n.name;
+    if (pinned === LEGACY_NAME) { naming.done = true; return; } // an older driver's chat: leave it alone
+    let name = n.user || (n.name && n.name !== PLACEHOLDER_NAME ? n.name : '') || n.suggested;
+    name = String(name || '').trim();
+    if (name) {
+      naming.done = true;
+      if (naming.placeholder && !n.user && n.name === PLACEHOLDER_NAME) {
+        try { await agent('rpc', 'renameSession', { ...scope(), sessionId: bionic.sessionId, sessionName: name }); } catch (e) { debug(`rename: ${e.message}`); }
+      }
+      out({ type: 'session_name', name });
+      await setBridgeTitle(name).catch((e) => debug(`bridge title: ${e.message}`));
+      return;
+    }
+  }
+  if (Date.now() < naming.until) naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 3000);
+}
+
+// Sets this bridge session's title through the bridge's own WebSocket (rename), so it also works with a bridge
+// that predates the session_name record. Skipped once the title is no longer the default (renamed by hand).
+async function setBridgeTitle(name) {
+  const ctl = process.env.HARNESS_REMOTE_CONTROL;
+  const id = ctl && (/^control-(.+)\.json$/.exec(path.basename(ctl)) || [])[1];
+  if (!id || typeof WebSocket !== 'function') return;
+  const cfg = JSON.parse(fs.readFileSync(path.join(path.dirname(ctl), 'config.json'), 'utf8'));
+  if (!cfg.token) return;
+  const url = `ws://127.0.0.1:${Number(cfg.port) || 8787}/ws?token=${encodeURIComponent(cfg.token)}`;
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const done = (e) => { clearTimeout(t); try { ws.close(); } catch {} if (e) reject(e); else resolve(); };
+    const t = setTimeout(() => done(new Error('the bridge did not answer')), 10000);
+    ws.onerror = () => done(new Error('could not reach the bridge'));
+    ws.onmessage = (ev) => {
+      let o;
+      try { o = JSON.parse(String(ev.data)); } catch { return; }
+      if (o.t === 'hello' && !o.rid) ws.send(JSON.stringify({ t: 'list', rid: 'hrname1' }));
+      else if (o.rid === 'hrname1') {
+        const s = (o.sessions || []).find((x) => x && x.id === id);
+        if (!s || s.title !== DEFAULT_BRIDGE_TITLE) return done();
+        ws.send(JSON.stringify({ t: 'rename', id, title: name.slice(0, 120), rid: 'hrname2' }));
+      } else if (o.rid === 'hrname2') done(o.t === 'error' ? new Error(o.error || 'rename failed') : null);
+    };
+  });
 }
 
 // ---------------------------------------------------------------- live work log of a delegated Claude run
@@ -1546,6 +1633,7 @@ async function shutdown(code = 0) {
   clearTimeout(rewatchTimer);
   clearInterval(pingTimer);
   clearInterval(healthTimer);
+  clearTimeout(naming.timer);
   saveSeen();
   if (run.active && run.interrupting) settle(true);
   try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}

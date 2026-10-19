@@ -1111,6 +1111,11 @@ function piRecordHandler(s, p) {
       case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
       case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
+      case 'session_name': { // Bionic named a new chat: follow it unless the title was set by hand
+        const name = String(o.name ?? '').trim().slice(0, 120);
+        if (name && s.bionicMode === 'create-in' && s.title === 'New Bionic chat') { s.title = name; broadcastSessions(); scheduleSave(); markTranscript(s); }
+        return;
+      }
       case 'agent_settled':
         setActivity(null);
         calls.clear();
