@@ -111,7 +111,7 @@ class Hub(private val app: Application) {
 
     fun connect(server: Server, navigate: Boolean = true) {
         client.value?.close()
-        val c = BridgeClient(server, http)
+        val c = BridgeClient(server, http, app)
         c.onSessions = { old, new -> notifier.onSessions(server, old, new, foreground) }
         client.value = c
         c.connect()

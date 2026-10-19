@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.FileAttachment
+import dev.kyleporter.harnessremote.net.INLINE_FILE_BYTES
 import dev.kyleporter.harnessremote.net.humanSize
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -35,23 +36,26 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 /**
- * Most file bytes one message can carry from the phone (all attached files together). OkHttp refuses (and drops
- * the connection on) any single WebSocket message over 16 MiB, and base64 makes a file 4/3 larger: 10 MiB of
- * files is about 13.4 MiB on the wire, which leaves room for photos and the rest of the message.
- * Same value as the bridge's per-file MAX_FILE_BYTES (harness-bridge.mjs); keep the two in step.
+ * Largest file the phone sends (per file). Files over INLINE_FILE_BYTES never travel inside a WebSocket message:
+ * they stream to the bridge in 1 MiB chunks over POST /upload (net/FileUpload.kt), so memory stays flat and the
+ * size is not bound by OkHttp's 16 MiB message limit. Same value as the bridge's MAX_FILE_BYTES; keep them in step.
  */
-const val PHONE_MAX_FILE_BYTES = 10L * 1024 * 1024
+const val PHONE_MAX_FILE_BYTES = 1024L * 1024 * 1024
 
 /** Files per message (the bridge's MAX_FILES). */
 const val MAX_ATTACHED_FILES = 8
-// If PHONE_MAX_FILE_BYTES is raised, keep PHONE_MAX_FILE_BYTES * 4 / 3 well under BridgeClient.MAX_SEND_BYTES;
-// BridgeClient.request refuses anything bigger with an error instead of letting OkHttp drop the socket.
+// Only files up to INLINE_FILE_BYTES go as base64 inside the send: 8 of them stay well under
+// BridgeClient.MAX_SEND_BYTES, which refuses anything bigger with an error instead of letting OkHttp drop the socket.
 
 /** The picked file is larger than [limit] bytes ([size] is -1 when the provider did not report a size). */
 class FileTooBig(val name: String, val size: Long, val limit: Long) :
     Exception("$name is too big: files up to ${humanSize(limit)} can be sent from the phone")
 
-/** Reads a picked document (any type): its display name, MIME type and bytes, refusing anything over [maxBytes]. */
+/**
+ * Reads a picked document (any type): its display name, MIME type and size, refusing anything over [maxBytes].
+ * A file up to INLINE_FILE_BYTES is read into base64 now; a bigger one keeps only its uri and is streamed to
+ * the bridge in chunks when the message goes out (never loaded whole into memory).
+ */
 suspend fun loadFile(context: Context, uri: Uri, maxBytes: Long): FileAttachment = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
     var name = ""
@@ -66,13 +70,37 @@ suspend fun loadFile(context: Context, uri: Uri, maxBytes: Long): FileAttachment
     }
     if (name.isBlank()) name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "file"
     if (size > maxBytes) throw FileTooBig(name, size, maxBytes)
-    // The reported size can be missing or wrong, so the read itself stops past the limit too.
-    val stream = resolver.openInputStream(uri) ?: error("Could not open $name")
-    val bytes = stream.use { readCapped(it, maxBytes) } ?: throw FileTooBig(name, -1, maxBytes)
     val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() && it != "*/*" }
         ?: MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
         ?: "application/octet-stream"
-    FileAttachment(name = name, mimeType = mimeType, data = Base64.encodeToString(bytes, Base64.NO_WRAP), size = bytes.size.toLong())
+    // The reported size can be missing or wrong, so the read itself stops past the inline limit too.
+    if (size <= INLINE_FILE_BYTES) {
+        val stream = resolver.openInputStream(uri) ?: error("Could not open $name")
+        val bytes = stream.use { readCapped(it, INLINE_FILE_BYTES) }
+        if (bytes != null) {
+            return@withContext FileAttachment(name = name, mimeType = mimeType, data = Base64.encodeToString(bytes, Base64.NO_WRAP), size = bytes.size.toLong())
+        }
+    }
+    // Big (or of unknown size and more than the inline limit): count it without keeping the bytes. Keep read access
+    // past this screen, so a message queued while offline can still upload it (given back after the send).
+    runCatching { resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    val total = if (size > INLINE_FILE_BYTES) size else {
+        val stream = resolver.openInputStream(uri) ?: error("Could not open $name")
+        stream.use { countCapped(it, maxBytes) } ?: throw FileTooBig(name, -1, maxBytes)
+    }
+    FileAttachment(name = name, mimeType = mimeType, data = "", size = total, uri = uri.toString())
+}
+
+/** How many bytes [input] holds, or null as soon as it passes [max]. */
+private fun countCapped(input: InputStream, max: Long): Long? {
+    val buf = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) return total
+        total += n
+        if (total > max) return null
+    }
 }
 
 /** All of [input], or null as soon as it passes [max] bytes. */

@@ -1,15 +1,20 @@
 package dev.kyleporter.harnessremote.net
 
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -36,7 +41,8 @@ sealed interface ConnState {
     data object Closed : ConnState
 }
 
-class BridgeClient(val server: Server, private val http: OkHttpClient) {
+/** [context] (the application) is used to read picked files for chunked uploads. */
+class BridgeClient(val server: Server, private val http: OkHttpClient, private val context: Context? = null) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
     private val rid = AtomicInteger()
@@ -60,6 +66,8 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
     val outbox = MutableStateFlow<List<Outgoing>>(emptyList())
     /** Set when a message from the outbox was refused by the bridge after a reconnect: session id to reason. */
     val outboxError = MutableStateFlow<Pair<String, String>?>(null)
+    /** Outgoing message id to upload progress (0..1) while its big files stream to the bridge. */
+    val uploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
 
     var onSessions: ((old: List<SessionSummary>, new: List<SessionSummary>) -> Unit)? = null
 
@@ -307,37 +315,120 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
         val msg = Outgoing(UUID.randomUUID().toString(), id, text, photos, interrupt, files)
         outbox.value = outbox.value + msg
         awaiting += msg.cid
-        try { flushOutbox() } finally { awaiting -= msg.cid }
+        // Run on the client's scope: leaving the chat while a big file uploads must not cancel the upload.
+        try { scope.async { flushOutbox() }.await() } finally { awaiting -= msg.cid }
         outboxFailures.remove(msg.cid)?.let { throw BridgeException(it) }
     }
 
+    /**
+     * Streams one picked file to the bridge in 1 MiB chunks (POST /upload) for session [session]; a send then
+     * refers to it by the returned id. Never holds more than one chunk in memory.
+     */
+    suspend fun uploadFile(
+        context: Context, uri: Uri, name: String, mime: String, size: Long, session: String,
+        onProgress: (Long) -> Unit = {}, keepGoing: () -> Boolean = { true },
+    ): UploadedFile = uploadChunked(http, server, context.contentResolver, uri, name, mime, size, session, onProgress, keepGoing)
+
+    /**
+     * Uploads the big files of [msg] that are not on the bridge yet and returns the message with their upload ids.
+     * The outbox entry is updated after each file, so a resend after a dropped connection does not upload again
+     * (unless the upload is old enough that the bridge may have dropped it, see UPLOAD_REUSE_MS).
+     */
+    private suspend fun uploadPending(msg: Outgoing): Outgoing {
+        val now = System.currentTimeMillis()
+        val fresh = { f: FileAttachment -> f.uploadId != null && now - f.uploadedAt in 0 until UPLOAD_REUSE_MS }
+        val big = msg.files.filter { it.uri != null && !fresh(it) }
+        if (big.isEmpty()) return msg
+        val ctx = context ?: throw BridgeException("This build can't upload big files")
+        val total = msg.files.filter { it.uri != null }.sumOf { it.size.coerceAtLeast(0) }.coerceAtLeast(1)
+        var done = msg.files.filter { it.uri != null && fresh(it) }.sumOf { it.size.coerceAtLeast(0) }
+        var current = msg
+        val stillWanted = { outbox.value.any { it.cid == msg.cid } }
+        uploadProgress.update { it + (msg.cid to (done.toFloat() / total)) }
+        for (f in big) {
+            val base = done
+            val up = try {
+                uploadFile(ctx, Uri.parse(f.uri ?: continue), f.name, f.mimeType, f.size, msg.sessionId, onProgress = { sent ->
+                    uploadProgress.update { it + (msg.cid to ((base + sent).toFloat() / total).coerceIn(0f, 1f)) }
+                }, keepGoing = stillWanted)
+            } catch (e: UploadNetworkError) {
+                // The upload's connection failed. If the bridge stopped answering altogether (the socket can look
+                // connected for a while after the network changed), start over and keep the message queued;
+                // otherwise the bridge is there and this is a real failure.
+                val alive = conn.value == ConnState.Connected && runCatching { request("ping", timeoutMs = 4_000) }.isSuccess
+                if (!alive) {
+                    if (conn.value == ConnState.Connected) reopen("The bridge stopped answering")
+                    throw ConnectionLost(e.message ?: "Connection lost")
+                }
+                throw e
+            }
+            done += f.size.coerceAtLeast(0)
+            val stamp = System.currentTimeMillis()
+            current = current.copy(files = current.files.map { if (it === f) it.copy(uploadId = up.id, uploadedAt = stamp) else it })
+            val updated = current
+            outbox.value = outbox.value.map { if (it.cid == msg.cid) updated else it }
+        }
+        return current
+    }
+
+    /** Drops a queued message; one whose files are uploading stops before its next chunk and is not sent. */
     fun cancelOutgoing(cid: String) {
+        val gone = outbox.value.filter { it.cid == cid }
         outbox.value = outbox.value.filterNot { it.cid == cid }
+        gone.forEach { releaseFiles(it) }
+    }
+
+    /** Gives back the read access taken on big files when they were picked (see loadFile). */
+    private fun releaseFiles(msg: Outgoing) {
+        val resolver = context?.contentResolver ?: return
+        for (f in msg.files) {
+            val u = f.uri ?: continue
+            runCatching { resolver.releasePersistableUriPermission(Uri.parse(u), android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
     }
 
     private suspend fun flushOutbox() = flushLock.withLock {
         while (true) {
-            val next = outbox.value.firstOrNull() ?: return@withLock
+            var next = outbox.value.firstOrNull() ?: return@withLock
             if (conn.value != ConnState.Connected) return@withLock
             try {
+                // Files over INLINE_FILE_BYTES go to the bridge first, in chunks; the send names them by upload id.
+                next = uploadPending(next)
+                val ready = next
+                // Cancelled while its files were uploading: drop it without sending.
+                if (outbox.value.none { it.cid == ready.cid }) throw UploadCancelled("Message cancelled")
                 request("send") {
-                    put("id", next.sessionId); put("text", next.text); put("cid", next.cid)
-                    if (next.interrupt) put("interrupt", true)
-                    if (next.photos.isNotEmpty()) {
-                        put("images", JSONArray(next.photos.map { JSONObject().put("data", it.data).put("mimeType", it.mimeType) }))
-                        put("thumbs", JSONArray(next.photos.map { it.thumb }))
+                    put("id", ready.sessionId); put("text", ready.text); put("cid", ready.cid)
+                    if (ready.interrupt) put("interrupt", true)
+                    if (ready.photos.isNotEmpty()) {
+                        put("images", JSONArray(ready.photos.map { JSONObject().put("data", it.data).put("mimeType", it.mimeType) }))
+                        put("thumbs", JSONArray(ready.photos.map { it.thumb }))
                     }
-                    if (next.files.isNotEmpty()) {
-                        put("files", JSONArray(next.files.map { JSONObject().put("name", it.name).put("mimeType", it.mimeType).put("data", it.data) }))
+                    if (ready.files.isNotEmpty()) {
+                        put("files", JSONArray(ready.files.map {
+                            val o = JSONObject().put("name", it.name).put("mimeType", it.mimeType)
+                            if (it.uploadId != null) o.put("uploadId", it.uploadId) else o.put("data", it.data)
+                        }))
                     }
                 }
             } catch (e: ConnectionLost) {
+                val cid = next.cid
+                uploadProgress.update { it - cid }
                 return@withLock
-            } catch (e: BridgeException) {
-                if (next.cid in awaiting) outboxFailures[next.cid] = e.message ?: "The bridge refused the message"
-                else outboxError.value = next.sessionId to "Not sent: \"${next.text.take(40)}\": ${e.message}"
+            } catch (e: CancellationException) {
+                val cid = next.cid
+                uploadProgress.update { it - cid }
+                throw e
+            } catch (e: Exception) {
+                val reason = e.message ?: "The bridge refused the message"
+                if (next.cid in awaiting) outboxFailures[next.cid] = reason
+                else outboxError.value = next.sessionId to "Not sent: \"${next.text.take(40)}\": $reason"
             }
-            outbox.value = outbox.value.filterNot { it.cid == next.cid }
+            val sentCid = next.cid
+            uploadProgress.update { it - sentCid }
+            val wasQueued = outbox.value.any { it.cid == sentCid }
+            outbox.value = outbox.value.filterNot { it.cid == sentCid }
+            if (wasQueued) releaseFiles(next)
         }
     }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Harness Bridge — runs on the computer that hosts your agent harnesses and local models.
+// Harness Bridge - runs on the computer that hosts your agent harnesses and local models.
 // Exposes a small authenticated WebSocket API that the Harness Remote Android app talks to.
 // Zero dependencies: Node.js >= 18 standard library only.
 
@@ -10,18 +10,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
 const MAX_IMAGES = 6;
-// File attachments (any type) on a send: count per message and size per file (decoded bytes).
-// 10 MiB, not more: the phone's OkHttp WebSocket refuses any one message over 16 MiB (and drops the
-// connection), and base64 makes a file 4/3 larger. Keep in step with PHONE_MAX_FILE_BYTES in the app (ui/Files.kt).
+// File attachments (any type) on a send: count per message and size per file. Small files ride inside the
+// send message as base64 (that path is still bounded by MAX_MESSAGE); big ones arrive first over POST /upload
+// in chunks streamed to disk, and the send only names them. Keep in step with PHONE_MAX_FILE_BYTES in the app (ui/Files.kt).
 const MAX_FILES = 8;
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_BYTES = 1024 * 1024 * 1024;
+// POST /upload: largest chunk body (the app sends 1 MiB), and how long an unfinished or unsent upload is kept.
+const UPLOAD_CHUNK_MAX = 4 * 1024 * 1024;
+const UPLOAD_IDLE_MS = 10 * 60 * 1000;
+const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const MAX_PROMPT = 100 * 1024;
 const MAX_EVENTS = 4000;
@@ -1657,13 +1663,32 @@ function safeFileName(name) {
   return base;
 }
 
-// Validates msg.files of a send: [{name, mimeType, data (base64)}] -> [{name, diskName, mimeType, bytes, size}].
-function parseFiles(list) {
+function normMime(value) {
+  const m = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return m.length <= 100 && /^[\w.+-]+\/[\w.+-]+$/.test(m) ? m : 'application/octet-stream';
+}
+
+// Validates msg.files of a send. Two kinds of entry:
+//   {name, mimeType, data (base64)} -> {name, diskName, mimeType, bytes, size}            (small files, saved by saveFiles)
+//   {name, mimeType, uploadId}      -> {name, mimeType, size, path, uploaded, uploadId}   (already on disk via POST /upload)
+function parseFiles(list, sessionId) {
   if (list == null) return [];
   if (!Array.isArray(list)) throw new Error('files must be a list');
   if (list.length > MAX_FILES) throw new Error(`Too many files: ${MAX_FILES} per message at most`);
   return list.map((f, i) => {
     if (!f || typeof f !== 'object') throw new Error(`File ${i + 1} is not valid`);
+    if (f.uploadId != null && f.data == null) {
+      const uploadId = String(f.uploadId);
+      const up = UPLOAD_ID_RE.test(uploadId) ? finishedUploads.get(uploadId) : null;
+      let there = false;
+      try { there = !!up && fs.statSync(up.path).isFile(); } catch {}
+      if (!up || up.session !== String(sessionId ?? '') || !there) {
+        throw new Error(`The uploaded file is no longer available on this computer; send it again (${displayFileName(f.name) || 'file ' + (i + 1)})`);
+      }
+      up.lastActivity = Date.now();
+      const mimeType = f.mimeType != null ? normMime(f.mimeType) : up.mimeType;
+      return { name: displayFileName(f.name) || up.name, mimeType, size: up.size, path: up.path, uploaded: true, uploadId };
+    }
     const name = displayFileName(f.name);
     const diskName = safeFileName(f.name);
     if (!name || !diskName) throw new Error(`File ${i + 1} has no usable file name`);
@@ -1672,31 +1697,182 @@ function parseFiles(list) {
     const size = (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
     if (size > MAX_FILE_BYTES) throw new Error(`${name} is too big (${size} bytes): a file can be at most ${humanSize(MAX_FILE_BYTES)}`);
     const bytes = Buffer.from(data, 'base64');
-    const m = typeof f.mimeType === 'string' ? f.mimeType.trim().toLowerCase() : '';
-    const mimeType = m.length <= 100 && /^[\w.+-]+\/[\w.+-]+$/.test(m) ? m : 'application/octet-stream';
-    return { name, diskName, mimeType, bytes, size: bytes.length };
+    return { name, diskName, mimeType: normMime(f.mimeType), bytes, size: bytes.length };
   });
 }
 
 // Files go next to the photos, under their own name so the agent sees a recognisable path.
 // Never overwrites: a name that is taken becomes "name (2).ext", "name (3).ext", ...
 function saveFiles(s, files) {
-  const dir = path.join(os.tmpdir(), 'harness-remote-uploads', s.id);
+  const dir = path.join(UPLOADS_ROOT, s.id);
   fs.mkdirSync(dir, { recursive: true });
   return files.map((f) => {
-    const ext = path.extname(f.diskName);
-    const stem = ext ? f.diskName.slice(0, -ext.length) : f.diskName;
-    for (let n = 1; n <= 1000; n++) {
-      const file = path.join(dir, n === 1 ? f.diskName : `${stem} (${n})${ext}`);
-      try {
-        fs.writeFileSync(file, f.bytes, { flag: 'wx' });
-        return { name: f.name, mimeType: f.mimeType, size: f.size, path: file };
-      } catch (e) {
-        if (e.code !== 'EEXIST') throw new Error(`Could not save ${f.name}: ${e.message}`);
-      }
-    }
-    throw new Error(`Could not save ${f.name}: too many files with that name`);
+    const file = claimFileName(dir, f.diskName, f.name, (p) => fs.writeFileSync(p, f.bytes, { flag: 'wx' }));
+    return { name: f.name, mimeType: f.mimeType, size: f.size, path: file };
   });
+}
+
+// Creates a file in dir under diskName, or "stem (2).ext", "stem (3).ext", ... when the name is taken.
+// create(path) must fail with EEXIST when the file exists (flag 'wx'). Returns the path it created.
+function claimFileName(dir, diskName, label, create) {
+  const ext = path.extname(diskName);
+  const stem = ext ? diskName.slice(0, -ext.length) : diskName;
+  for (let n = 1; n <= 1000; n++) {
+    const file = path.join(dir, n === 1 ? diskName : `${stem} (${n})${ext}`);
+    if (path.dirname(file) !== dir) throw new Error(`Could not save ${label}: bad file name`);
+    try {
+      create(file);
+      return file;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw new Error(`Could not save ${label}: ${e.message}`);
+    }
+  }
+  throw new Error(`Could not save ${label}: too many files with that name`);
+}
+
+// ---------------------------------------------------------------- chunked uploads (POST /upload)
+// Big files from the phone arrive in chunks (1 MiB from the app) that are appended straight to a temp file,
+// so memory stays flat whatever the size. The last chunk moves the file into the session's uploads folder,
+// and the send that follows names it by upload id instead of carrying the bytes.
+
+const UPLOADS_ROOT = path.join(os.tmpdir(), 'harness-remote-uploads');
+// upload id -> {id, session, name, diskName, mime, size, received, tmpPath, finalized, file, startedAt, lastActivity, busy}
+const uploads = new Map();
+// upload id -> {id, name, size, path, session, mimeType, sent, lastActivity}
+const finishedUploads = new Map();
+
+function dropUpload(rec) {
+  uploads.delete(rec.id);
+  try { fs.rmSync(rec.tmpPath, { force: true }); } catch {}
+}
+
+function pruneUploads() {
+  const cutoff = Date.now() - UPLOAD_IDLE_MS;
+  for (const rec of [...uploads.values()]) if (!rec.busy && rec.lastActivity < cutoff) dropUpload(rec);
+  for (const [id, f] of [...finishedUploads]) {
+    if (f.lastActivity >= cutoff) continue;
+    finishedUploads.delete(id);
+    // A file that went out with a message stays: the agent may still read it. One never sent is removed.
+    if (!f.sent) { try { fs.rmSync(f.path, { force: true }); } catch {} }
+  }
+}
+
+// Leftovers from an earlier run (the bridge stopped mid-upload): incoming temp files idle past the limit.
+function pruneStaleIncoming() {
+  const cutoff = Date.now() - UPLOAD_IDLE_MS;
+  let dirs = [];
+  try { dirs = fs.readdirSync(UPLOADS_ROOT); } catch { return; }
+  for (const d of dirs) {
+    if (!UPLOAD_ID_RE.test(d)) continue;
+    const inc = path.join(UPLOADS_ROOT, d, 'incoming');
+    let names = [];
+    try { names = fs.readdirSync(inc); } catch { continue; }
+    for (const n of names) {
+      if (!UPLOAD_ID_RE.test(n) || uploads.has(n)) continue;
+      const p = path.join(inc, n);
+      try { if (fs.statSync(p).mtimeMs < cutoff) fs.rmSync(p, { force: true }); } catch {}
+    }
+  }
+}
+
+setInterval(() => { try { pruneUploads(); pruneStaleIncoming(); } catch {} }, 60 * 1000).unref();
+try { pruneStaleIncoming(); } catch {}
+
+async function handleUpload(req, res, url) {
+  const refuse = (status, error) => {
+    req.resume(); // drain whatever body is left so the reply gets through
+    return json(res, status, { error });
+  };
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : url.searchParams.get('token');
+  if (!tokenOk(token)) return refuse(401, 'Missing or wrong token');
+  const header = (k) => String(req.headers[k] ?? '').trim();
+  const id = header('x-hr-upload');
+  const session = header('x-hr-session');
+  if (!UPLOAD_ID_RE.test(id)) return refuse(400, 'x-hr-upload must be 1-64 letters, digits, - or _');
+  if (!UPLOAD_ID_RE.test(session)) return refuse(400, 'x-hr-session must be 1-64 letters, digits, - or _');
+  // The app percent-encodes the name (header values are Latin-1); a plain name passes through unchanged.
+  let rawName = header('x-hr-name');
+  try { rawName = decodeURIComponent(rawName); } catch {}
+  const name = displayFileName(rawName);
+  const diskName = safeFileName(rawName);
+  if (!name || !diskName) return refuse(400, 'x-hr-name has no usable file name');
+  const sizeText = header('x-hr-size');
+  const size = sizeText === '' ? null : Number(sizeText);
+  if (size != null && (!Number.isSafeInteger(size) || size < 0)) return refuse(400, 'x-hr-size must be a whole number of bytes');
+  if (size != null && size > MAX_FILE_BYTES) return refuse(413, `${name} is too big (${humanSize(size)}): a file can be at most ${humanSize(MAX_FILE_BYTES)}`);
+  const final = header('x-hr-final') === '1';
+  const lengthText = req.headers['content-length'];
+  if (lengthText != null && !(Number(lengthText) <= UPLOAD_CHUNK_MAX)) return refuse(413, `A chunk can be at most ${humanSize(UPLOAD_CHUNK_MAX)}`);
+  if (finishedUploads.has(id)) return refuse(409, 'That upload is already complete');
+
+  let rec = uploads.get(id);
+  if (rec && rec.session !== session) return refuse(409, 'That upload id belongs to another session');
+  if (rec && rec.busy) return refuse(409, 'The previous chunk of this upload is still arriving');
+  const now = Date.now();
+  if (!rec) {
+    const dir = path.join(UPLOADS_ROOT, session, 'incoming');
+    fs.mkdirSync(dir, { recursive: true });
+    rec = { id, session, name, diskName, mime: normMime(header('x-hr-mime')), size, received: 0, tmpPath: path.join(dir, id), finalized: false, file: null, startedAt: now, lastActivity: now, busy: false };
+    try { fs.rmSync(rec.tmpPath, { force: true }); } catch {} // never append to a leftover from an earlier run
+    uploads.set(id, rec);
+  }
+  rec.busy = true;
+  rec.lastActivity = now;
+
+  // Stream the body to disk, counting as it goes (a chunked body has no content-length to check up front).
+  let got = 0;
+  const count = new Transform({
+    transform(chunk, _enc, cb) {
+      got += chunk.length;
+      if (got > UPLOAD_CHUNK_MAX) return cb(Object.assign(new Error(`A chunk can be at most ${humanSize(UPLOAD_CHUNK_MAX)}`), { status: 413 }));
+      if (rec.received + got > MAX_FILE_BYTES) return cb(Object.assign(new Error(`${name} is too big: a file can be at most ${humanSize(MAX_FILE_BYTES)}`), { status: 413 }));
+      cb(null, chunk);
+    },
+  });
+  try {
+    await pipeline(req, count, fs.createWriteStream(rec.tmpPath, { flags: 'a' }));
+  } catch (e) {
+    rec.busy = false;
+    dropUpload(rec);
+    if (!res.headersSent && !res.destroyed && !req.socket.destroyed) json(res, e.status || 400, { error: e.status ? e.message : `The upload broke off: ${e.message}` });
+    return;
+  }
+  rec.busy = false;
+  rec.received += got;
+  rec.lastActivity = Date.now();
+  if (rec.size != null && rec.received > rec.size) {
+    dropUpload(rec);
+    return json(res, 400, { error: `${name}: more bytes arrived (${rec.received}) than x-hr-size said (${rec.size}); send it again` });
+  }
+  if (!final) return json(res, 200, { ok: true, received: rec.received });
+
+  if (rec.size != null && rec.received !== rec.size) {
+    dropUpload(rec);
+    return json(res, 400, { error: `${name} arrived incomplete (${rec.received} of ${rec.size} bytes); send it again` });
+  }
+  const dir = path.join(UPLOADS_ROOT, session);
+  let file;
+  try {
+    fs.closeSync(fs.openSync(rec.tmpPath, 'a')); // an empty file never opened a write stream
+    // Reserve the name with an empty file ('wx'), then move the upload over it.
+    file = claimFileName(dir, rec.diskName, name, (p) => fs.closeSync(fs.openSync(p, 'wx')));
+    try {
+      fs.renameSync(rec.tmpPath, file);
+    } catch (e) {
+      try { fs.rmSync(file, { force: true }); } catch {}
+      throw e;
+    }
+  } catch (e) {
+    dropUpload(rec);
+    return json(res, 500, { error: `Could not store ${name}: ${e.message}` });
+  }
+  rec.finalized = true;
+  rec.file = file;
+  uploads.delete(id);
+  finishedUploads.set(id, { id, name, size: rec.received, path: file, session, mimeType: rec.mime, sent: false, lastActivity: Date.now() });
+  console.log(`Received ${name} (${humanSize(rec.received)}) for session ${session}`);
+  return json(res, 200, { ok: true, finalized: true, file: { id, name, size: rec.received } });
 }
 
 function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = []) {
@@ -1705,7 +1881,15 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
   const running = procs.get(s.id);
   const typed = text;
   // Every harness gets attached files as paths on disk. Saved first, so a failed save sends nothing.
-  const saved = files.length ? saveFiles(s, files) : [];
+  // Files that came over POST /upload are already on disk; only the small base64 ones are written here.
+  const small = files.filter((f) => !f.uploaded);
+  const written = small.length ? saveFiles(s, small) : [];
+  let k = 0;
+  const saved = files.map((f) => (f.uploaded ? { name: f.name, mimeType: f.mimeType, size: f.size, path: f.path } : written[k++]));
+  for (const f of files) {
+    const up = f.uploaded && finishedUploads.get(f.uploadId);
+    if (up) { up.sent = true; up.lastActivity = Date.now(); }
+  }
   const fileInfo = saved.length ? { files: saved.slice(0, MAX_FILES).map((f) => f.name), fileSizes: saved.slice(0, MAX_FILES).map((f) => f.size) } : {};
   if (saved.length) text = `${text}${text ? '\n\n' : ''}${saved.map((f) => `Attached file: ${f.path} (${f.name}, ${humanSize(f.size)}, ${f.mimeType})`).join('\n')}`;
   const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...fileInfo, ...extra });
@@ -2305,7 +2489,7 @@ async function handle(c, raw) {
         const images = (Array.isArray(msg.images) ? msg.images : []).slice(0, MAX_IMAGES)
           .filter((i) => i && typeof i.data === 'string' && /^image\/(jpeg|png|webp)$/.test(i.mimeType));
         const thumbs = (Array.isArray(msg.thumbs) ? msg.thumbs : []).slice(0, MAX_IMAGES).filter((t) => typeof t === 'string' && t.length < 40000);
-        const files = parseFiles(msg.files);
+        const files = parseFiles(msg.files, msg.id);
         if (!text.trim() && !images.length && !files.length) throw new Error('Empty message');
         if (Buffer.byteLength(text) > MAX_PROMPT) throw new Error('Message is too long (100 KB max)');
         const s = need(msg.id);
@@ -2453,6 +2637,11 @@ async function routeRequest(req, res) {
     pairing.failures++;
     await new Promise((r) => setTimeout(r, 750));
     return json(res, 401, { error: 'Wrong pairing code' });
+  }
+  if (url.pathname === '/upload') {
+    // Big files from the phone, in chunks streamed to disk (see handleUpload). Token-checked like /file.
+    if (req.method !== 'POST') { req.resume(); return json(res, 405, { error: 'Use POST' }); }
+    return handleUpload(req, res, url);
   }
   if (req.method === 'GET' && url.pathname === '/file') {
     // Streams a single file from the computer to the phone. Token-checked (Bearer or ?token=) and
