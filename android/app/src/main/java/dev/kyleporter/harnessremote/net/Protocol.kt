@@ -9,7 +9,14 @@ open class BridgeException(message: String) : Exception(message)
 class ConnectionLost(message: String) : BridgeException(message)
 
 /** A message typed while the phone couldn't reach the bridge. It goes out, in order, once the connection is back. */
-data class Outgoing(val cid: String, val sessionId: String, val text: String, val photos: List<Photo>, val interrupt: Boolean)
+data class Outgoing(
+    val cid: String,
+    val sessionId: String,
+    val text: String,
+    val photos: List<Photo>,
+    val interrupt: Boolean,
+    val files: List<FileAttachment> = emptyList(),
+)
 
 data class Server(
     val id: String,
@@ -66,6 +73,8 @@ data class Hello(
     val roots: List<String>,
     val harnesses: List<HarnessInfo>,
     val now: Long,
+    /** Largest file the bridge accepts on a send (hello.files.maxBytes); 0 = this bridge can't take files. */
+    val fileMaxBytes: Long = 0,
 )
 
 data class SessionSummary(
@@ -125,11 +134,27 @@ data class BridgeEvent(
     val interrupt: Boolean = false,
     val thumbs: List<String> = emptyList(),
     val parent: String = "",
+    /** Names of the files attached to a user message, and their sizes in bytes (same order). */
+    val files: List<String> = emptyList(),
+    val fileSizes: List<Long> = emptyList(),
 )
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
 
 data class Photo(val data: String, val mimeType: String, val thumb: String)
+
+/** A file of any type attached to a message: original name, MIME type, base64 [data] and its decoded [size]. */
+data class FileAttachment(val name: String, val mimeType: String, val data: String, val size: Long)
+
+/** "512 B", "1.5 KB", "12 MB". */
+fun humanSize(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val units = listOf("KB", "MB", "GB")
+    var v = bytes / 1024.0
+    var i = 0
+    while (v >= 1024 && i < units.size - 1) { v /= 1024; i++ }
+    return (if (v < 10) String.format(java.util.Locale.US, "%.1f", v) else Math.round(v).toString()) + " " + units[i]
+}
 
 val EFFORT_LEVELS = listOf("off", "minimal", "low", "medium", "high")
 
@@ -240,6 +265,7 @@ fun parseHello(o: JSONObject) = Hello(
     roots = o.optJSONArray("roots").strings(),
     harnesses = o.optJSONArray("harnesses").mapObjects(::parseHarness),
     now = o.optLong("now"),
+    fileMaxBytes = o.optJSONObject("files")?.optLong("maxBytes") ?: 0L,
 )
 
 fun parseSession(o: JSONObject) = SessionSummary(
@@ -288,6 +314,8 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     interrupt = o.optBoolean("interrupt"),
     thumbs = o.optJSONArray("thumbs").strings(),
     parent = o.str("parent"),
+    files = o.optJSONArray("files").strings(),
+    fileSizes = o.optJSONArray("fileSizes").let { a -> if (a == null) emptyList() else (0 until a.length()).map { a.optLong(it) } },
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)

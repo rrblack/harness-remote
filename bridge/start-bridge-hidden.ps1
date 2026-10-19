@@ -12,6 +12,10 @@ if (Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyCont
 }
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) { Log 'node not found on PATH'; exit 1 }
+# Pin the temp dir (file uploads land in %TEMP%\harness-remote-uploads) so the bridge behaves the
+# same no matter which shell environment starts it.
+$env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'
+$env:TMP = $env:TEMP
 Start-Process -FilePath $node `
   -ArgumentList 'harness-bridge.mjs' `
   -WorkingDirectory $base `

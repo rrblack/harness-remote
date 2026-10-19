@@ -51,6 +51,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import dev.kyleporter.harnessremote.net.Photo
+import dev.kyleporter.harnessremote.net.FileAttachment
+import dev.kyleporter.harnessremote.net.humanSize
 import kotlin.math.cos
 import kotlin.math.sin
 import androidx.compose.foundation.background
@@ -129,7 +131,16 @@ import kotlinx.coroutines.launch
 
 private sealed interface Item {
     val key: String
-    data class User(override val key: String, val text: String, val steer: Boolean, val queued: Boolean, val thumbs: List<String>, val interrupt: Boolean = false) : Item
+    data class User(
+        override val key: String,
+        val text: String,
+        val steer: Boolean,
+        val queued: Boolean,
+        val thumbs: List<String>,
+        val interrupt: Boolean = false,
+        val files: List<String> = emptyList(),
+        val fileSizes: List<Long> = emptyList(),
+    ) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
     data class Note(override val key: String, val text: String, val bad: Boolean) : Item
@@ -208,7 +219,7 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
                     bufKey = "$bufKind${e.seq}.${++part}"
                 }
             }
-            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt) }
+            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
@@ -340,6 +351,25 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
         }
     }
+    // Files of any type. The phone's cap is per message (see PHONE_MAX_FILE_BYTES); the bridge's is per file.
+    val files = remember { mutableStateListOf<FileAttachment>() }
+    val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            val room = (fileLimit - files.sumOf { it.size }).coerceAtLeast(0)
+            runCatching { loadFile(context, uri, room) }
+                .onSuccess { files += it }
+                .onFailure {
+                    error = when {
+                        it is FileTooBig && files.isNotEmpty() && it.size <= fileLimit ->
+                            "${it.name} doesn't fit: attachments are limited to ${humanSize(fileLimit)} per message"
+                        it is FileTooBig ->
+                            "${it.name} is ${if (it.size > 0) humanSize(it.size) else "too big"}: files up to ${humanSize(fileLimit)} can be sent from the phone"
+                        else -> "Could not read that file: ${it.message}"
+                    }
+                }
+        }
+    }
 
     LaunchedEffect(id, conn) {
         if (conn == ConnState.Connected) runCatching { client.subscribe(id) }.onFailure {
@@ -461,14 +491,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         if (input.isBlank()) input = msg.text
                     }
                 }
-                if (showWorking && session != null) {
+                if (showWorking) {
                     item(key = "working") {
                         WorkingLine(
-                            waiting = session.state == "waiting",
+                            waiting = session?.state == "waiting",
                             waitingOnCard = pendingAsk != null,
                             live = liveActivity,
                             fallback = activity,
-                            turnStartLocal = session.runningSince + client.clockOffset,
+                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
                             clockOffset = client.clockOffset,
                             apiHarness = harness?.apiModels != null,
                         )
@@ -545,6 +575,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
             }
 
+            if (files.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface).horizontalScroll(rememberScrollState()).padding(start = 8.dp, top = 8.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    files.forEachIndexed { i, f -> FileChip(f.name, f.size, onRemove = { files.removeAt(i) }) }
+                }
+            }
+
             Row(
                 Modifier.fillMaxWidth().background(Surface).navigationBarsPadding().padding(8.dp),
                 verticalAlignment = Alignment.Bottom,
@@ -553,6 +592,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     onClick = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     enabled = photos.size < 4,
                 ) { Icon(Icons.Filled.Add, "Attach photos", tint = Gray) }
+                IconButton(
+                    onClick = {
+                        if (hello?.fileMaxBytes == 0L) {
+                            error = "This bridge can't receive files yet. Update harness-bridge.mjs on the computer and restart it."
+                        } else {
+                            runCatching { pickFile.launch(arrayOf("*/*")) }.onFailure { error = "No app on this phone can pick files" }
+                        }
+                    },
+                    enabled = files.size < MAX_ATTACHED_FILES,
+                ) { Icon(AttachFileIcon, "Attach a file", tint = Gray) }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -574,17 +623,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     maxLines = 6,
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Red, unfocusedBorderColor = SurfaceHigh),
                 )
-                val canSend = (input.isNotBlank() || photos.isNotEmpty()) && conn !is ConnState.Failed
+                val canSend = (input.isNotBlank() || photos.isNotEmpty() || files.isNotEmpty()) && conn !is ConnState.Failed
                 if (busy && !interactive && canSend && conn == ConnState.Connected) {
                     IconButton(
                         onClick = {
                             val text = input
                             val sending = photos.toList()
+                            val sendingFiles = files.toList()
                             input = ""
                             photos.clear()
+                            files.clear()
                             follow = true
                             act {
-                                try { client.send(id, text, sending, interrupt = true) } catch (e: Exception) { input = text; photos.addAll(sending); throw e }
+                                try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
                             }
                         },
                     ) { Text("⚡", fontSize = 20.sp) }
@@ -594,11 +645,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     onClick = {
                         val text = input
                         val sending = photos.toList()
+                        val sendingFiles = files.toList()
                         input = ""
                         photos.clear()
+                        files.clear()
                         follow = true
                         act {
-                            try { client.send(id, text, sending) } catch (e: Exception) { input = text; photos.addAll(sending); throw e }
+                            try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
                         }
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (canSend) Red else Gray) }
@@ -701,8 +754,14 @@ private fun shareDownloaded(context: android.content.Context, file: java.io.File
 @Composable
 private fun UnsentBubble(msg: Outgoing, connected: Boolean, onCancel: () -> Unit) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-        Text(
-            msg.text.ifBlank { "${msg.photos.size} photo(s)" },
+        if (msg.files.isNotEmpty()) {
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                msg.files.forEach { FileChip(it.name, it.size) }
+            }
+        }
+        val label = msg.text.ifBlank { if (msg.photos.isNotEmpty() || msg.files.isEmpty()) "${msg.photos.size} photo(s)" else "" }
+        if (label.isNotEmpty()) Text(
+            label,
             Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.08f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
@@ -725,6 +784,11 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                         val bmp = remember(t) { decodeThumb(t) }
                         if (bmp != null) Image(bmp, null, Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
                     }
+                }
+            }
+            if (item.files.isNotEmpty()) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                    item.files.forEachIndexed { i, name -> FileChip(name, item.fileSizes.getOrNull(i)) }
                 }
             }
             if (item.text.isNotBlank()) SelectionContainer {

@@ -222,8 +222,14 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
         val msg = JSONObject().put("t", type).put("rid", id).apply(build)
         val d = CompletableDeferred<JSONObject>()
         pending[id] = d
+        val text = msg.toString()
+        // OkHttp closes the whole socket when one message would push its send queue past 16 MiB, and the
+        // outbox would then retry it forever. Refuse it here instead, as an error the user sees.
+        if (text.length > MAX_SEND_BYTES / 3 && text.toByteArray().size > MAX_SEND_BYTES) {
+            throw BridgeException("Too large to send in one message (${humanSize(MAX_SEND_BYTES)} max). Remove some attachments.")
+        }
         val ws = socket
-        if (ws == null || conn.value != ConnState.Connected || !ws.send(msg.toString())) {
+        if (ws == null || conn.value != ConnState.Connected || !ws.send(text)) {
             pending.remove(id)
             throw ConnectionLost("Not connected to the bridge")
         }
@@ -297,8 +303,8 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
      * Sends a message, or keeps it in the outbox when the bridge can't be reached right now. Throws only when
      * the bridge refused the message. Each message carries an id so a retry after a dropped reply is not run twice.
      */
-    suspend fun send(id: String, text: String, photos: List<Photo> = emptyList(), interrupt: Boolean = false) {
-        val msg = Outgoing(UUID.randomUUID().toString(), id, text, photos, interrupt)
+    suspend fun send(id: String, text: String, photos: List<Photo> = emptyList(), interrupt: Boolean = false, files: List<FileAttachment> = emptyList()) {
+        val msg = Outgoing(UUID.randomUUID().toString(), id, text, photos, interrupt, files)
         outbox.value = outbox.value + msg
         awaiting += msg.cid
         try { flushOutbox() } finally { awaiting -= msg.cid }
@@ -320,6 +326,9 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
                     if (next.photos.isNotEmpty()) {
                         put("images", JSONArray(next.photos.map { JSONObject().put("data", it.data).put("mimeType", it.mimeType) }))
                         put("thumbs", JSONArray(next.photos.map { it.thumb }))
+                    }
+                    if (next.files.isNotEmpty()) {
+                        put("files", JSONArray(next.files.map { JSONObject().put("name", it.name).put("mimeType", it.mimeType).put("data", it.data) }))
                     }
                 }
             } catch (e: ConnectionLost) {
@@ -423,6 +432,9 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
     }
 
     companion object {
+        /** Largest message the phone sends over the WebSocket: under OkHttp's fixed 16 MiB send-queue limit. */
+        const val MAX_SEND_BYTES = 15L * 1024 * 1024
+
         suspend fun pair(http: OkHttpClient, baseUrl: String, code: String, device: String): Pair<String, String> =
             withContext(Dispatchers.IO) {
                 val body = JSONObject().put("code", code).put("device", device).toString()
