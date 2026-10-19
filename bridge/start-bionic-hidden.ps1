@@ -24,6 +24,17 @@ if (Get-Process Bionic -ErrorAction SilentlyContinue) {
   Log 'started with --remote-debugging-port=9222'
 }
 
+# Bionic guard (bionic-driver.mjs --guard): chats used in the Bionic window get the same command policy as
+# phone chats (normal commands run at once; only risky or destructive ones ask). One instance; waits for Bionic.
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+$driver = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'bionic-driver.mjs'
+if ($node -and (Test-Path $driver)) {
+  Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden
+  Log 'guard started (log: bionic-guard.log)'
+} else {
+  Log 'guard not started: node or bionic-driver.mjs missing'
+}
+
 $deadline = (Get-Date).AddSeconds(45)
 $minimized = 0
 while ((Get-Date) -lt $deadline) {

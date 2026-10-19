@@ -12,6 +12,8 @@
 //   node bionic-driver.mjs --move <projectId> <sessionId> <destId>   one-shot: move a chat to another project
 //   node bionic-driver.mjs --side-chat <projectId> <sessionId> [entryId]  one-shot: branch a side chat
 //   node bionic-driver.mjs --parts <projectId> <sessionId>               one-shot: message roles + part types
+//   node bionic-driver.mjs --guard                                   background: same command policy for chats used
+//                                                                    in the Bionic window (see "--guard" below)
 //
 // One-shots print a single {"type":"result","ok":...} record and exit 0 (ok) or 1 (error).
 //
@@ -46,6 +48,7 @@
 // session title over the bridge WebSocket (rename), only while that title is still the default.
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -53,9 +56,9 @@ import { StringDecoder } from 'node:string_decoder';
 const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
 const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
-const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto';
+const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts'];
+const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts', 'guard'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 const ONE_SHOT = ['list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts'].includes(MODE);
@@ -359,8 +362,34 @@ const AGENT = String.raw`(function (ID, BINDING) {
     return r;
   };
 
+  // --guard: run states of every project, and the questions of chats that run.
+  const plain = (v) => JSON.parse(JSON.stringify(v, (k, x) => (x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x)));
+  const unsubOf = (u) => () => { try { if (typeof u === 'function') u(); else if (u && u.unsubscribe) u.unsubscribe(); } catch (e) {} };
+  A.g = { runs: new Map(), elic: new Map() };
+  A.guardRuns = (scope) => {
+    const key = scope.projectIdentifier;
+    if (A.g.runs.has(key)) return true;
+    const ep = A.iface.signalEndpoints.get('sessionRunStates');
+    if (!ep) throw new Error('Bionic has no "sessionRunStates" signal in this version');
+    const r = ep.creationParameter.safeParse(scope);
+    if (!r.success) throw new Error('sessionRunStates: ' + issues(r));
+    A.g.runs.set(key, unsubOf(A.client.createSignal('sessionRunStates', r.data).subscribe((v) => emit({ k: 'gRuns', p: key, v: v == null ? null : plain(v) }))));
+    return true;
+  };
+  A.guardElic = (scope, sessionId, on) => {
+    const cur = A.g.elic.get(sessionId);
+    if (!on) { if (cur) { cur(); A.g.elic.delete(sessionId); } return true; }
+    if (cur) return true;
+    const ep = A.iface.signalEndpoints.get('activeElicitation');
+    const r = ep.creationParameter.safeParse({ ...scope, sessionId });
+    if (!r.success) throw new Error('activeElicitation: ' + issues(r));
+    A.g.elic.set(sessionId, unsubOf(A.client.createSignal('activeElicitation', r.data).subscribe((v) => emit({ k: 'gElic', p: scope.projectIdentifier, gsid: sessionId, v: v == null ? null : plain(v) }))));
+    return true;
+  };
+
   A.dispose = () => {
     A.unwatch();
+    for (const u of [...A.g.runs.values(), ...A.g.elic.values()]) u();
     clearInterval(A.pingTimer);
     // Best effort: release our client ports so repeated one-shots don't pile up tunnels in Bionic.
     for (const n of Object.values(A.ns || {})) {
@@ -496,6 +525,7 @@ function ensureAttached() {
 
 let attachTries = 0;
 async function doAttach() {
+  if (MODE === 'guard') return guardAttach();
   clearTimeout(attachTimer);
   try {
     if (!project) project = resolveProject(CWD);
@@ -1073,6 +1103,7 @@ const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.te
 // ---------------------------------------------------------------- Bionic events -> pi records
 
 function onAgentEvent(o) {
+  if (MODE === 'guard') return guardEvent(o);
   if (o.sid && o.sid !== bionic.sessionId) return;
   if (o.k === 'ws') return onPacket(o.m);
   if (o.k === 'elic') return onElicitation(o.v);
@@ -1390,44 +1421,107 @@ function onEntry(e) {
   }
 }
 
-// ---------------------------------------------------------------- shell command approvals
+// ---------------------------------------------------------------- shell command policy
 // approvals:begin
-// Chats run in "ask before each command" mode; the driver answers Bionic's per-command question itself:
-// pure read-only commands run, commands approved before (shared file, all drivers and chats) run, the rest
-// asks the phone with an extra "Allow always". Destructive commands always ask and are never remembered.
-// Store: { version, exact: { "<command>": { at } }, heads: { "<head>": { at, example } } }. Exact first, then
-// heads ("git commit", "npm install", "mkdir"); a head match needs every non-read-only part approved.
+// Chats run in "ask before each command" mode (no slow model review) and the driver (or the --guard for
+// desktop chats) answers Bionic's per-command question. Only commands that could harm the PC or network ask:
+//   destructive (delete, format, hard reset, force push, download-and-run, shutdown): always ask, never remembered
+//   risky (registry, services, network, firewall, startup tasks, Defender, accounts, installers, remote access,
+//     elevation, killing processes, writes into system folders): ask once; "Allow always" remembers that exact
+//     command for every chat (shared approvals.json)
+//   everything else (reading, building, editing, git, npm, python...): runs at once
+// Store: { version, exact: { "<command>": { at } } }.
 
-const APPROVALS_FILE = path.join(process.env.HARNESS_REMOTE_CONTROL ? path.dirname(process.env.HARNESS_REMOTE_CONTROL) : path.join(os.homedir(), '.harness-remote'), 'approvals.json');
+const APPROVALS_FILE = path.join(process.env.HARNESS_REMOTE_CONTROL && MODE !== 'guard' ? path.dirname(process.env.HARNESS_REMOTE_CONTROL) : path.join(os.homedir(), '.harness-remote'), 'approvals.json');
 const ALWAYS_LABEL = 'Allow always';
 
 const RO_HEADS = new Set(['cd', 'pwd', 'ls', 'dir', 'grep', 'egrep', 'fgrep', 'rg', 'find', 'cat', 'type', 'head', 'tail', 'wc', 'echo',
   'which', 'where', 'whoami', 'hostname', 'tasklist', 'tree', 'stat', 'file', 'du', 'df', 'pushd', 'popd', 'basename', 'dirname', 'realpath',
+  'netstat', 'systeminfo', 'ver', 'ping', 'nslookup', 'tracert', 'traceroute', 'test-connection', 'test-netconnection',
   'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'get-process', 'gps', 'get-location', 'gl', 'set-location', 'sl',
-  'get-item', 'gi', 'test-path', 'resolve-path', 'split-path', 'join-path', 'measure-object', 'select-object', 'where-object',
-  'sort-object', 'format-table', 'ft', 'format-list', 'fl', 'out-string', 'write-output', 'write-host']);
+  'get-item', 'gi', 'get-itemproperty', 'gp', 'test-path', 'resolve-path', 'split-path', 'join-path', 'measure-object', 'select-object',
+  'where-object', 'sort-object', 'format-table', 'ft', 'format-list', 'fl', 'out-string', 'write-output', 'write-host', 'get-service',
+  'get-netadapter', 'get-netipaddress', 'get-netipconfiguration', 'get-nettcpconnection', 'get-netfirewallrule', 'get-scheduledtask',
+  'get-mppreference', 'get-localuser', 'get-ciminstance', 'get-wmiobject', 'get-command', 'get-help', 'get-date', 'get-computerinfo']);
 const RO_GIT = new Set(['status', 'log', 'diff', 'show', 'ls-files', 'branch', 'rev-parse', 'remote', 'blame']);
 const GIT_BRANCH_LIST = /^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--show-current|--verbose|--no-color|--color(=\S+)?|--sort=\S+|--format=\S+|--merged|--no-merged|--contains|--points-at)$/;
-// "tool sub" heads: approving "npm install x" covers "npm install".
-const FAMILIES = new Set(['git', 'npm', 'pnpm', 'yarn', 'pip', 'pip3', 'cargo', 'go', 'docker', 'dotnet', 'kubectl', 'brew', 'winget', 'choco', 'scoop', 'conda', 'poetry', 'uv', 'gh']);
-// Runs arbitrary code or downloads: only the exact command can be remembered, never the head.
-const EXACT_ONLY = new Set(['python', 'python3', 'py', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'bash', 'sh', 'zsh', 'cmd', 'powershell', 'pwsh',
-  'npx', 'curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'start-process', 'start', 'iex', 'invoke-expression', 'eval',
-  'exec', 'source', '.', 'xargs', 'env', 'sudo', 'ssh', 'scp', 'call', 'nohup', 'time', 'command']);
-const WRAPPERS = new Set(['sudo', 'xargs', 'env', 'exec', 'nohup', 'time', 'command', 'start', 'start-process', 'call']);
+
 const DESTRUCTIVE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'format', 'format-volume', 'diskpart',
-  'dd', 'wipefs', 'fdisk', 'clear-disk', 'initialize-disk', 'remove-partition', 'bcdedit', 'takeown', 'icacls', 'vssadmin', 'wbadmin',
-  'shutdown', 'restart-computer', 'stop-computer', 'taskkill', 'kill', 'pkill', 'killall', 'stop-process', 'set-executionpolicy', 'clear-content']);
+  'dd', 'wipefs', 'fdisk', 'clear-disk', 'initialize-disk', 'remove-partition', 'bcdedit', 'vssadmin', 'wbadmin', 'shutdown', 'restart-computer',
+  'stop-computer', 'clear-content', 'clear-recyclebin']);
 const DESTRUCTIVE_RE = [
   /\bmkfs/i, /\bgit\s+(-C\s+\S+\s+)?reset\s+[^|;&]*--hard/i, /\bgit\s+(-C\s+\S+\s+)?clean\b/i, /\bgit\s+(-C\s+\S+\s+)?push\b[^|;&]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)/i,
   /\bgit\s+(-C\s+\S+\s+)?branch\s+[^|;&]*(-D\b|--delete\b)/i, /\bgit\s+(-C\s+\S+\s+)?stash\s+(clear|drop)\b/i, /\bgit\s+(filter-branch|filter-repo)\b/i,
-  /\bgit\s+reflog\s+expire\b/i, /\bgit\s+(checkout|restore)\s+[^|;&]*(\s--\s|\s\.\s*$|--staged|--worktree)/i, /\breg(\.exe)?\s+(delete|import|add)\b/i,
-  /\bcipher(\.exe)?\s+\/w/i, /\b(chmod|chown)\s+-\w*R/i, /\b(powershell|pwsh)\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s/i,
-  /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh)\b/i,
+  /\bgit\s+reflog\s+expire\b/i, /\bgit\s+(checkout|restore)\s+[^|;&]*(\s--\s|\s\.\s*$|--staged|--worktree)/i, /\breg(\.exe)?\s+delete\b/i,
+  /\bcipher(\.exe)?\s+\/w/i, /\bwsl(\.exe)?\s+[^|;&]*--unregister/i, /\b(powershell|pwsh)\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s/i,
+  /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i,
   /\b(iex|invoke-expression)\b/i, />\s*\/dev\/(sd|nvme|hd)/i, /\\\\\.\\physicaldrive/i,
 ];
-// Runs other commands or hides what runs (\" quotes differ between bash and PowerShell): never read-only, never matched by head.
-const OPAQUE = /\$\(|`|<\(|>\(|\\"/;
+const WRAPPERS = new Set(['sudo', 'xargs', 'env', 'exec', 'nohup', 'time', 'command', 'start', 'start-process', 'call', 'gsudo', 'runas']);
+// Shells whose argument is itself a command line: checked recursively.
+const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'wsl']);
+
+const arg1 = (p) => (p.toks[1] || '').toLowerCase();
+const always = () => true;
+// head -> [what it touches, is this call risky?]. A head listed here whose check says "no" counts as a read.
+const RISKY = {
+  reg: ['the registry', (p) => !/^(query|compare|export|\/\?)$/.test(arg1(p))],
+  regedit: ['the registry', always],
+  sc: ['Windows services', (p) => !/^(query|queryex|qc|qdescription|qfailure|qprivs|qsidtype|getdisplayname|getkeyname|enumdepend|sdshow)$/.test(arg1(p))],
+  net: ['services, users or shares', (p) => !(p.toks.length <= 2 && /^(user|localgroup|share|use|view|statistics|config|start|session|accounts)?$/.test(arg1(p)))],
+  netsh: ['network settings', (p) => !(/\bshow\b/i.test(p.text) && !/\b(set|add|delete|reset|install|uninstall|import|dump)\b/i.test(p.text))],
+  route: ['network routes', (p) => !/^(print)?$/.test(arg1(p))],
+  arp: ['network settings', (p) => !/^(-a|-g|\/a)?$/.test(arg1(p))],
+  ipconfig: ['network settings', (p) => /\/(release|renew|registerdns|setclassid)/i.test(p.text)],
+  schtasks: ['scheduled tasks', (p) => !/^\/query$/.test(arg1(p))],
+  setx: ['environment variables', always],
+  runas: ['elevation', always], gsudo: ['elevation', always], sudo: ['elevation', always], psexec: ['elevation / remote', always],
+  msiexec: ['installed software', always],
+  winget: ['installed software', (p) => !/^(list|search|show|ls|find|view|--version|-v|--info)?$/.test(arg1(p))],
+  choco: ['installed software', (p) => !/^(list|search|info|find|outdated|--version|-v)?$/.test(arg1(p))],
+  scoop: ['installed software', (p) => !/^(list|search|info|status|which|prefix|home|help)?$/.test(arg1(p))],
+  pnputil: ['drivers', (p) => !/^\/enum/.test(arg1(p))],
+  dism: ['Windows features', (p) => !/\/get-/i.test(p.text)],
+  powercfg: ['power settings', (p) => !/^\/(l|list|q|query|a|availablesleepstates|getactivescheme|batteryreport|energy|sleepstudy|requests)$/.test(arg1(p))],
+  'manage-bde': ['BitLocker', (p) => !/^-status$/.test(arg1(p))],
+  wmic: ['system settings', (p) => /\b(call|delete|set|create)\b/i.test(p.text)],
+  takeown: ['file ownership', always],
+  icacls: ['file permissions', (p) => /\/(grant|deny|remove|reset|setowner|setintegritylevel|inheritance|restore)/i.test(p.text)],
+  cacls: ['file permissions', always],
+  chkdsk: ['the disk', (p) => /\/(f|r|x|b)\b/i.test(p.text)],
+  ssh: ['remote access', always], scp: ['remote access', always], sftp: ['remote access', always], ftp: ['remote access', always],
+  telnet: ['remote access', always], nc: ['network', always], ncat: ['network', always], netcat: ['network', always], nmap: ['network scanning', always],
+  rsync: ['remote access', (p) => p.toks.slice(1).some((t) => /^[^\\/\s-][^\s]*:/.test(t) && !/^[a-z]:[\\/]/i.test(t))],
+  wsl: ['WSL', (p) => p.toks.slice(1).some((t) => /^--(install|set-default|set-version|shutdown|terminate|import|export|update|mount|unmount|manage)/i.test(t))],
+  taskkill: ['running programs', always], kill: ['running programs', always], pkill: ['running programs', always], killall: ['running programs', always],
+  'stop-process': ['running programs', always], spps: ['running programs', always],
+  'invoke-command': ['remote access', always], 'enter-pssession': ['remote access', always], 'new-pssession': ['remote access', always],
+  'set-executionpolicy': ['script security', always],
+  systemctl: ['services', (p) => !/^(status|list-units|list-unit-files|is-active|is-enabled|show|cat)?$/.test(arg1(p))],
+  service: ['services', always], launchctl: ['services', always], iptables: ['firewall', always], ufw: ['firewall', always], nmcli: ['network settings', always],
+  crontab: ['scheduled tasks', (p) => !/^-l$/.test(arg1(p))], mount: ['disks', (p) => p.toks.length > 1], umount: ['disks', always],
+};
+// PowerShell cmdlet families, by pattern.
+const RISKY_CMDLETS = [
+  [/^(set|stop|start|restart|suspend|resume|new|remove)-service$/, 'Windows services'],
+  [/^(register|unregister|set|enable|disable|start|stop)-scheduledtask$/, 'scheduled tasks'],
+  [/^(new|set|remove|enable|disable|rename|copy)-netfirewall/, 'the firewall'],
+  [/^(new|set|remove|enable|disable|restart|rename|reset)-net/, 'network settings'],
+  [/^(set|reset)-dnsclient/, 'network settings'],
+  [/^(set|add|remove)-mppreference$/, 'Windows Defender'],
+  [/^(new|remove|set|enable|disable|rename)-local(user|group)$/, 'user accounts'],
+  [/^(add|remove)-localgroupmember$/, 'user accounts'],
+  [/^(enable|disable)-windowsoptionalfeature$/, 'Windows features'],
+  [/^(add|remove)-windows(capability|package|driver)$/, 'Windows features'],
+  [/^(add|remove)-appxpackage$/, 'installed software'],
+  [/^(uninstall|install)-package$/, 'installed software'],
+  [/^(enable|disable)-(computerrestore|psremoting|bitlocker)$/, 'system settings'],
+  [/^(checkpoint|restore)-computer$/, 'system restore'],
+  [/^(set|new|remove|rename|clear)-itemproperty$/, 'the registry'],
+];
+const REGISTRY_RE = /\b(HKLM|HKCU|HKCR|HKU|HKCC)(:|\\)|\bHKEY_[A-Z_]+|Registry::/i;
+const SYSTEM_PATH_RE = /(^|[\s'"=(])([a-z]:)?[\\/](windows|program files( \(x86\))?|programdata|boot|efi)([\\/]|\b)|[\\/]system32\b|[\\/]drivers[\\/]etc\b|(^|[\s'"=])\/[a-z]\/(windows|program files)\b|(^|[\s'"=])\/(etc|usr|boot|bin|sbin|lib|sys|proc)\//i;
+const ENV_RE = /\[(system\.)?environment\]::setenvironmentvariable|-verb\s+runas/i;
 
 const normHead = (tok) => String(tok || '').toLowerCase().replace(/^['"]+|['"]+$/g, '').replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|com)$/, '');
 
@@ -1460,40 +1554,65 @@ function partIsReadOnly(p) {
     if (sub === 'remote') return rest.every((a) => /^(-v|--verbose|show|get-url)$/.test(a) || !a.startsWith('-')) && (!rest.length || /^(-v|--verbose|show|get-url)$/.test(rest[0]));
     return true;
   }
+  if (RISKY[p.head]) return !writesFile(p.text) && !RISKY[p.head][1](p); // a query of a risky tool (reg query, sc query)
   if (!RO_HEADS.has(p.head)) return false;
   if (p.head === 'find' && args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a))) return false;
   if (p.head === 'rg' && args.some((a) => /^--pre/.test(a))) return false;
   return true;
 }
 
+const OPAQUE = /\$\(|`|<\(|>\(|\\"/;
 function isReadOnlyCommand(command) {
   if (OPAQUE.test(command)) return false;
   const parts = shellParts(command);
   return parts.length > 0 && parts.every(partIsReadOnly);
 }
 
-function isDestructiveCommand(command) {
-  if (DESTRUCTIVE_RE.some((re) => re.test(command))) return true;
-  for (const p of [...shellParts(command), ...shellParts(command, true)]) {
-    if (DESTRUCTIVE_HEADS.has(p.head)) return true;
-    if (p.head === 'find' && p.toks.some((t, i) => t === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(t) && DESTRUCTIVE_HEADS.has(normHead(p.toks[i + 1]))))) return true;
-    if (WRAPPERS.has(p.head)) { const inner = p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t)); if (DESTRUCTIVE_HEADS.has(normHead(inner))) return true; }
-  }
-  return false;
+// The command line a shell part runs: powershell -Command X, cmd /c X, bash -c X (quotes stripped).
+function innerCommand(rawText) {
+  const m = /\s(-c|-command|\/c|\/k|-e|--exec)\s+([\s\S]+)$/i.exec(rawText);
+  if (!m) return '';
+  return m[2].trim().replace(/^(['"])([\s\S]*)\1$/, '$2');
 }
 
-// Head keys of the parts that are not read-only; null when only the exact command may be remembered.
-function approvalHeads(command) {
-  if (OPAQUE.test(command)) return null;
-  const heads = [];
-  for (const p of shellParts(command)) {
-    if (partIsReadOnly(p)) continue;
-    if (EXACT_ONLY.has(p.head) || /=/.test(p.toks[0])) return null;
-    let key = p.head;
-    if (FAMILIES.has(p.head)) { const sub = p.toks.slice(1).find((t) => !t.startsWith('-')); if (sub) key += ' ' + sub.toLowerCase(); }
-    if (!heads.includes(key)) heads.push(key);
+// null (runs at once) | { level: 'destructive' | 'risky', why }.
+function commandRisk(command, depth = 0) {
+  const cmd = String(command);
+  if (DESTRUCTIVE_RE.some((re) => re.test(cmd))) return { level: 'destructive', why: 'can delete or overwrite data' };
+  const parts = shellParts(cmd), rawParts = shellParts(cmd, true);
+  // Quotes are blanked before splitting; only \" (bash and PowerShell disagree on it) also scans the raw split.
+  const scan = /\\"/.test(cmd) ? [...parts, ...rawParts] : parts;
+  for (const p of scan) {
+    const inner = WRAPPERS.has(p.head) ? normHead(p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t))) : '';
+    for (const h of [p.head, inner]) if (h && DESTRUCTIVE_HEADS.has(h)) return { level: 'destructive', why: `${h} deletes or wipes data` };
+    if (p.head === 'find' && p.toks.some((t, i) => t === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(t) && DESTRUCTIVE_HEADS.has(normHead(p.toks[i + 1]))))) return { level: 'destructive', why: 'find deletes files' };
   }
-  return heads.length ? heads : null;
+  let risky = null;
+  if (depth < 3) {
+    for (const p of rawParts) {
+      if (!SHELLS.has(p.head)) continue;
+      const r = commandRisk(innerCommand(p.text), depth + 1);
+      if (r && r.level === 'destructive') return r;
+      if (r) risky = risky || r;
+    }
+  }
+  for (const p of scan) {
+    const inner = WRAPPERS.has(p.head) ? normHead(p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t))) : '';
+    for (const h of [p.head, inner]) {
+      if (!h) continue;
+      const r = RISKY[h];
+      if (r && (h === inner || r[1](p))) return { level: 'risky', why: `changes ${r[0]}` };
+      const c = RISKY_CMDLETS.find(([re]) => re.test(h));
+      if (c) return { level: 'risky', why: `changes ${c[1]}` };
+    }
+  }
+  if (risky) return risky;
+  if (ENV_RE.test(cmd)) return { level: 'risky', why: 'changes system settings' };
+  if (!isReadOnlyCommand(cmd)) {
+    if (REGISTRY_RE.test(cmd)) return { level: 'risky', why: 'changes the registry' };
+    if (SYSTEM_PATH_RE.test(cmd)) return { level: 'risky', why: 'touches a system folder' };
+  }
+  return null;
 }
 
 const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
@@ -1502,33 +1621,27 @@ const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
 function loadApprovals() {
   for (let i = 0; i < 3; i++) {
     let text;
-    try { text = fs.readFileSync(APPROVALS_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { exact: {}, heads: {} }; continue; }
-    try { const j = JSON.parse(text); return { exact: asMap(j && j.exact), heads: asMap(j && j.heads) }; } catch { return { exact: {}, heads: {}, corrupt: true }; }
+    try { text = fs.readFileSync(APPROVALS_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { exact: {} }; continue; }
+    try { const j = JSON.parse(text); return { exact: asMap(j && j.exact) }; } catch { return { exact: {}, corrupt: true }; }
   }
-  return { exact: {}, heads: {} };
+  return { exact: {} };
 }
 
-function approvedBy(command) {
-  const cmd = String(command).trim();
-  const a = loadApprovals();
-  if (Object.prototype.hasOwnProperty.call(a.exact, cmd)) return 'exact';
-  const heads = approvalHeads(cmd);
-  return heads && heads.every((h) => Object.prototype.hasOwnProperty.call(a.heads, h)) ? 'head' : null;
-}
+const isApproved = (command) => Object.prototype.hasOwnProperty.call(loadApprovals().exact, String(command).trim());
 
 // Re-read, merge, write whole to a temp file, rename over (other drivers share the file). 0600.
 function saveApproval(command) {
   const cmd = String(command).trim();
-  if (!cmd || isDestructiveCommand(cmd)) return false;
+  const risk = commandRisk(cmd);
+  if (!cmd || (risk && risk.level === 'destructive')) return false;
   const a = loadApprovals();
   const now = Date.now();
   a.exact[cmd] = { at: now };
-  for (const h of approvalHeads(cmd) || []) if (!a.heads[h]) a.heads[h] = { at: now, example: cmd.slice(0, 200) };
   const tmp = `${APPROVALS_FILE}.${process.pid}.${now}.tmp`;
   try {
     fs.mkdirSync(path.dirname(APPROVALS_FILE), { recursive: true });
     if (a.corrupt) { try { fs.copyFileSync(APPROVALS_FILE, `${APPROVALS_FILE}.corrupt`); } catch {} }
-    fs.writeFileSync(tmp, JSON.stringify({ version: 1, exact: a.exact, heads: a.heads }, null, 2), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, exact: a.exact }, null, 2), { mode: 0o600 });
     for (let i = 0; ; i++) {
       try { fs.renameSync(tmp, APPROVALS_FILE); break; } catch (e) { if (i >= 4) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); } // Windows: target briefly locked
     }
@@ -1540,34 +1653,37 @@ function saveApproval(command) {
     return false;
   }
 }
+
+// What to do with one shell command: 'run' or { ask: risk }.
+function decideCommand(command, bionicSaysDestructive) {
+  const risk = bionicSaysDestructive ? { level: 'destructive', why: 'Bionic flags it as potentially destructive' } : commandRisk(command);
+  if (!risk) return 'run';
+  if (risk.level === 'risky' && (isApproved(command) || AUTO)) return 'run'; // auto mode asks only for destructive commands
+  return { ask: risk };
+}
+
+// Bionic's per-command shell question (step of a manualReview/autoReview elicitation): the command text, or ''.
+function shellCommandOf(st) {
+  const pv = st && st.type === 'choiceOrFreeForm' && st.question && st.question.partValues;
+  const ok = st && (st.choices || []).some((c) => c && c.value === 'yes');
+  return ok && pv && pv.command && typeof pv.command.text === 'string' ? pv.command.text.trim() : '';
+}
 // approvals:end
 
 function rememberCommand(command) {
-  if (!command) return;
-  if (saveApproval(command)) {
-    const heads = approvalHeads(command);
-    out({ type: 'note', text: `Always allowed in all chats: ${command}${heads ? ` (and other ${heads.join(', ')} commands)` : ''}` });
-  }
+  if (command && saveApproval(command)) out({ type: 'note', text: `Always allowed in all chats: ${command}` });
 }
 
-// Bionic's per-command shell question (manualReview, or autoReview when a chat could not be switched).
-// Returns an auto answer, a phone question with "Allow always", or null when the step is something else.
+// Phone side of the shell question: auto answer, or a phone question (risky ones get "Allow always").
 function shellQuestion(st, choices, title, message) {
-  const pv = st.question && st.question.partValues;
-  const command = pv && pv.command && typeof pv.command.text === 'string' ? pv.command.text.trim() : '';
-  if (!command || !choices.some((c) => c && c.value === 'yes')) return null;
-  const destructive = /destructive/i.test(`${ask.title}\n${ask.desc}`) || isDestructiveCommand(command);
-  const yes = { auto: { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null } };
-  if (!destructive) {
-    if (isReadOnlyCommand(command)) { debug(`read-only, allowed: ${command}`); return yes; }
-    const by = approvedBy(command);
-    if (by) { debug(`approved before (${by}), allowed: ${command}`); return yes; }
-    if (AUTO) return yes; // auto mode runs non-destructive commands
-  }
+  const command = shellCommandOf(st);
+  if (!command) return null;
+  const d = decideCommand(command, /destructive/i.test(`${ask.title}\n${ask.desc}`));
+  if (d === 'run') { debug(`allowed: ${command}`); return { auto: { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null } }; }
   const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
-  if (!destructive) opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
-  const note = destructive ? '\n\nDestructive commands always ask.' : '';
-  return { kind: 'choice', opts, command, request: { method: 'select', title, message: (message || `Run ${command}?`) + note, options: opts.map((o) => o.label) } };
+  if (d.ask.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
+  const why = d.ask.level === 'destructive' ? `Destructive: ${d.ask.why}. Always asks.` : `Risky: ${d.ask.why}.`;
+  return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\n${why}`, options: opts.map((o) => o.label) } };
 }
 
 // ---------------------------------------------------------------- elicitations (questions)
@@ -1657,6 +1773,7 @@ function nextStep() {
   }
   if (mapped.auto) { ask.answers.push(mapped.auto); ask.idx++; return nextStep(); }
   ask.step = mapped;
+  ask.phone = true;
   ask.askId = `bionic-${ask.id}-${ask.idx}`;
   out({ type: 'extension_ui_request', id: ask.askId, options: [], placeholder: '', ...mapped.request });
 }
@@ -1703,8 +1820,120 @@ async function submitAnswers() {
   try {
     await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: a.answers } });
   } catch (e) {
+    if (!a.phone) { debug(`auto answer not taken (already answered?): ${e.message}`); return; }
     out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
   }
+}
+
+// ---------------------------------------------------------------- --guard (chats used in the Bionic window)
+// One background process, started next to Bionic at sign-in. When any chat starts running it is switched from
+// auto-review (a slow model call per command) to ask mode, and its shell questions are answered here with the
+// same policy as phone chats: safe commands run, risky / destructive ones stay in the Bionic window for the
+// person at the PC (and on the phone, if a phone chat drives it). Log: ~/.harness-remote/bionic-guard.log.
+
+const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
+const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
+const guard = { projects: new Set(), active: new Map(), switched: new Set(), answered: new Set(), timer: null, shapeLogged: false };
+const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
+
+async function guardAttach() {
+  clearTimeout(attachTimer);
+  try {
+    const r = await attachAgent();
+    attached = true;
+    lastAttachError = '';
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    glog(`attached to Bionic (${r.modules} modules)`);
+    guard.projects.clear(); // a fresh renderer agent has no subscriptions
+    guard.active.clear();
+    await guardRefresh();
+    clearInterval(guard.timer);
+    guard.timer = setInterval(() => guardRefresh().catch((e) => glog(`refresh: ${e.message}`)), 60000);
+    return true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    if (msg !== lastAttachError) glog(`not attached: ${msg}`);
+    lastAttachError = msg;
+    attached = false;
+    scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
+    return false;
+  }
+}
+
+// Follow new projects; stop following chats that have been idle for two minutes.
+async function guardRefresh() {
+  if (!attached) return;
+  const all = await agent('launcherSignal', 'allProjects', 10000);
+  for (const p of Array.isArray(all) ? all : []) {
+    const id = p && p.projectIdentifier;
+    if (!id || guard.projects.has(id)) continue;
+    try { await agent('guardRuns', gscope(id)); guard.projects.add(id); } catch (e) { glog(`cannot follow project ${id}: ${e.message}`); }
+  }
+  for (const [sid, s] of guard.active) {
+    if (s.idleSince && Date.now() - s.idleSince > 120000) { guard.active.delete(sid); agent('guardElic', gscope(s.project), sid, false).catch(() => {}); }
+  }
+  if (guard.answered.size > 5000) guard.answered.clear();
+}
+
+// sessionRunStates -> [[sessionId, status]] (a map by session id, possibly wrapped).
+function runEntries(v) {
+  if (!v || typeof v !== 'object') return [];
+  const m = v.runStatesBySessionId || v.statesBySessionId || v.bySessionId || v.sessions || v;
+  return Object.entries(m).map(([sid, s]) => [sid, typeof s === 'string' ? s : String((s && (s.status || s.type || (s.runState && (s.runState.status || s.runState.type)))) || '')]).filter(([sid, st]) => sid && st);
+}
+
+async function guardChatActive(project, sid) {
+  const s = guard.active.get(sid);
+  if (s) { s.idleSince = 0; return; }
+  guard.active.set(sid, { project, idleSince: 0 });
+  try { await agent('guardElic', gscope(project), sid, true); } catch (e) { glog(`cannot follow chat ${sid}: ${e.message}`); }
+  if (guard.switched.has(sid)) return;
+  guard.switched.add(sid);
+  try {
+    const r = await agent('setShellMode', gscope(project), sid, 'manualReview', ['autoReview']);
+    if (r && r.changed) glog(`chat ${sid}: auto-review -> ask mode`);
+  } catch (e) { glog(`chat ${sid}: could not switch to ask mode (${e.message})`); }
+}
+
+async function guardQuestion(project, sid, v) {
+  if (!v || !v.requestId || guard.answered.has(v.requestId)) return;
+  const steps = v.steps || [];
+  const command = steps.length === 1 ? shellCommandOf(steps[0]) : '';
+  if (!command) return; // not a shell question: the person at the PC answers it
+  guard.answered.add(v.requestId);
+  const d = decideCommand(command, /destructive/i.test(`${say(v.title)}\n${say(v.description)}`));
+  const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
+  if (d !== 'run') { glog(`left for you (${d.ask.level}: ${d.ask.why}): ${short}`); return; }
+  try {
+    await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [{ type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null }] } });
+    glog(`allowed: ${short}`);
+  } catch (e) { glog(`allowed, but Bionic did not take it (answered elsewhere?): ${e.message}`); }
+}
+
+function guardEvent(o) {
+  if (o.k === 'gRuns') {
+    if (!guard.shapeLogged && o.v) { guard.shapeLogged = true; glog(`run states sample: ${JSON.stringify(o.v).slice(0, 300)}`); }
+    for (const [sid, st] of runEntries(o.v)) {
+      if (/^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i.test(st)) { const s = guard.active.get(sid); if (s && !s.idleSince) s.idleSince = Date.now(); }
+      else guardChatActive(o.p, sid).catch((e) => glog(`chat ${sid}: ${e.message}`));
+    }
+  } else if (o.k === 'gElic') {
+    guardQuestion(o.p, o.gsid, o.v).catch((e) => glog(`question in ${o.gsid}: ${e.message}`));
+  }
+}
+
+function guardMain() {
+  try { fs.mkdirSync(path.dirname(GUARD_LOG), { recursive: true }); if (fs.statSync(GUARD_LOG).size > 1048576) fs.renameSync(GUARD_LOG, `${GUARD_LOG}.old`); } catch {}
+  // One guard at a time: the pipe name is the lock (released by Windows when the process ends).
+  const lock = net.createServer();
+  lock.on('error', () => { glog('another guard is already running; exiting'); process.exit(0); });
+  lock.listen(process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock'), () => {
+    glog(`guard started (pid ${process.pid}), approvals in ${APPROVALS_FILE}`);
+    process.on('SIGINT', () => process.exit(0));
+    process.on('SIGTERM', () => process.exit(0));
+    ensureAttached();
+  });
 }
 
 // ---------------------------------------------------------------- commands from the bridge
@@ -1958,6 +2187,8 @@ process.on('unhandledRejection', (e) => warn(`unhandled: ${(e && e.stack) || e}`
 
 if (ONE_SHOT) {
   runOneShot();
+} else if (MODE === 'guard') {
+  guardMain();
 } else if ((MODE === 'attach' && (!project || !bionic.sessionId)) || (MODE === 'create-in' && !project)) {
   fail('startup', `Usage: --attach <projectId> <sessionId> | --create-in <projectId> (missing ${project ? 'session' : 'project'} id)`);
   process.stdout.write('', () => process.exit(1));
