@@ -9,6 +9,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarDuration
@@ -38,7 +41,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -332,6 +334,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var zoomPhoto by remember { mutableStateOf<String?>(null) } // base64 of the photo open full screen
     var showSettings by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     var bionicCreating by remember { mutableStateOf(false) }
@@ -428,6 +431,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
 
     Scaffold(
         containerColor = Black,
+        // No bottom inset here: the message row pads for the nav bar and imePadding covers the keyboard.
+        // Adding it here too left a gap between the message box and the keyboard.
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -483,6 +489,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
+                        onPhoto = { zoomPhoto = it },
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
@@ -564,7 +571,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     photos.forEachIndexed { i, photo ->
                         Box {
                             val bmp = remember(photo.thumb) { decodeThumb(photo.thumb) }
-                            if (bmp != null) Image(bmp, null, Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = photo.data }, contentScale = ContentScale.Crop)
                             Text(
                                 "✕", color = OffWhite, fontSize = 11.sp,
                                 modifier = Modifier.align(Alignment.TopEnd).background(Black.copy(alpha = 0.7f), CircleShape)
@@ -591,7 +598,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 IconButton(
                     onClick = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                     enabled = photos.size < 4,
-                ) { Icon(Icons.Filled.Add, "Attach photos", tint = Gray) }
+                ) { Icon(PhotoIcon, "Attach photos", tint = Gray) }
                 IconButton(
                     onClick = {
                         if (hello?.fileMaxBytes == 0L) {
@@ -713,6 +720,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         )
     }
 
+    zoomPhoto?.let { ZoomableImageDialog(it) { zoomPhoto = null } }
+
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -775,14 +784,14 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, onCancel: () -> Unit
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (String) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
                     item.thumbs.forEach { t ->
                         val bmp = remember(t) { decodeThumb(t) }
-                        if (bmp != null) Image(bmp, null, Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)), contentScale = ContentScale.Crop)
+                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(t) }, contentScale = ContentScale.Crop)
                     }
                 }
             }
