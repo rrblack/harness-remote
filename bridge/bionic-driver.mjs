@@ -1732,7 +1732,7 @@ function resolveArg(arg, cwd) {
 
 // Zone of one delete target. Globs count as "the contents of" their folder.
 function zoneOf(abs) {
-  const glob = /[*?[]/.test(abs);
+  const glob = /[\\/]\*(\.\*)?$/.test(abs); // everything in the folder; hr_probe*.mjs is just files inside it
   const dir = glob ? abs.slice(0, abs.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') || abs : abs;
   const subject = glob ? dir : abs;
   if (/^[a-z]:\\?$/i.test(subject) || CATASTROPHIC_PATHS.some((p) => samePath(subject, p))) return { zone: 'catastrophic', path: abs };
@@ -1998,6 +1998,77 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
   }
 }
 
+// ---- Short human lines for chat notes and the agent's "blocked" message (phone bubbles, Bionic chat).
+// The full command and reasoning stay in bionic-guard.log only.
+const clip = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 3).trimEnd()}...` : t; };
+function folderLabel(dir) {
+  const inside = (root) => samePath(dir, root) || isInside(dir, root);
+  const first = (root) => path.relative(root, dir).split(/[\\/]/).filter(Boolean)[0] || '';
+  if (inside(TEMP_DIR)) return 'Temp';
+  if (inside(path.join(LMS_DIR, 'scratchpads'))) return 'a scratchpad';
+  if (inside(BIONIC_PROJECTS)) return 'a Bionic project';
+  if (inside(CLAUDE_PROJECTS)) return first(CLAUDE_PROJECTS) || 'Claude Projects';
+  if (inside(path.join(HOME_DIR, 'Downloads', 'harness-remote'))) return 'harness-remote';
+  if (inside(LMS_DIR)) return first(LMS_DIR) ? `.lmstudio/${first(LMS_DIR)}` : '.lmstudio';
+  if (inside(HOME_DIR)) return first(HOME_DIR) ? `~/${first(HOME_DIR)}` : 'your user folder';
+  if (samePath(dir, path.dirname(HOME_DIR))) return 'all user folders';
+  if (inside(WIN_DIR)) return 'Windows';
+  if (/^[a-z]:\\?$/i.test(dir)) return `drive ${dir.slice(0, 2).toUpperCase()}`;
+  return clip(dir.split(/[\\/]/).filter(Boolean).slice(-2).join('\\'), 30);
+}
+// "delete 14 items in Temp", "restart harness-bridge", "publish to GitHub (harness-remote)", "sc stop", "git reset".
+function commandEssence(command, cwd, depth = 0) {
+  if (bridgeRestart(command)) return 'restart harness-bridge';
+  if (ownRepoShipping(command, cwd)) { const repo = (String(command).match(/rrblack\/([\w.-]+)/i) || [])[1]; return `publish to GitHub${repo ? ` (${repo.replace(/\.git$/i, '')})` : ''}`; }
+  const dl = String(command).match(/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*?(https?:\/\/[^\s"'|]+)[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i);
+  if (dl) { let host = ''; try { host = new URL(dl[2]).host; } catch {} return `download and run a script${host ? ` from ${host}` : ''}`; }
+  if (/\biex\b|invoke-expression/i.test(command)) return 'run downloaded or generated code (Invoke-Expression)';
+  const git = String(command).match(/\bgit\s+(?:-C\s+\S+\s+)?(reset\s+[^|;&]*--hard|clean\b|push\b[^|;&]*(?:\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)|branch\s+[^|;&]*(?:-D\b|--delete\b)|stash\s+(?:clear|drop)|checkout\s+[^|;&]*(?:\s--\s|\s\.\s*$)|restore\b|filter-branch|filter-repo)/i);
+  if (git) {
+    const g = git[1].toLowerCase();
+    return g.startsWith('reset') ? 'git reset --hard (discard changes)' : g.startsWith('clean') ? 'git clean (remove untracked files)' : g.startsWith('push') ? (/--delete|\s:\S/.test(g) ? 'delete a remote branch or tag' : 'force-push') :
+      g.startsWith('branch') ? 'delete a git branch' : g.startsWith('stash') ? 'drop git stashes' : g.startsWith('filter') ? 'rewrite git history' : 'discard git changes';
+  }
+  const t = deleteTargets(command, cwd);
+  if (t.targets.length === 1 && (t.targets[0].zone === 'catastrophic' || t.targets[0].zone === 'protected')) {
+    const p = t.targets[0].path;
+    return /[\\/]\*(\.\*)?$/.test(p) ? `delete everything in ${folderLabel(p.replace(/[\\/]\*(\.\*)?$/, ''))}` : `delete ${folderLabel(p)}`;
+  }
+  if (t.targets.length) {
+    const dirOf = (p) => (/[*?[]/.test(p) ? p.slice(0, p.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') : path.dirname(p));
+    const labels = [...new Set(t.targets.map((x) => folderLabel(dirOf(x.path))))];
+    const what = t.targets.length === 1 ? (/[*?[]/.test(t.targets[0].path) ? 'matching files' : `"${clip(path.basename(t.targets[0].path), 32)}"`) : `${t.targets.length} items`;
+    return `delete ${what} in ${labels.length === 1 ? labels[0] : `${labels.length} folders`}${t.unresolved ? ' and more' : ''}`;
+  }
+  if (t.unresolved) return 'delete files (paths not clear)';
+  for (const p of quotedParts(command)) {
+    const h = normHead(p.toks[0]);
+    if (WRAPPERS.has(h) && DELETE_HEADS.has(normHead(p.toks.slice(1).find((x) => !x.startsWith('-')) || ''))) return 'delete files (paths not clear)';
+    if (h === 'find' && p.toks.some((x) => /^-(delete|exec|execdir)$/.test(x))) return 'delete files found by find';
+    if (SHELLS.has(h) && depth < 2) { const inner = innerCommand(p.raw); if (inner) return commandEssence(inner, cwd, depth + 1); }
+    if (!commandRisk(p.raw)) continue;
+    let sub = p.toks.slice(1).find((x) => !/^[-/]/.test(x)) || '';
+    if (/^https?:\/\//i.test(sub)) { try { sub = new URL(sub).host; } catch { sub = ''; } }
+    if (/[\\/]/.test(sub) || sub.length > 24) sub = '';
+    const obj = sub ? p.toks.slice(p.toks.indexOf(sub) + 1).find((x) => !/^[-/]/.test(x) && !/[\\/:]/.test(x) && x.length <= 24) : '';
+    return clip([h, sub, obj].filter(Boolean).join(' '), 40);
+  }
+  return clip(normHead((quotedParts(command)[0] || { toks: ['a command'] }).toks[0]), 40);
+}
+function shortWhy(d) {
+  const r = String((d && d.reason) || '');
+  const rv = r.match(/reviewer (?:allow|deny): (?:[\w./-]+: )?(.*)$/);
+  if (rv) return clip(rv[1].replace(/\.$/, ''), 90);
+  if (/^catastrophic: disk/.test(r)) return 'disk or boot tool';
+  if (/^catastrophic/.test(r)) return 'protected system or user folder';
+  if (/^safe zone/.test(r)) return 'safe folder';
+  if (/reviewer unavailable|reviewer HTTP|no verdict|reviewer verdict/.test(r)) return 'the reviewer is unavailable';
+  if (/standing approval/.test(r)) return 'standing approval';
+  if (/approved list/.test(r)) return 'on the approved list';
+  return clip(r.split(';')[0].replace(/^(risky|destructive): /, ''), 60);
+}
+const decisionNote = (d, essence) => `${d.action === 'allow' ? 'Allowed' : 'Blocked'}: ${essence} (${shortWhy(d)})`;
+
 // Full decision: { action: 'allow' | 'deny' | 'fallback', reason, level }. 'fallback' = needed a review, none was possible.
 async function decideCommand(command, { bionicSaysDestructive = false, cwd = '', request = '' } = {}) {
   const c = classifyCommand(command, bionicSaysDestructive, cwd);
@@ -2013,13 +2084,26 @@ function questionCwd(v) {
   return pv && pv.path && typeof pv.path.text === 'string' ? pv.path.text : '';
 }
 const denyAnswer = (st, text) => ({ type: 'choiceOrFreeForm', value: ((st.choices || []).find((c) => c && c.value !== 'yes') || { value: 'noTellAgentToDoSomethingElse' }).value, freeFormDocument: doc(text) });
-const denyText = (d) => `Blocked by the Harness Remote guard: ${d.reason}. Do not retry or work around it. If it is really needed, tell the user exactly what you wanted to run and why.`;
+const denyText = (d, command, cwd) => `Blocked by the guard: ${commandEssence(command, cwd)} (${shortWhy(d)}). Do not retry or work around it; if it is really needed, tell the user what you wanted to do and why.`;
 
 // Every decision goes to ~/.harness-remote/bionic-guard.log (guard and phone drivers alike).
 const DECISION_LOG = path.join(HOME_DIR, '.harness-remote', 'bionic-guard.log');
-function logDecision(who, d, command) {
+function logDecision(who, d, command, requestId = '', note = '') {
   const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
-  try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()} (${d.reason}): ${short}\n`); } catch {}
+  const tag = `${requestId ? ` req=${requestId}` : ''}${note ? ` note=${JSON.stringify(note)}` : ''}`;
+  try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()}${tag} (${d.reason}): ${short}\n`); } catch {}
+}
+// The guard's short note for one question, from the end of the log ('' if not there yet).
+function guardNoteFor(requestId) {
+  try {
+    const fd = fs.openSync(DECISION_LOG, 'r');
+    const size = fs.fstatSync(fd).size, len = Math.min(size, 65536), buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    fs.closeSync(fd);
+    const line = buf.toString('utf8').split('\n').reverse().find((l) => l.includes(` req=${requestId} `));
+    const m = line && line.match(/ note=("(?:[^"\\]|\\.)*")/);
+    return m ? JSON.parse(m[1]) : '';
+  } catch { return ''; }
 }
 
 // Bionic's per-command shell question (step of a manualReview/autoReview elicitation): the command text, or ''.
@@ -2031,7 +2115,7 @@ function shellCommandOf(st) {
 // approvals:end
 
 function rememberCommand(command) {
-  if (command && saveApproval(command)) out({ type: 'note', text: `Always allowed in all chats: ${command}` });
+  if (command && saveApproval(command)) out({ type: 'note', text: `Always allowed in all chats: ${commandEssence(command, (ask && ask.cwd) || '')}` });
 }
 
 // Is a guard running and attached to Bionic? Asked over its lock pipe (it answers "attached" or "detached").
@@ -2066,22 +2150,26 @@ function shellQuestion(st, choices, title, message, local = false) {
   if (!command) return null;
   const bionicSaysDestructive = /destructive/i.test(`${ask.title}\n${ask.desc}`);
   const quick = classifyCommand(command, bionicSaysDestructive, ask.cwd);
+  const essence = quick.action === 'allow' ? '' : commandEssence(command, ask.cwd);
   if (!local && guardUp) {
-    if (quick.action === 'review') out({ type: 'note', text: `The guard's reviewer is checking: ${command}` });
+    if (quick.action === 'review') out({ type: 'note', text: `Reviewing: ${essence}` });
+    ask.deferReview = quick.action === 'review'; // show the guard's verdict when the question clears
     return { defer: true };
   }
-  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command); return { auto: YES }; }
-  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command); out({ type: 'note', text: `Blocked: ${command} (${quick.reason})` }); return { auto: denyAnswer(st, denyText(quick)) }; }
-  out({ type: 'note', text: `Reviewer checking: ${command}` });
-  const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd;
+  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId); return { auto: YES }; }
+  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd)) }; }
+  out({ type: 'note', text: `Reviewing: ${essence}` });
+  const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd, req = ask.requestId;
   return { pending: (async () => {
     const d = await decideCommand(command, { bionicSaysDestructive, cwd, request: await lastUserRequest(sc, sid) });
-    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command);
+    const note = d.action === 'fallback' ? '' : decisionNote(d, essence);
+    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command, req, note);
+    if (note) out({ type: 'note', text: note });
     if (d.action === 'allow') return { auto: YES };
-    if (d.action === 'deny') { out({ type: 'note', text: `Blocked: ${command} (${d.reason})` }); return { auto: denyAnswer(st, denyText(d)) }; }
+    if (d.action === 'deny') return { auto: denyAnswer(st, denyText(d, command, cwd)) };
     const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
     if (d.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
-    return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\nThe reviewer could not check it (${d.reason}).`, options: opts.map((o) => o.label) } };
+    return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\nThe reviewer could not check this (${shortWhy(d)}).`, options: opts.map((o) => o.label) } };
   })() };
 }
 
@@ -2116,7 +2204,15 @@ const SHELL_LABELS = { off: 'Off (no shell commands)', manualReview: 'Ask me bef
 const PERMISSION_LABELS = { allowOnce: 'Allow once', allowSession: 'Allow for this session', deny: 'Deny' };
 
 function onElicitation(v) {
-  if (!v) { if (ask && ask.deferred) clearTimeout(ask.deferred); ask = null; return; }  // answered or withdrawn (possibly in the Bionic app)
+  if (!v) { // answered or withdrawn (possibly in the Bionic app)
+    if (ask && ask.deferred) {
+      clearTimeout(ask.deferred);
+      const req = ask.requestId, review = ask.deferReview;
+      setTimeout(() => { const n = guardNoteFor(req); if (n && (review || n.startsWith('Blocked'))) out({ type: 'note', text: n }); }, 400);
+    }
+    ask = null;
+    return;
+  }
   if (ask && ask.id === v.id) return;
   ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description), cwd: questionCwd(v) };
   if (Array.isArray(v.details)) ask.desc = [ask.desc, ...v.details.map(say)].filter(Boolean).join('\n');
@@ -2331,8 +2427,8 @@ async function guardQuestion(project, sid, v) {
     d = await decideCommand(command, { ...opts, request: await lastUserRequest(gscope(project), sid) });
   }
   if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
-  logDecision('guard', d, command);
-  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d));
+  logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)));
+  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd));
   try {
     await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [answer] } });
   } catch (e) { glog(`Bionic did not take the answer (answered elsewhere?): ${e.message}`); }
