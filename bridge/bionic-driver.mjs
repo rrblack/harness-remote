@@ -49,6 +49,7 @@
 
 import fs from 'node:fs';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -1455,6 +1456,7 @@ const DESTRUCTIVE_RE = [
   /\bcipher(\.exe)?\s+\/w/i, /\bwsl(\.exe)?\s+[^|;&]*--unregister/i, /\b(powershell|pwsh)\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s/i,
   /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i,
   /\b(iex|invoke-expression)\b/i, />\s*\/dev\/(sd|nvme|hd)/i, /\\\\\.\\physicaldrive/i,
+  /\bgh\s+repo\s+delete\b/i, /(-X|--request|-Method)\s*['"]?delete\b[^\n]*api\.github\.com\/repos\/[\w.-]+\/[\w.-]+\/?(['"\s]|$)/i, // deleting a whole GitHub repo
 ];
 const WRAPPERS = new Set(['sudo', 'xargs', 'env', 'exec', 'nohup', 'time', 'command', 'start', 'start-process', 'call', 'gsudo', 'runas']);
 // Shells whose argument is itself a command line: checked recursively.
@@ -1788,8 +1790,69 @@ function deleteTargets(command, cwd) {
   return out;
 }
 
+// ---- Kyle's own GitHub repos (github.com/rrblack/*): git push and GitHub API / gh shipping (releases, tags, assets)
+// are standing-approved. Normal class: no reviewer, no prompt. Every URL in the command must be an rrblack repo URL,
+// every git push must go to an rrblack remote, and the rest of the command must be normal on its own.
+// Deleting a whole repo (DELETE /repos/rrblack/<name>, gh repo delete) is not shipping and keeps the usual path.
+const OWN_URL = /^https:\/\/((api|uploads)\.github\.com\/repos\/rrblack\/|github\.com\/rrblack\/)[\w.-]+/i;
+const OWN_REMOTE = /github\.com[:/]rrblack\/[\w.-]+/i;
+const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
+const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
+function remoteUrl(dir, remote) {
+  const key = `${dir}\n${remote}`;
+  const hit = remoteCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.url;
+  let url = '';
+  try { url = execFileSync('git', ['-C', dir, 'remote', 'get-url', '--push', remote], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
+  remoteCache.set(key, { url, at: Date.now() });
+  return url;
+}
+function ownRepoShipping(command, cwd) {
+  const cmd = String(command);
+  const urls = cmd.match(/https?:\/\/[^\s"'<>)]+/gi) || [];
+  if (urls.some((u) => !OWN_URL.test(u))) return false;
+  if (/\bgh\s+repo\s+delete\b/i.test(cmd)) return false;
+  if (/(-X|--request|-Method)\s*['"]?delete\b/i.test(cmd) && urls.some((u) => /\/repos\/rrblack\/[\w.-]+\/?$/i.test(u))) return false;
+  let here = cwd || '', shipping = 0;
+  const rest = [];
+  for (const p of quotedParts(cmd)) {
+    const toks = p.toks, head = normHead(toks[0]);
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) {
+      const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0];
+      here = t ? resolveArg(t, here) || '' : here;
+      rest.push(p.raw);
+      continue;
+    }
+    if (head === 'git') {
+      let i = 1, dir = here;
+      while (i < toks.length && toks[i].startsWith('-')) { if (toks[i] === '-C' && toks[i + 1]) { dir = resolveArg(toks[++i], here) || ''; } i++; }
+      if ((toks[i] || '').toLowerCase() === 'push') {
+        const remote = toks.slice(i + 1).find((x) => !x.startsWith('-')) || 'origin';
+        const url = /^(https?:|git@|ssh:)/i.test(remote) ? remote : dir ? remoteUrl(dir, remote) : '';
+        if (!OWN_REMOTE.test(url)) return false;
+        shipping++;
+        continue;
+      }
+    }
+    if (NET_HEADS.has(head)) {
+      if (!p.toks.some((x) => OWN_URL.test(x))) return false; // a URL in a variable cannot be checked
+      shipping++;
+      continue;
+    }
+    if (head === 'gh') {
+      const repo = (p.raw.match(/(?:--repo|-R)[\s=]+['"]?([\w.-]+\/[\w.-]+)/) || [])[1];
+      if (repo ? !/^rrblack\//i.test(repo) : !(here && OWN_REMOTE.test(remoteUrl(here, 'origin')))) return false;
+      shipping++;
+      continue;
+    }
+    rest.push(p.raw);
+  }
+  return shipping > 0 && !commandRisk(rest.join(' ; '));
+}
+
 // Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
 function classifyCommand(command, bionicSaysDestructive, cwd) {
+  if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
   if (!risk && bionicSaysDestructive) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
   if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
