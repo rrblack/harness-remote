@@ -35,7 +35,10 @@
 // HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
 // Bionic session so a restarted driver continues the same Bionic chat), BIONIC_ATTACH_PROJECT /
 // BIONIC_ATTACH_SESSION (fallbacks for --attach / --create-in), BIONIC_NO_REPLAY (set by the bridge
-// when it restarts an --attach driver whose history it already has).
+// when it restarts an --attach driver whose history it already has), BIONIC_CATCH_UP_SINCE (set by the bridge
+// on a restart: epoch ms of the last transcript event; the driver first sends the chat entries Bionic made
+// after it), BIONIC_RECENT_USER (JSON list of the transcript's last user messages, so a catch-up does not
+// repeat them), BIONIC_HEALTH_MS (how often the live stream is checked, default 30000).
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -273,13 +276,19 @@ const AGENT = String.raw`(function (ID, BINDING) {
     const wp = wsEp.creationParameter.safeParse({ ...scope, sessionId, includeStreamingUpdates: true });
     if (!wp.success) throw new Error('watchSession: ' + issues(wp));
     let stopped = false; // set when we stop it ourselves, so that isn't reported as a failure
+    // Liveness facts for A.health(): a channel can go quiet without ever reporting an error or a close.
+    const w = { sid: sessionId, ch: null, openedAt: Date.now(), packets: 0, lastPacketAt: 0, closed: false, errored: '' };
     const ch = A.client.createChannel('watchSession', wp.data, (m) => {
+      w.packets++;
+      w.lastPacketAt = Date.now();
       if (!m || m.type === 'modelContextPrepared' || m.type === 'modelCallProgressChanged') return; // large / noisy
       emit({ k: 'ws', sid: sessionId, m });
     });
-    ch.onError.subscribe((e) => { if (!stopped) emit({ k: 'wsError', sid: sessionId, error: String((e && e.message) || e) }); });
-    ch.onClose.subscribe(() => { if (!stopped) emit({ k: 'wsClosed', sid: sessionId }); });
-    A.subs.push(() => { stopped = true; ch.send({ type: 'stop' }); });
+    w.ch = ch;
+    A.w = w;
+    ch.onError.subscribe((e) => { w.errored = String((e && e.message) || e || 'error'); if (!stopped) emit({ k: 'wsError', sid: sessionId, error: w.errored }); });
+    ch.onClose.subscribe(() => { w.closed = true; if (!stopped) emit({ k: 'wsClosed', sid: sessionId }); });
+    A.subs.push(() => { stopped = true; if (A.w === w) A.w = null; ch.send({ type: 'stop' }); });
     const ep = A.iface.signalEndpoints.get('activeElicitation');
     const ap = ep.creationParameter.safeParse({ ...scope, sessionId });
     if (!ap.success) throw new Error('activeElicitation: ' + issues(ap));
@@ -287,6 +296,26 @@ const AGENT = String.raw`(function (ID, BINDING) {
     if (typeof unsub === 'function') A.subs.push(unsub);
     else if (unsub && unsub.unsubscribe) A.subs.push(() => unsub.unsubscribe());
     return true;
+  };
+
+  // Is the live stream still real? Our channel must still be registered with Bionic's client (when this
+  // build exposes its open channels; null = cannot tell, not a failure) and neither closed nor errored.
+  // The chat's newest entry lets the driver spot entries the stream never delivered.
+  A.health = async (scope, sessionId) => {
+    const w = A.w && A.w.sid === sessionId ? A.w : null;
+    let registered = null;
+    try {
+      const oc = A.client.openChannels;
+      if (w && oc && typeof oc.values === 'function') registered = [...oc.values()].some((c) => c && (c.channel === w.ch || c === w.ch));
+    } catch (e) {}
+    const r = { watching: !!w, registered, closed: !!(w && w.closed), errored: (w && w.errored) || '', packets: w ? w.packets : 0,
+      lastPacketAgeMs: w && w.lastPacketAt ? Date.now() - w.lastPacketAt : null, newest: null, newestError: '' };
+    try {
+      const page = await A.entriesPage(scope, sessionId, null, 1);
+      const e = page.entries[page.entries.length - 1];
+      if (e && e.id) r.newest = { id: String(e.id), ts: Number(e.createdTimestamp) || 0, type: String(e.type || '') };
+    } catch (e) { r.newestError = String((e && e.message) || e); }
+    return r;
   };
 
   A.dispose = () => {
@@ -432,13 +461,26 @@ async function doAttach() {
     const r = await attachAgent();
     if (MODE === 'attach' && !bionic.replayed) await replayHistory();
     else if (MODE === 'create-in' && !bionic.sessionId) await openSession();
-    if (bionic.sessionId) await watch();
+    if (bionic.sessionId) {
+      // First attach of a driver that continues a chat the transcript already has (a restart): start from
+      // where the transcript ends. Later attaches (Bionic reconnected) start from the last entry we had.
+      if (!startupSinceUsed) {
+        startupSinceUsed = true;
+        const continuing = (MODE === 'attach' && !!process.env.BIONIC_NO_REPLAY) || (MODE !== 'attach' && bionic.restored);
+        const since = continuing && !seen.lastTs ? catchUpSince() : 0;
+        if (since) seen.lastTs = since;
+      }
+      await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
+      knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
+    }
     attached = true;
     lastAttachError = '';
     if (lostConnection) { lostConnection = false; out({ type: 'note', text: 'Reconnected to Bionic' }); }
     debug(`attached (modules ${r.modules}, found ${JSON.stringify(r.found)}), project ${project}`);
     clearInterval(pingTimer);
     pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    clearInterval(healthTimer);
+    healthTimer = setInterval(() => { checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
     return true;
   } catch (e) {
     const msg = e.message || String(e);
@@ -486,10 +528,18 @@ function resolveProject(cwd) {
 // Map bridge session -> Bionic session, so a restarted driver continues the same Bionic chat.
 const MAP_FILE = process.env.HARNESS_REMOTE_CONTROL ? path.join(path.dirname(process.env.HARNESS_REMOTE_CONTROL), 'bionic-sessions.json') : null;
 const MAP_KEY = process.env.HARNESS_REMOTE_CONTROL ? path.basename(process.env.HARNESS_REMOTE_CONTROL) : null;
-function loadMap() { try { return JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')); } catch { return {}; } }
+// A missing map is empty. An unreadable one (on Windows briefly locked by another driver's rename, or by
+// antivirus) is null: nobody may create a chat or rewrite the shared file from a wrong empty view of it.
+function loadMap() {
+  for (let i = 0; i < 3; i++) {
+    try { return JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return {}; }
+  }
+  return null;
+}
 function saveMapping(sessionId) {
   if (!MAP_FILE) return;
   const m = loadMap();
+  if (!m) { debug(`could not read ${MAP_FILE}; session map not updated`); return; }
   if (sessionId) m[MAP_KEY] = { project, sessionId, at: Date.now() }; else delete m[MAP_KEY];
   const tmp = `${MAP_FILE}.${process.pid}.tmp`; // several drivers share the file: write whole, then rename
   try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, MAP_FILE); } catch (e) { debug(`could not save session map: ${e.message}`); }
@@ -497,7 +547,9 @@ function saveMapping(sessionId) {
 
 // Continue the Bionic chat this bridge session already had, or create one.
 async function openSession() {
-  const saved = MAP_FILE && loadMap()[MAP_KEY];
+  const map = MAP_FILE ? loadMap() : {};
+  if (!map) throw new Error(`Could not read ${MAP_FILE} (locked?), so this chat's Bionic session is unknown`);
+  const saved = map[MAP_KEY];
   if (saved && saved.project === project && saved.sessionId) {
     bionic.sessionId = saved.sessionId;
     bionic.restored = true;
@@ -550,6 +602,14 @@ async function ensureSession() {
 
 async function watch() {
   await agent('watch', scope(), bionic.sessionId);
+  // Nothing seen yet (a new chat, or a restart without a catch-up point): what is there now counts as known,
+  // so the health check only looks at entries that arrive from here on.
+  if (!seen.ids.size) {
+    try {
+      const page = await agent('entriesPage', scope(), bionic.sessionId, null, 100);
+      for (const e of page.entries || []) markSeen(e);
+    } catch (e) { debug(`baseline: ${e.message}`); }
+  }
 }
 
 // ---------------------------------------------------------------- history replay (--attach)
@@ -653,6 +713,7 @@ async function replayHistory() {
     throw e;
   }
   replayFailure = '';
+  for (const e of hist.entries) markSeen(e);
   if (!run.active) startRun();
   if (hist.truncated) out({ type: 'note', text: `Older history not loaded (most recent ${HISTORY_CAP} entries shown)` });
   else if (hist.stalled) out({ type: 'note', text: `Older history could not be loaded (${hist.entries.length} entries shown)` });
@@ -894,21 +955,211 @@ function onAgentEvent(o) {
   }
 }
 
-let rewatchTimer = null;
+let rewatchTimer = null, rewatchStreak = 0;
 function rewatch() {
   clearTimeout(rewatchTimer);
   if (shuttingDown) return;
+  // Backs off when the stream keeps failing right after it opens (2s, 4s, ... 60s); a healthy check resets it.
+  const wait = Math.min(60000, 2000 * 2 ** Math.min(rewatchStreak++, 5));
   rewatchTimer = setTimeout(() => {
     if (!attached || !bionic.sessionId) return;
-    watch().catch((e) => {
-      // Without the live stream we can't tell when the run ends: release the phone and reattach.
-      fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
-      attached = false;
-      lostConnection = true;
-      if (run.active) settle(run.interrupting);
-      scheduleAttach(5000);
-    });
-  }, 2000);
+    heal('Bionic reported the live stream as failed or closed', true);
+  }, wait);
+}
+
+// ---------------------------------------------------------------- liveness of the live stream
+
+// Bionic's watch channel normally reports a failure (wsError / wsClosed -> rewatch), but it can also just go
+// quiet: no error, no close, no packets, and the phone sits on "idle" while the chat goes on in Bionic. Every
+// HEALTH_MS the driver asks its renderer agent whether the channel is still registered, open and error-free,
+// and compares the chat's newest entry with the entries the stream actually delivered. An entry that stays
+// undelivered for two checks in a row means the stream died silently. Either way: send the phone what it
+// missed, watch again, and say so in the chat.
+const HEALTH_MS = Math.max(5000, Number(process.env.BIONIC_HEALTH_MS) || 30000);
+const seen = { ids: new Set(), order: [], lastTs: 0 }; // entries the phone has (streamed, replayed or caught up)
+let healthTimer = null, healing = false, checking = false, suspect = null, goneTold = false, startupSinceUsed = false;
+let unregisteredChecks = 0, trustRegistered = true; // see checkHealth
+
+function markSeen(e) {
+  if (!e || !e.id) return;
+  const id = String(e.id);
+  if (!seen.ids.has(id)) {
+    seen.ids.add(id);
+    seen.order.push(id);
+    if (seen.order.length > 5000) seen.ids.delete(seen.order.shift());
+  }
+  const t = ts(e);
+  if (t > seen.lastTs) seen.lastTs = t;
+}
+
+// The catch-up point of a restarted driver: the bridge passes where its transcript ends; without it (an older
+// bridge), the last entry this chat's previous driver recorded in bionic-seen.json.
+const SEEN_FILE = MAP_FILE ? path.join(path.dirname(MAP_FILE), 'bionic-seen.json') : null;
+let seenSaved = { ts: 0, at: 0 };
+function catchUpSince() {
+  const env = Number(process.env.BIONIC_CATCH_UP_SINCE) || 0;
+  if (env > 0) return env;
+  try {
+    const v = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8'))[MAP_KEY];
+    if (v && v.sessionId === bionic.sessionId) return Number(v.at) || 0;
+  } catch {}
+  return 0;
+}
+function saveSeen() {
+  if (!SEEN_FILE || !MAP_KEY || !bionic.sessionId || !seen.lastTs) return;
+  let m = {};
+  try { m = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8')); } catch {}
+  m[MAP_KEY] = { sessionId: bionic.sessionId, at: seen.lastTs };
+  const tmp = `${SEEN_FILE}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, SEEN_FILE); seenSaved = { ts: seen.lastTs, at: Date.now() }; } catch (e) { debug(`could not save ${SEEN_FILE}: ${e.message}`); }
+}
+
+// The transcript's last user messages (from the bridge): a catch-up must not show them a second time.
+// They may be cut short (the bridge sends the start of long ones), and Bionic may have got extra lines (attached files): match the start.
+const knownUser = (() => { try { const a = JSON.parse(process.env.BIONIC_RECENT_USER || '[]'); return Array.isArray(a) ? a.map((t) => norm(t)).filter(Boolean) : []; } catch { return []; } })();
+function isKnownUser(t) {
+  const n = norm(t);
+  const i = knownUser.findIndex((k) => n.startsWith(k));
+  if (i < 0) return false;
+  knownUser.splice(i, 1);
+  return true;
+}
+
+// Chat entries newer than `since` the phone does not have yet, oldest first. Pages back from the newest.
+async function missedSince(since) {
+  const byId = new Map();
+  let entryId = null, truncated = false;
+  for (;;) {
+    const page = await agent('entriesPage', scope(), bionic.sessionId, entryId, 100);
+    const fresh = (page.entries || []).filter((e) => e && e.id && !byId.has(e.id));
+    for (const e of fresh) byId.set(e.id, e);
+    const dated = fresh.filter((e) => ts(e));
+    const oldest = dated.length ? dated.reduce((a, b) => (ts(b) < ts(a) ? b : a)) : null;
+    if (!page.hasMoreBefore || !fresh.length || (oldest && ts(oldest) <= since)) break;
+    if (byId.size >= HISTORY_CAP) { truncated = true; break; } // more missed entries than we replay at once
+    entryId = (oldest || fresh[0]).id;
+  }
+  const missed = [...byId.values()].filter((e) => ts(e) > since && !seen.ids.has(String(e.id))).sort((a, b) => ts(a) - ts(b));
+  for (const e of byId.values()) markSeen(e);
+  return { missed, truncated };
+}
+
+// Send the phone the messages it missed (as a short run, like a history replay). Returns how many.
+async function catchUp(since, noteFor) {
+  const { missed, truncated } = await missedSince(since);
+  const visible = missed.filter((e) => {
+    if (e.type !== 'message' || !e.message || e.hidden || !['user', 'assistant', 'tool'].includes(e.message.role)) return false;
+    if (e.message.role !== 'user') return true;
+    const t = userText(e.message);
+    return !!t && !isOwn(t) && !isKnownUser(t); // sent from the phone: already in the transcript
+  });
+  if (!visible.length) return 0;
+  const n = visible.filter((e) => e.message.role !== 'tool').length || visible.length;
+  const wasActive = run.active;
+  if (!wasActive) startRun();
+  if (noteFor) out({ type: 'note', text: noteFor(n) });
+  if (truncated) out({ type: 'note', text: `Only the latest ${HISTORY_CAP} chat entries from that time are shown; the full chat is in the Bionic app.` });
+  replayEntries(visible);
+  if (wasActive) {
+    // Mid-run: a replayed tool call without its result is still running in Bionic. Track it, so its
+    // toolCallFinished closes the card instead of leaving it "running" on the phone.
+    const done = new Set();
+    for (const e of visible) if (e.message.role === 'tool') for (const p of e.message.parts || []) if (isToolResult(p)) done.add(toolIdOf(p));
+    for (const e of visible) {
+      if (e.message.role !== 'assistant') continue;
+      for (const p of e.message.parts || []) {
+        if (!p || !isToolCall(p)) continue;
+        const id = toolIdOf(p);
+        if (id && !done.has(id) && !run.tools.has(id)) run.tools.set(id, { name: p.name || p.toolName || 'tool', args: toolArgsOf(p), started: Date.now() });
+      }
+    }
+  } else settle(false);
+  debug(`caught up ${visible.length} entries newer than ${new Date(since).toISOString()}`);
+  return n;
+}
+
+// Catch up from the last entry we had (if any), then (re)open the live stream. Only a failed watch is fatal:
+// a catch-up that fails (Bionic busy, chat deleted) must not keep the driver from attaching; the health check
+// reports a deleted chat, and the next message can then start a new one.
+async function resync(noteFor) {
+  let n = 0;
+  if (seen.lastTs) {
+    // Within one driver lifetime the seen ids prevent repeats, so look a little further back: an entry that
+    // was lost may be older than a later one that did arrive. A fresh driver (nothing seen) uses the exact point.
+    const since = seen.ids.size ? seen.lastTs - 5 * 60000 : seen.lastTs;
+    try { n = await catchUp(since, noteFor); } catch (e) { debug(`catch-up failed: ${e.message}`); }
+  }
+  await watch();
+  return n;
+}
+
+// quiet: say nothing unless messages were actually missed (Bionic's own error/close reports are routine).
+async function heal(why, quiet = false) {
+  if (healing || shuttingDown || !attached || !bionic.sessionId) return;
+  healing = true;
+  suspect = null;
+  clearTimeout(rewatchTimer); // this heal covers a pending rewatch
+  debug(`resync: ${why}`);
+  try {
+    const head = `Reconnected to Bionic's live updates (${why})`;
+    const n = await resync((k) => `${head}. Caught up on ${k} missed message${k === 1 ? '' : 's'}:`);
+    if (!n && !quiet) out({ type: 'note', text: head });
+  } catch (e) {
+    // Without the live stream we can't tell when the run ends: release the phone and reattach.
+    fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
+    attached = false;
+    lostConnection = true;
+    if (run.active) settle(run.interrupting);
+    scheduleAttach(5000);
+  } finally {
+    healing = false;
+  }
+}
+
+async function checkHealth() {
+  if (!attached || !bionic.sessionId || healing || checking || shuttingDown) return;
+  checking = true;
+  try { await checkHealthOnce(); } finally { checking = false; }
+}
+
+async function checkHealthOnce() {
+  if (seen.lastTs > seenSaved.ts && Date.now() - seenSaved.at >= 60000) saveSeen();
+  const h = await agent('health', scope(), bionic.sessionId); // a missing agent makes agent() reattach
+  if (!h || healing || !attached) return;
+  if (h.newestError) {
+    if (/not found|no such session|unknown session|does not exist/i.test(h.newestError)) {
+      if (!goneTold) {
+        goneTold = true;
+        if (MODE !== 'attach') bionic.restored = true; // lets the next message start a new chat (see appendAndRun)
+        fail('watch', `This chat is gone in Bionic (${h.newestError}).${MODE === 'attach' ? ' Open another chat from the Bionic list.' : ' Your next message starts a new Bionic chat.'}`);
+      }
+      return;
+    }
+    debug(`health: could not read the newest entry: ${h.newestError}`);
+  } else goneTold = false;
+  // "Not registered with Bionic's client" is read off Bionic internals: it takes two checks in a row, and if
+  // it is still claimed right after a heal, this Bionic build stores its channels differently: stop using it.
+  if (h.watching && h.registered === false && trustRegistered) {
+    unregisteredChecks++;
+    if (unregisteredChecks >= 3) { trustRegistered = false; debug('health: ignoring the channel registry from now on'); }
+  } else unregisteredChecks = 0;
+  let why = '';
+  if (!h.watching) why = 'the live stream was gone';
+  else if (h.errored) why = `the live stream failed: ${h.errored}`;
+  else if (h.closed) why = 'the live stream was closed';
+  else if (trustRegistered && unregisteredChecks === 2) why = 'Bionic dropped the live stream';
+  if (why) return heal(why);
+  if (!h.errored && !h.closed) rewatchStreak = 0; // the stream has lived for a whole check
+  // An entry that was already missing at the last check and still has not arrived: the stream is silent.
+  // (Comparing only the newest entry would never fire while the chat keeps growing.)
+  if (suspect && !seen.ids.has(suspect)) {
+    const lost = suspect;
+    // Quiet when nothing visible was missed: some entry kinds may never travel over the stream.
+    await heal('the live stream stopped delivering updates', true);
+    if (!seen.ids.has(lost)) markSeen({ id: lost }); // never flag the same entry twice
+    return;
+  }
+  suspect = h.newest && !seen.ids.has(h.newest.id) ? h.newest.id : null; // may still be on its way: look again next time
 }
 
 function onRunState(rs) {
@@ -948,7 +1199,7 @@ function onPacket(m) {
       else t.timer = setTimeout(() => endTool(m.uniqueToolCallId, t.isError, t.result || ''), 1500);
       return;
     }
-    case 'entryAppended': return onEntry(m.entry || {});
+    case 'entryAppended': markSeen(m.entry); return onEntry(m.entry || {});
     default:
   }
 }
@@ -1294,6 +1545,8 @@ async function shutdown(code = 0) {
   clearTimeout(attachTimer);
   clearTimeout(rewatchTimer);
   clearInterval(pingTimer);
+  clearInterval(healthTimer);
+  saveSeen();
   if (run.active && run.interrupting) settle(true);
   try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}
   try { cdp.ws && cdp.ws.close(); } catch {}

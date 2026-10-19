@@ -1049,6 +1049,9 @@ function toolResultText(result) {
   return text.length > 4000 ? `${text.slice(0, 4000)}\n… (${text.length - 4000} more characters)` : text;
 }
 
+// Driver records that carry chat content (not lifecycle or errors).
+const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'user_message', 'history_loaded']);
+
 // Turns pi's RPC event stream into transcript events.
 function piRecordHandler(s, p) {
   p.stream = { kind: null, text: '' };
@@ -1094,6 +1097,8 @@ function piRecordHandler(s, p) {
   // A vibe session on its default model has no s.model; name that model (opus) instead of "the model".
   const waitingLabel = () => `Waiting for ${s.model || (p.harness && p.harness.defaultModel) || 'the model'}`;
   return (o) => {
+    // How far this Bionic chat is in the transcript: where a restarted driver catches up from.
+    if (s.harness === 'bionic' && BIONIC_SYNC_RECORDS.has(o.type)) s.bionicSyncedAt = Date.now();
     switch (o.type) {
       case 'agent_start':
         if (s.state !== 'waiting') setState(s, 'running');
@@ -1247,7 +1252,7 @@ function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
+    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }));
     try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
   }, 1000);
 }
@@ -1391,6 +1396,13 @@ function startProcess(s, harness, prompt) {
     env.BIONIC_ATTACH_PROJECT = s.bionicProject;
     if (s.bionicSession) env.BIONIC_ATTACH_SESSION = s.bionicSession;
     if (s.bionicReplayed) env.BIONIC_NO_REPLAY = '1'; // the history is already in this transcript
+    // A driver that continues a chat this transcript already has first sends what Bionic did after the last
+    // chat content its previous driver delivered (it was dead meanwhile: bridge restart, crash), without
+    // repeating the phone's own last messages. The driver ignores both when it replays or creates a chat.
+    const since = s.bionicSyncedAt || (s.events.length ? s.events[s.events.length - 1].ts : 0);
+    if (since) env.BIONIC_CATCH_UP_SINCE = String(since);
+    const recent = s.events.filter((e) => e.kind === 'user' && typeof e.text === 'string' && e.text.trim()).slice(-3).map((e) => e.text.slice(0, 2000));
+    if (recent.length) env.BIONIC_RECENT_USER = JSON.stringify(recent);
     if (s.bionicMode === 'create-in') { // a new chat can carry a model + effort; an existing one cannot change them
       if (s.bionicModel) env.BIONIC_NEW_MODEL = s.bionicModel;
       if (s.bionicEffort) env.BIONIC_NEW_EFFORT = s.bionicEffort;
@@ -1558,6 +1570,22 @@ function setBionicSessionInMap(sessionId, project, bionicId) {
     fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
     fs.renameSync(tmp, mapFile);
   } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
+}
+
+// A Bionic chat on the phone is only live while its driver runs. Drivers stop with the bridge (restart,
+// update) or on a crash, and used to come back only with the next message from the phone, so an open chat sat
+// on "idle" while the conversation went on in Bionic. Opening the chat on the phone (subscribe, also sent
+// again on every reconnect) restarts its driver, which catches up on what it missed and follows it live.
+function reviveBionic(s) {
+  if (s.harness !== 'bionic' || procs.get(s.id) || !sessions.has(s.id)) return;
+  if (s.bionicMode !== 'attach' && s.bionicMode !== 'create-in') return; // folder-mode chats start on the next message
+  const b = resolveBionicSession(s);
+  // No Bionic chat yet, or one the driver would not take (it continues only a mapped chat of this project and
+  // creates a new one otherwise): just looking must never create a chat.
+  if (!b || (s.bionicMode === 'create-in' && b.project !== s.bionicProject)) return;
+  let h;
+  try { h = bionicHarness(); } catch { return; } // not configured or not available: the next message says why
+  startProcess(s, h, null);
 }
 
 // Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
@@ -2417,9 +2445,11 @@ async function handle(c, raw) {
           x.bionicMode = 'attach'; // respawn attaches to the chat by id instead of creating
           x.bionicReplayed = true; // the transcript already has the history; do not replay it again
           setBionicSessionInMap(x.id, dest, newId);
+          // The new driver's catch-up point is now: the moved chat is not news.
+          x.bionicSyncedAt = Date.now();
+          pushEvent(x, { kind: 'status', text: 'Moved to another Bionic project' });
           const p = procs.get(x.id);
           if (p) { quietKill(p); startProcess(x, bh, null); } // the live driver still holds the old id
-          pushEvent(x, { kind: 'status', text: 'Moved to another Bionic project' });
         }
         if (onChat.length) broadcastSessions();
         if (t.s) return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
@@ -2480,6 +2510,7 @@ async function handle(c, raw) {
       case 'subscribe': {
         const s = need(msg.id);
         c.subs.add(s.id);
+        reviveBionic(s);
         const after = Number(msg.after) || 0;
         return reply({ t: 'history', id: s.id, session: summary(s), events: s.events.filter((e) => e.seq > after), activity: s.activity || null });
       }
@@ -2776,7 +2807,7 @@ function shutdown() {
   for (const s of sessions.values()) stopSession(s, 'SIGTERM');
   clearTimeout(saveTimer);
   saveTimer = null;
-  const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state: state === 'running' || state === 'waiting' ? 'idle' : state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
+  const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state: state === 'running' || state === 'waiting' ? 'idle' : state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }));
   try { saveJson(sessionsPath, data, 0o600); } catch {}
   if (transcriptDirty.size) flushTranscripts();
   process.exit(0);
