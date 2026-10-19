@@ -1944,15 +1944,16 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
 }
 
 // ---- Reviewer: the local LM Studio model already loaded (no model is loaded just for this).
+const REVIEW_CAP_MS = Number(process.env.BIONIC_GUARD_REVIEW_TIMEOUT_MS) || 20000; // whole review, retries included
 const REVIEW_CACHE = new Map(); // `${cwd}\n${command}` -> expiry, for commands the reviewer allowed (retries)
 function lmBase() {
   if (process.env.BIONIC_GUARD_REVIEW_URL) return process.env.BIONIC_GUARD_REVIEW_URL.replace(/\/+$/, '');
   try { const c = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.harness-remote', 'config.json'), 'utf8')); const u = typeof c.lmstudio === 'string' ? c.lmstudio : c.lmstudio && c.lmstudio.url; if (u) return String(u).replace(/\/+$/, '').replace(/\/v1$/, ''); } catch {}
   return 'http://127.0.0.1:1234';
 }
-async function reviewModel(base) {
+async function reviewModel(base, ms = 5000) {
   if (process.env.BIONIC_GUARD_REVIEW_MODEL) return process.env.BIONIC_GUARD_REVIEW_MODEL;
-  const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(5000) });
+  const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(ms) });
   if (!r.ok) throw new Error(`model list HTTP ${r.status}`);
   const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
   if (!m) throw new Error('no chat model is loaded in LM Studio');
@@ -1963,24 +1964,25 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
   const key = `${cwd}\n${command}`;
   if ((REVIEW_CACHE.get(key) || 0) > Date.now()) return { verdict: 'allow', reason: 'reviewer allowed the same command here in the last 15 minutes' };
   const base = lmBase();
-  const system = 'You check one shell command a coding agent wants to run on the user\'s Windows PC (Git Bash or PowerShell). ' +
-    'The user is not available, so you decide. ALLOW normal work: deleting or changing files the agent created, build output, caches, ' +
-    'temp files, logs, things inside the project or that the user asked for. DENY anything that could break Windows, delete or corrupt ' +
-    'the user\'s own data, settings, credentials, models or app installs that the request does not clearly call for, weaken security ' +
-    '(Defender, firewall, execution policy), cut network access, or download and run code. When unsure about user data, DENY. ' +
-    'Reply with ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
-  const user = `User's latest request:\n${String(request || '(unknown)').slice(-1500)}\n\nWorking folder: ${cwd || '(unknown)'}\n` +
-    `Why it was flagged: ${concern}\n\nCommand:\n${String(command).slice(0, 4000)}\n\n/no_think`;
+  const deadline = Date.now() + REVIEW_CAP_MS;
+  const left = () => Math.max(1, deadline - Date.now());
+  const system = 'You judge one shell command an AI agent wants to run on the user\'s Windows PC; the user is away, you decide. ' +
+    'ALLOW normal work: removing files the agent made, build output, caches, temp files, logs, things in the project or that the user asked for. ' +
+    'DENY: breaking Windows; deleting the user\'s own data, settings, credentials, models or apps not clearly asked for; weakening security; ' +
+    'cutting network access; downloading and running code. Unsure about user data: DENY. Only the latest request counts. ' +
+    'Reply ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
+  const user = `Latest request: ${clip(request || '(unknown)', 600)}\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nCommand: ${String(command).slice(0, 3000)}`;
   try {
-    const model = await reviewModel(base);
+    const model = await reviewModel(base, Math.min(5000, left()));
     const call = () => (fetchImpl || fetch)(`${base}/v1/chat/completions`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(120000),
-      body: JSON.stringify({ model, temperature: 0, max_tokens: 2000, stream: false, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(left()),
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 300, stream: false, reasoning_effort: 'none', messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
     });
-    // LM Studio can briefly refuse while the chat model is busy: one retry (not after a timeout).
+    // LM Studio can briefly refuse while the chat model is busy: one retry if time is left (never after a timeout).
     let res;
     try { res = await call(); } catch (e) { if (e.name === 'TimeoutError') throw e; }
-    if (!res || !res.ok) { await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 3000)); res = await call(); }
+    if ((!res || !res.ok) && left() > 3000) { await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 1500)); res = await call(); }
+    if (!res) return { verdict: 'error', reason: 'reviewer unavailable: no response' };
     if (!res.ok) { let body = ''; try { body = (await res.text()).slice(0, 160); } catch {} return { verdict: 'error', reason: `reviewer HTTP ${res.status}${body ? ` ${body}` : ''}` }; }
     const j = await res.json();
     const msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
@@ -1994,7 +1996,8 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
     if (verdict === 'allow') REVIEW_CACHE.set(key, Date.now() + 15 * 60000);
     return verdict === 'error' ? { verdict, reason: `reviewer verdict "${v.verdict}"` } : { verdict, reason };
   } catch (e) {
-    return { verdict: 'error', reason: `reviewer unavailable: ${e.name === 'TimeoutError' ? 'timed out' : e.message}` };
+    if (e.name === 'TimeoutError' || e.name === 'AbortError' || Date.now() >= deadline) return { verdict: 'timeout', reason: `reviewer timeout (${Math.round(REVIEW_CAP_MS / 1000)} s)` };
+    return { verdict: 'error', reason: `reviewer unavailable: ${e.message}` };
   }
 }
 
@@ -2062,6 +2065,7 @@ function shortWhy(d) {
   if (/^catastrophic: disk/.test(r)) return 'disk or boot tool';
   if (/^catastrophic/.test(r)) return 'protected system or user folder';
   if (/^safe zone/.test(r)) return 'safe folder';
+  if (/reviewer timeout/.test(r)) return 'reviewer timeout';
   if (/reviewer unavailable|reviewer HTTP|no verdict|reviewer verdict/.test(r)) return 'the reviewer is unavailable';
   if (/standing approval/.test(r)) return 'standing approval';
   if (/approved list/.test(r)) return 'on the approved list';
@@ -2074,6 +2078,7 @@ async function decideCommand(command, { bionicSaysDestructive = false, cwd = '',
   const c = classifyCommand(command, bionicSaysDestructive, cwd);
   if (c.action !== 'review') return c;
   const r = await reviewCommand({ command, cwd, concern: c.reason, request });
+  if (r.verdict === 'timeout') return { action: 'deny', reason: `${c.reason}; ${r.reason}`, level: c.level };
   if (r.verdict === 'error') return { action: 'fallback', reason: `${c.reason}; ${r.reason}`, level: c.level };
   return { action: r.verdict, reason: `${c.reason}; reviewer ${r.verdict}: ${r.reason}`, level: c.level };
 }
@@ -2120,17 +2125,26 @@ function rememberCommand(command) {
 
 // Is a guard running and attached to Bionic? Asked over its lock pipe (it answers "attached" or "detached").
 const GUARD_PIPE = process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock');
-let guardUp = false;
-function probeGuard() {
-  const s = net.connect(GUARD_PIPE);
-  let got = '';
-  const done = (v) => { guardUp = v; try { s.destroy(); } catch {} };
-  s.setTimeout(1500, () => done(false));
-  s.on('data', (d) => { got += d; if (got.includes('\n')) done(got.startsWith('attached')); });
-  s.on('error', () => done(false));
-  s.on('end', () => done(got.startsWith('attached')));
+// Asked fresh for every question that needs a review. A guard that is restarting (pipe gone, or not attached to
+// Bionic yet) gets 3 more tries over ~3 s before the driver decides itself.
+function probeGuardOnce() {
+  return new Promise((resolve) => {
+    const s = net.connect(GUARD_PIPE);
+    let got = '', settled = false;
+    const done = (v) => { if (settled) return; settled = true; try { s.destroy(); } catch {} resolve(v); };
+    s.setTimeout(1000, () => done(false));
+    s.on('data', (d) => { got += d; if (got.includes('\n')) done(got.startsWith('attached')); });
+    s.on('error', () => done(false));
+    s.on('end', () => done(got.startsWith('attached')));
+  });
 }
-if (MODE !== 'guard' && !ONE_SHOT) { probeGuard(); setInterval(probeGuard, 10000).unref(); }
+async function guardIsUp() {
+  for (let i = 0; i < 4; i++) {
+    if (await probeGuardOnce()) return true;
+    if (i < 3) await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
 
 // Last user message of a chat, for the reviewer.
 async function lastUserRequest(sc, sessionId) {
@@ -2145,20 +2159,25 @@ const YES = { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null };
 
 // Phone side of the shell question. A running guard decides (one decider per question); without one the driver
 // decides itself, and only if the reviewer is unavailable the phone is asked (risky ones get "Allow always").
-function shellQuestion(st, choices, title, message, local = false) {
+function shellQuestion(st, choices, title, message, local = false, noted = false) {
   const command = shellCommandOf(st);
   if (!command) return null;
   const bionicSaysDestructive = /destructive/i.test(`${ask.title}\n${ask.desc}`);
   const quick = classifyCommand(command, bionicSaysDestructive, ask.cwd);
   const essence = quick.action === 'allow' ? '' : commandEssence(command, ask.cwd);
-  if (!local && guardUp) {
-    if (quick.action === 'review') out({ type: 'note', text: `Reviewing: ${essence}` });
-    ask.deferReview = quick.action === 'review'; // show the guard's verdict when the question clears
-    return { defer: true };
+  // Instant decisions are deterministic: the driver answers them itself (a guard giving the same answer loses
+  // the race quietly). Reviews have one decider: the guard if it is up, else this driver.
+  if (!local && quick.action === 'review') {
+    out({ type: 'note', text: `Reviewing: ${essence}` });
+    const a = ask;
+    return { pending: guardIsUp().then((up) => {
+      if (up) { a.deferReview = true; return { defer: true }; }
+      return ask === a ? shellQuestion(st, choices, title, message, true, true) : null;
+    }) };
   }
   if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId); return { auto: YES }; }
   if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd)) }; }
-  out({ type: 'note', text: `Reviewing: ${essence}` });
+  if (!noted) out({ type: 'note', text: `Reviewing: ${essence}` });
   const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd, req = ask.requestId;
   return { pending: (async () => {
     const d = await decideCommand(command, { bionicSaysDestructive, cwd, request: await lastUserRequest(sc, sid) });
@@ -2261,21 +2280,24 @@ function nextStep() {
   if (ask.idx >= ask.steps.length) return submitAnswers();
   const st = ask.steps[ask.idx];
   const mapped = mapStep(st);
+  routeMapped(st, mapped);
+}
+
+function routeMapped(st, mapped) {
   if (mapped && mapped.defer) {
-    // The guard answers. If it has not within 3 minutes (stuck, or lost Bionic), decide here.
+    // The guard answers (its review is capped at REVIEW_CAP_MS). If it has not answered well after that, decide here.
     const a = ask;
     a.deferred = setTimeout(() => {
       if (ask !== a) return;
       const title = a.title || 'Bionic is asking';
       const message = [say(st.question), a.desc].filter(Boolean).join('\n\n');
-      const m = shellQuestion(st, st.choices || [], title, message, true);
-      if (m) applyMapped(m);
-    }, 180000);
+      routeMapped(st, shellQuestion(st, st.choices || [], title, message, true, true));
+    }, REVIEW_CAP_MS + 15000);
     return;
   }
   if (mapped && mapped.pending) {
     const a = ask;
-    mapped.pending.then((m) => { if (ask === a) applyMapped(m); }, (e) => warn(`command check failed: ${e.message}`));
+    mapped.pending.then((m) => { if (ask === a) routeMapped(st, m); }, (e) => warn(`command check failed: ${e.message}`));
     return;
   }
   applyMapped(mapped);
