@@ -1148,7 +1148,7 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'tool_execution_start':
-        if (!o.parentToolCallId) { p.lastTool = o.toolName; setActivity('running', `Running ${o.toolName}`); }
+        if (!o.parentToolCallId) { p.lastTool = o.toolName; p.openTool = { id: o.toolCallId, name: o.toolName }; setActivity('running', `Running ${o.toolName}`); }
         streamFlush();
         pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined });
         // The arguments preview streamed while the call was written is not output: clear it, so the card
@@ -1164,6 +1164,7 @@ function piRecordHandler(s, p) {
       }
       case 'tool_execution_end':
         if (!o.parentToolCallId) setActivity('waiting', waitingLabel());
+        if (p.openTool && p.openTool.id === o.toolCallId) p.openTool = null;
         p.progress.delete(o.toolCallId);
         streamFlush();
         pushEvent(s, { kind: 'toolres', toolId: o.toolCallId, tool: o.toolName, isError: !!o.isError, durationMs: o.durationMs || 0, text: toolResultText(o.result) });
@@ -1475,6 +1476,12 @@ function startProcess(s, harness, prompt) {
     if (s.activity) { s.activity = null; broadcastActivity(s); }
     if (procs.get(s.id) === p) procs.delete(s.id);
     const text = failure ? `Failed to start ${h.command}: ${failure}` : p.stopped || signal ? 'Stopped' : `Exited with code ${code}`;
+    // Close a top-level tool call that never got tool_execution_end (process exited mid-call),
+    // so the app gets a terminal result instead of showing it as running forever.
+    if (p.openTool) {
+      pushEvent(s, { kind: 'toolres', toolId: p.openTool.id, tool: p.openTool.name, isError: true, text: 'Stopped: the process exited before this finished' });
+      p.openTool = null;
+    }
     if (!p.quiet) pushEvent(s, { kind: 'exit', code: failure ? -1 : code ?? null, text });
     setState(s, interactive ? 'exited' : 'idle');
     if (p.restartWith != null && sessions.has(s.id)) {
