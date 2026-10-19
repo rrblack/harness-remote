@@ -4,6 +4,8 @@ Use `delegate.mjs` (this folder). It runs Claude as a normal **vibe session thro
 so the run shows live in the phone app / bridge page, and every `wait` prints Claude's new thinking,
 tool calls and replies into the Bionic chat. Do NOT launch `claude_cli.py` detached with a watchdog
 script any more: those runs only write log files and are invisible.
+The harness now blocks `--json` itself (it refuses with a pointer here; `VIBE_ALLOW_JSON=1` overrides
+for debugging only), so the invisible path is closed at the harness level too.
 
 ```
 cd "C:\Users\Kyle\Documents\Claude Projects\Remote Access App"
