@@ -1790,64 +1790,324 @@ function deleteTargets(command, cwd) {
   return out;
 }
 
-// ---- Kyle's own GitHub repos (github.com/rrblack/*): git push and GitHub API / gh shipping (releases, tags, assets)
-// are standing-approved. Normal class: no reviewer, no prompt. Every URL in the command must be an rrblack repo URL,
-// every git push must go to an rrblack remote, and the rest of the command must be normal on its own.
-// Deleting a whole repo (DELETE /repos/rrblack/<name>, gh repo delete) is not shipping and keeps the usual path.
-const OWN_URL = /^https:\/\/((api|uploads)\.github\.com\/repos\/rrblack\/|github\.com\/rrblack\/)[\w.-]+/i;
-const OWN_REMOTE = /github\.com[:/]rrblack\/[\w.-]+/i;
+// ---- Network writes and their exact targets. Kyle's own GitHub account (owner rrblack, on github.com,
+// api.github.com or uploads.github.com, repo that exists under it) is the ONLY write target that can be approved.
+// Any other write (git push, HTTP POST/PUT/PATCH/DELETE or upload, gh write subcommands, package publish,
+// scp/rsync/sftp upload) is denied by rule before any reviewer sees it, and so is a write whose target cannot be
+// read from the command text (variables, unknown remotes). Commands inside $( ), backticks and shells are checked too.
+const OWNER = 'rrblack';
+const GH_HOSTS = new Set(['github.com', 'api.github.com', 'uploads.github.com']);
 const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
 const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
+const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
 function remoteUrl(dir, remote) {
   const key = `${dir}\n${remote}`;
   const hit = remoteCache.get(key);
   if (hit && Date.now() - hit.at < 60000) return hit.url;
   let url = '';
-  try { url = execFileSync('git', ['-C', dir, 'remote', 'get-url', '--push', remote], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch {}
+  try { url = gitOut(['-C', dir, 'remote', 'get-url', '--push', remote]).trim(); } catch {}
   remoteCache.set(key, { url, at: Date.now() });
   return url;
 }
-function ownRepoShipping(command, cwd) {
-  const cmd = String(command);
-  const urls = cmd.match(/https?:\/\/[^\s"'<>)]+/gi) || [];
-  if (urls.some((u) => !OWN_URL.test(u))) return false;
-  if (/\bgh\s+repo\s+delete\b/i.test(cmd)) return false;
-  if (/(-X|--request|-Method)\s*['"]?delete\b/i.test(cmd) && urls.some((u) => /\/repos\/rrblack\/[\w.-]+\/?$/i.test(u))) return false;
-  let here = cwd || '', shipping = 0;
-  const rest = [];
-  for (const p of quotedParts(cmd)) {
-    const toks = p.toks, head = normHead(toks[0]);
+// Push URLs of every remote in a repo (a bare "git push" or gh without -R may use any of them).
+function allRemoteUrls(dir) {
+  if (!dir) return [];
+  let names = [];
+  try { names = gitOut(['-C', dir, 'remote']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean); } catch {}
+  return names.map((n) => remoteUrl(dir, n) || `(remote ${n}: no URL)`);
+}
+// Does github.com/rrblack/<repo> exist? true | false | null (could not check). git ls-remote uses Kyle's stored
+// credentials (private repos work); never prompts. Cached: yes 6 h, no 2 min.
+const REPO_SEEN = new Map();
+function repoExists(repo) {
+  const key = String(repo).toLowerCase().replace(/\.git$/, '');
+  const known = String(process.env.BIONIC_GUARD_KNOWN_REPOS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  if (known.includes(key)) return true;
+  if (process.env.BIONIC_GUARD_KNOWN_REPOS_ONLY) return false; // tests: no network
+  const hit = REPO_SEEN.get(key);
+  if (hit && Date.now() - hit.at < (hit.ok ? 6 * 3600000 : 120000)) return hit.ok;
+  let ok = null;
+  try {
+    execFileSync('git', ['ls-remote', '--heads', `https://github.com/${OWNER}/${key}.git`], { timeout: 6000, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    ok = true;
+  } catch (e) { if (/not found|does not exist|404/i.test(String(e.stderr || ''))) ok = false; }
+  if (ok !== null) REPO_SEEN.set(key, { ok, at: Date.now() });
+  return ok;
+}
+// git remote (URL, scp-style, local path) -> { local } | { host, owner, repo, port } | null (unreadable).
+function gitTarget(url) {
+  const u = String(url || '').trim();
+  if (!u || /^\(remote /.test(u)) return null;
+  if (/^file:/i.test(u) || /^[a-z]:[\\/]/i.test(u) || /^(\.{1,2}|~)?[\\/]/.test(u) || /^\.{1,2}$/.test(u)) return { local: true };
+  const scp = u.match(/^(?:[^@\s/:]+@)?([^\s/:]+):(?!\/\/)(.+)$/);
+  if (scp) { const s = scp[2].split('/').filter(Boolean); return { host: scp[1].toLowerCase(), owner: s[0] || '', repo: (s[1] || '').replace(/\.git$/i, ''), port: '', extra: s.length > 2 }; }
+  let p; try { p = new URL(u); } catch { return null; }
+  if (!/^(https?|ssh|git):$/i.test(p.protocol)) return null;
+  const s = p.pathname.split('/').filter(Boolean);
+  return { host: p.hostname.toLowerCase(), owner: s[0] || '', repo: (s[1] || '').replace(/\.git$/i, ''), port: p.port, extra: s.length > 2, insecure: p.protocol === 'http:' };
+}
+// HTTP URL -> { host, owner, repo, segs, port, insecure } (owner '' when the path is not a repo path) | null.
+function httpTarget(url) {
+  let p; try { p = new URL(String(url)); } catch { return null; }
+  if (!/^https?:$/i.test(p.protocol)) return null;
+  const host = p.hostname.toLowerCase(), segs = p.pathname.split('/').filter(Boolean);
+  let owner = '', repo = '';
+  if (host === 'github.com') [owner = '', repo = ''] = segs;
+  else if ((host === 'api.github.com' || host === 'uploads.github.com') && segs[0] === 'repos') [, owner = '', repo = ''] = segs;
+  return { host, owner, repo: repo.replace(/\.git$/i, ''), segs, port: p.port, insecure: p.protocol === 'http:' };
+}
+// '' = allowlisted, else why not.
+function targetProblem(t) {
+  if (!t) return 'the target is not readable from the command (variable or unknown remote)';
+  if (t.insecure) return 'not https';
+  if (!GH_HOSTS.has(t.host) || t.port) return `host ${t.host}${t.port ? `:${t.port}` : ''} is not GitHub`;
+  if (!t.owner) return `${t.host} target is not a repo path`;
+  if (t.owner.toLowerCase() !== OWNER) return `owner "${t.owner}" is not ${OWNER}`;
+  if (!/^[\w.-]+$/.test(t.repo) || /^\.+$/.test(t.repo)) return `no repo name after ${t.owner}/`;
+  const ex = repoExists(t.repo);
+  if (ex === false) return `${OWNER}/${t.repo} does not exist`;
+  if (ex === null) return `could not check that ${OWNER}/${t.repo} exists`;
+  return '';
+}
+const repoName = (t) => (t && t.owner ? `${t.owner}/${t.repo || '?'}` : t ? t.host : 'an unreadable target');
+// What an HTTP write does, in words: "create a GitHub release on rrblack/vibe".
+function httpLabel(method, t, url) {
+  if (!t) return `${method} request to an unreadable URL`;
+  const on = repoName(t), s = t.segs || [], tail = s.slice(3);
+  if (GH_HOSTS.has(t.host) && t.owner && s[0] === 'repos') {
+    if (!tail.length) return method === 'DELETE' ? `delete the whole repo ${on}` : `${method} repo settings of ${on}`;
+    if (tail[0] === 'releases') {
+      if (t.host === 'uploads.github.com' || tail[2] === 'assets') return `upload a release asset to ${on}`;
+      if (tail.length === 1) return method === 'POST' ? `create a GitHub release on ${on}` : `${method} releases of ${on}`;
+      if (tail[1] === 'assets') return `${method === 'DELETE' ? 'delete' : 'edit'} a release asset on ${on}`;
+      return `${method === 'DELETE' ? 'delete' : method === 'PATCH' ? 'edit' : method} a GitHub release on ${on}`;
+    }
+    if (tail[0] === 'git' && tail[1] === 'refs') return `${method === 'POST' ? 'create' : method === 'DELETE' ? 'delete' : 'move'} a git ref on ${on}`;
+    return `GitHub API ${method} ${tail.join('/')} on ${on}`;
+  }
+  if (GH_HOSTS.has(t.host)) return `GitHub API ${method} /${s.join('/')}${t.owner ? ` (${on})` : ''}`;
+  let short = String(url); try { const p = new URL(url); short = `${p.host}${p.pathname}`; } catch {}
+  return `${method} to ${clip(short, 120)}`;
+}
+// Text of $( ... ) and `...` substitutions (not inside single quotes).
+function substitutions(raw) {
+  const s = String(raw), outs = [];
+  let dq = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (!dq && c === "'") { const j = s.indexOf("'", i + 1); if (j < 0) break; i = j; continue; }
+    if (c === '"' && s[i - 1] !== '\\') { dq = !dq; continue; }
+    if (c === '$' && s[i + 1] === '(') {
+      let depth = 1, j = i + 2, q = '';
+      for (; j < s.length && depth; j++) {
+        const d = s[j];
+        if (q) { if (d === '\\' && q === '"') { j++; continue; } if (d === q) q = ''; continue; }
+        if (d === "'" || d === '"') q = d; else if (d === '(') depth++; else if (d === ')') depth--;
+      }
+      outs.push(s.slice(i + 2, depth ? j : j - 1));
+      i = j - 1;
+    } else if (c === '`') { const j = s.indexOf('`', i + 1); if (j < 0) break; outs.push(s.slice(i + 1, j)); i = j; }
+  }
+  return outs.filter((x) => x.trim());
+}
+// Leading wrappers (sudo, env, start...) and VAR=value assignments removed: the real command's tokens.
+function realToks(toks) {
+  let i = 0;
+  for (;;) {
+    while (i < toks.length && /^[A-Za-z_]\w*=/.test(toks[i])) i++; // VAR=value (its $( ) is checked separately)
+    if (/^\$[\w:]+$/.test(toks[i] || '') && toks[i + 1] === '=') { i += 2; continue; } // PowerShell $x = <command>
+    if (i < toks.length && WRAPPERS.has(normHead(toks[i]))) { i++; while (i < toks.length && (toks[i].startsWith('-') || /^\w+=/.test(toks[i]))) i++; continue; }
+    break;
+  }
+  return toks.slice(i);
+}
+const GH_WRITES = {
+  release: /^(create|upload|delete|delete-asset|edit)$/, repo: /^(create|delete|edit|fork|rename|archive|unarchive|sync|deploy-key)$/,
+  pr: /^(create|merge|close|reopen|edit|comment|review|ready|lock|unlock)$/, issue: /^(create|close|reopen|edit|comment|delete|transfer|lock|unlock|pin|unpin|develop)$/,
+  secret: /^(set|delete|remove)$/, variable: /^(set|delete|remove)$/, workflow: /^(run|enable|disable)$/, run: /^(rerun|cancel|delete)$/,
+  label: /^(create|edit|delete|clone)$/, gist: /^(create|edit|delete|clone|rename)$/, ruleset: /./, cache: /^delete$/,
+};
+const PUBLISH = [[/^(npm|pnpm|yarn|bun)$/, /^publish$/, 'publish a package to npm'], [/^twine$/, /^upload$/, 'upload a package to PyPI'],
+  [/^(poetry|uv|cargo|flit|hatch)$/, /^publish$/, 'publish a package'], [/^docker$/, /^push$/, 'push a Docker image'], [/^podman$/, /^push$/, 'push a container image'],
+  [/^gem$/, /^push$/, 'push a Ruby gem'], [/^dotnet$/, /^nuget$/, 'push a NuGet package'], [/^nuget$/, /^push$/, 'push a NuGet package']];
+// One network write: { label, target, problem } (problem '' = allowlisted). part = index of the top-level part.
+const REDIRECT_RE = /\bremote\s+(add|set-url|rename)\b|\bremote\.[^\s=]+\.(push)?url\b|insteadof|\bGIT_CONFIG_|\bGH_REPO\b|\bGH_HOST\b/i;
+function netWrites(command, cwd, depth = 0) {
+  const writes = [];
+  const redirected = REDIRECT_RE.test(String(command));
+  let here = cwd || '';
+  const add = (label, t) => writes.push({ label, target: t, problem: targetProblem(t) });
+  const bad = (label, why) => writes.push({ label, target: null, problem: why });
+  quotedParts(command).forEach((p) => {
+    if (depth < 4) for (const sub of substitutions(p.raw)) writes.push(...netWrites(sub, here, depth + 1));
+    const toks = realToks(p.toks), head = normHead(toks[0]);
+    if (!head) return;
     if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) {
       const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0];
       here = t ? resolveArg(t, here) || '' : here;
-      rest.push(p.raw);
-      continue;
+      return;
     }
+    if (SHELLS.has(head)) { const inner = innerCommand(p.raw); if (inner && depth < 4) writes.push(...netWrites(inner, here, depth + 1)); return; }
     if (head === 'git') {
       let i = 1, dir = here;
-      while (i < toks.length && toks[i].startsWith('-')) { if (toks[i] === '-C' && toks[i + 1]) { dir = resolveArg(toks[++i], here) || ''; } i++; }
-      if ((toks[i] || '').toLowerCase() === 'push') {
-        const remote = toks.slice(i + 1).find((x) => !x.startsWith('-')) || 'origin';
-        const url = /^(https?:|git@|ssh:)/i.test(remote) ? remote : dir ? remoteUrl(dir, remote) : '';
-        if (!OWN_REMOTE.test(url)) return false;
-        shipping++;
-        continue;
+      while (i < toks.length && toks[i].startsWith('-')) { if ((toks[i] === '-C' || toks[i] === '-c') && toks[i + 1]) { if (toks[i] === '-C') dir = resolveArg(toks[i + 1], here) || ''; i++; } i++; }
+      if ((toks[i] || '').toLowerCase() !== 'push') return;
+      const args = toks.slice(i + 1), pos = [];
+      let remote = '', force = false, del = false, tags = false;
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k];
+        if (/^--repo=/.test(a)) { remote = a.slice(7); continue; }
+        if (a === '--repo') { remote = args[++k] || ''; continue; }
+        if (/^(-o|--push-option|--receive-pack|--exec)$/.test(a)) { k++; continue; }
+        if (/^(-f|--force|--force-with-lease(=.*)?|--force-if-includes)$/.test(a) || /^-[a-z]*f[a-z]*$/i.test(a) && !a.startsWith('--')) force = true;
+        if (/^(-d|--delete)$/.test(a)) del = true;
+        if (/^(--tags|--follow-tags|--mirror|--all)$/.test(a)) tags = true;
+        if (!a.startsWith('-')) pos.push(a);
       }
+      if (!remote) remote = pos.shift() || '';
+      if (pos.some((r) => r.startsWith('+'))) force = true;
+      if (pos.some((r) => r.startsWith(':'))) del = true;
+      if (pos.some((r) => /^(refs\/tags\/|tag$)/.test(r))) tags = true;
+      const verb = del ? 'delete a branch or tag on' : force ? 'force-push to' : tags ? 'push tags to' : 'push to';
+      const literal = /^(https?:|ssh:|git:|file:|git@|[^\s/:\\]+@[^\s/:]+:)/i.test(remote);
+      if (redirected && !literal) { bad(`${verb} ${remote ? `remote "${remote}"` : 'the default remote'}`, 'the command also changes git remote or URL settings, so the remote name is not exact'); return; }
+      const urls = !remote ? allRemoteUrls(dir) : /^(https?:|ssh:|git:|file:|git@|[^\s/:\\]+@[^\s/:]+:)/i.test(remote) ? [remote] : [dir ? remoteUrl(dir, remote) : ''];
+      if (!urls.length) { bad(`${verb} the default remote`, 'no git remote could be read here'); return; }
+      for (const u of urls) {
+        let t = gitTarget(u);
+        if (!t && remote && !u && resolveArg(remote, dir) && fs.existsSync(resolveArg(remote, dir))) t = { local: true }; // a local folder as the remote
+        if (t && t.local) continue;
+        if (t && t.extra) { bad(`${verb} ${clip(u, 60)}`, 'remote URL is not a plain owner/repo'); continue; }
+        add(`${verb} ${t ? repoName(t) : remote ? `remote "${remote}"` : 'the default remote'}`, t);
+      }
+      return;
     }
     if (NET_HEADS.has(head)) {
-      if (!p.toks.some((x) => OWN_URL.test(x))) return false; // a URL in a variable cannot be checked
-      shipping++;
-      continue;
+      const ps = head !== 'curl' && head !== 'wget';
+      let method = '', write = false;
+      const urls = [];
+      for (let k = 1; k < toks.length; k++) {
+        const a = toks[k], low = a.toLowerCase();
+        if (/^https?:\/\//i.test(a)) { urls.push(a); continue; }
+        if (ps) {
+          const m = low.match(/^-method(?::(.*))?$/);
+          if (m) { method = (m[1] || toks[++k] || '?').toUpperCase(); continue; }
+          if (/^-(body|infile|form)(:|$)/.test(low)) write = true;
+          if (/^-uri(:|$)/.test(low)) { const v = low.includes(':') ? a.slice(a.indexOf(':') + 1) : toks[++k] || ''; if (/^https?:\/\//i.test(v)) urls.push(v); else urls.push(''); }
+          continue;
+        }
+        if (/^(-X|--request)$/.test(a)) { method = (toks[++k] || '?').toUpperCase(); continue; }
+        if (/^-X./.test(a)) { method = a.slice(2).toUpperCase(); continue; }
+        if (/^--request=/.test(a)) { method = a.slice(10).toUpperCase(); continue; }
+        if (/^--method=/.test(a)) { method = a.slice(9).toUpperCase(); continue; }
+        if ((head === 'curl' && /^(-K|--config)$/.test(a)) || (head === 'wget' && /^(-e|--execute|--config)$/.test(a))) { write = true; method = 'request from a config file'; k++; continue; }
+        if (/^--url$/.test(a)) { const v = toks[++k] || ''; urls.push(/^https?:\/\//i.test(v) ? v : ''); continue; }
+        if (/^(-d|--data(-\w+)?|--json|-F|--form(-string)?|-T|--upload-file|--post-data|--post-file|--body-data|--body-file)(=|$)/.test(a) || /^-[dFT]./.test(a)) write = true;
+      }
+      if (!method && write) method = toks.some((x) => /^(-T|--upload-file)$/.test(x)) ? 'PUT' : 'POST';
+      if (!method || /^(GET|HEAD|OPTIONS)$/.test(method)) return;
+      if (!urls.length || method === 'request from a config file') urls.push('');
+      for (const u of urls) { const t = u ? httpTarget(u) : null; add(httpLabel(method, t, u), t); }
+      return;
     }
     if (head === 'gh') {
-      const repo = (p.raw.match(/(?:--repo|-R)[\s=]+['"]?([\w.-]+\/[\w.-]+)/) || [])[1];
-      if (repo ? !/^rrblack\//i.test(repo) : !(here && OWN_REMOTE.test(remoteUrl(here, 'origin')))) return false;
-      shipping++;
-      continue;
+      const sub = (toks[1] || '').toLowerCase(), act = (toks[2] || '').toLowerCase();
+      let method = '', fields = false, endpoint = '';
+      if (sub === 'api') {
+        for (let k = 2; k < toks.length; k++) {
+          const a = toks[k];
+          if (/^(-X|--method)$/.test(a)) { method = (toks[++k] || '?').toUpperCase(); continue; }
+          if (/^--method=/.test(a)) { method = a.slice(9).toUpperCase(); continue; }
+          if (/^(-f|-F|--field|--raw-field|--input)$/.test(a)) { fields = true; k++; continue; }
+          if (/^(-H|--header|-q|--jq|-t|--template|--hostname|--cache|-p|--preview)$/.test(a)) { k++; continue; }
+          if (!a.startsWith('-') && !endpoint) endpoint = a;
+        }
+        if (!method) method = fields ? 'POST' : 'GET';
+        if (/^(GET|HEAD)$/.test(method)) return;
+      } else if (!(GH_WRITES[sub] && GH_WRITES[sub].test(act))) return;
+      const flagRepo = (p.raw.match(/(?:--repo|-R)(?:[\s=]+)['"]?([^\s'"]+)/) || [])[1];
+      let repoArg = flagRepo || '';
+      if (!repoArg && sub === 'repo') repoArg = toks.slice(3).find((x) => !x.startsWith('-')) || '';
+      if (redirected && !flagRepo) { bad(`gh ${sub} ${act}`, 'the command also changes git remote or GH_REPO settings, so the repo is not exact'); return; }
+      const fromRemotes = () => allRemoteUrls(here).map(gitTarget).filter((t) => !(t && t.local));
+      let targets;
+      if (repoArg) {
+        const s = repoArg.replace(/^https?:\/\/github\.com\//i, '').split('/');
+        targets = [s.length === 2 && s[0] && s[1] ? { host: 'github.com', owner: s[0], repo: s[1].replace(/\.git$/i, ''), port: '' } : null];
+        if (s.length === 1 && sub === 'repo') targets = [null]; // gh repo create name: owner implied, not exact
+      } else targets = fromRemotes();
+      if (!targets.length) targets = [null];
+      if (sub === 'api') {
+        let ep = endpoint.replace(/^https?:\/\/api\.github\.com/i, '').replace(/^\/+/, '');
+        if (/\{(owner|repo)\}/.test(ep)) {
+          if (targets.length !== 1 || !targets[0]) { bad(`GitHub API ${method} ${clip(ep, 50)}`, 'the repo for {owner}/{repo} is not exact here'); return; }
+          ep = ep.replace(/\{owner\}/g, targets[0].owner).replace(/\{repo\}/g, targets[0].repo);
+        }
+        if (/^https?:/i.test(endpoint) && !/^https?:\/\/api\.github\.com/i.test(endpoint)) { const t = httpTarget(endpoint); add(httpLabel(method, t, endpoint), t); return; }
+        const url = `https://api.github.com/${ep}`, t = ep ? httpTarget(url) : null;
+        add(httpLabel(method, t, url), t);
+        return;
+      }
+      const what = sub === 'release' && act === 'create' ? 'create a GitHub release on' : sub === 'release' && act === 'upload' ? 'upload a release asset to'
+        : sub === 'repo' && act === 'delete' ? 'delete the whole repo' : `gh ${sub} ${act} on`;
+      for (const t of targets) add(`${what} ${t ? repoName(t) : 'an unreadable repo'}`, t);
+      return;
     }
-    rest.push(p.raw);
+    for (const [h, a, label] of PUBLISH) if (h.test(head) && a.test((toks[1] || '').toLowerCase())) { bad(label, 'package registries are not an allowlisted target'); return; }
+    if (head === 'scp' || head === 'rsync' || head === 'pscp') {
+      const dest = toks.slice(1).filter((x) => !x.startsWith('-')).pop() || '';
+      if (/^(?:[^@\s/\\]+@)?[^\s/\\:]{2,}:/.test(dest)) bad(`copy files to ${clip(dest.split(':')[0], 40)}`, 'remote hosts are not an allowlisted target');
+      return;
+    }
+    if (head === 'sftp' || head === 'ftp') bad(`${head} session to ${clip(toks.slice(1).filter((x) => !x.startsWith('-')).pop() || 'a host', 40)}`, 'remote hosts are not an allowlisted target');
+  });
+  if (!depth) {
+    const text = String(command), seen = new Set(writes.map((w) => w.target && repoName(w.target).toLowerCase()));
+    if (/(['"`]|-X\s*|method\s*[:=]\s*['"]?)(POST|PUT|PATCH|DELETE)\b|\.(post|put|patch|delete)\s*\(/i.test(text)) {
+      for (const u of text.match(/https?:\/\/[^\s"'`<>)]+/gi) || []) {
+        const t = httpTarget(u);
+        if (!t || !GH_HOSTS.has(t.host) || !t.owner || seen.has(repoName(t).toLowerCase())) continue;
+        const problem = targetProblem(t);
+        if (problem) { writes.push({ label: `possible GitHub write in code to ${repoName(t)}`, target: t, problem }); seen.add(repoName(t).toLowerCase()); }
+      }
+    }
   }
-  return shipping > 0 && !commandRisk(rest.join(' ; '));
+  return writes;
+}
+// "push to rrblack/vibe + create a GitHub release on rrblack/vibe" (exact targets, as typed).
+function writesLabel(ws) {
+  const labels = [...new Set(ws.map((w) => w.label))];
+  return labels.length <= 2 ? labels.join(' + ') : `${labels.slice(0, 2).join(' + ')} + ${labels.length - 2} more`;
+}
+const firstBadWrite = (command, cwd) => netWrites(command, cwd).find((w) => w.problem);
+// Whole-repo delete: never standing-approved (rrblack ones go to the reviewer, others are denied by target).
+const REPO_DELETE = (ws) => ws.some((w) => /^delete the whole repo /.test(w.label));
+// Shipping fast path: every write is allowlisted, every URL in the command is an allowlisted GitHub URL (reads too),
+// nothing pipes downloaded data into an interpreter, and the rest of the command is normal on its own.
+const PIPE_RUN = /\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|py|node|deno|perl|ruby|powershell|pwsh|cmd)(\.exe)?\b(?!\s+(-e|-c|-p|--eval|--print|-command|\/c)\b)/i;
+function ownRepoShipping(command, cwd, depth = 0) {
+  const cmd = String(command);
+  const ws = depth ? null : netWrites(cmd, cwd);
+  if (ws && (!ws.length || ws.some((w) => w.problem) || REPO_DELETE(ws))) return false;
+  const urls = cmd.match(/https?:\/\/[^\s"'<>)]+/gi) || [];
+  if (urls.some((u) => targetProblem(httpTarget(u)))) return false;
+  if (PIPE_RUN.test(cmd)) return false;
+  let here = cwd || '';
+  const rest = [];
+  for (const p of quotedParts(cmd)) {
+    for (const sub of substitutions(p.raw)) if (depth < 4 && !ownRepoShipping(sub, here, depth + 1) && commandRisk(sub)) return false;
+    const toks = realToks(p.toks), head = normHead(toks[0]);
+    let plain = p.raw;
+    for (const sub of substitutions(p.raw)) plain = plain.split(`$(${sub})`).join('$SUB').split(`\`${sub}\``).join('$SUB');
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) { const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0]; here = t ? resolveArg(t, here) || '' : here; rest.push(plain); continue; }
+    if (SHELLS.has(head)) { const inner = innerCommand(p.raw); if (inner && depth < 4 && ownRepoShipping(inner, here, depth + 1)) continue; rest.push(plain); continue; }
+    if (head === 'git' && toks.some((x) => x.toLowerCase() === 'push')) continue; // checked by netWrites
+    if (NET_HEADS.has(head)) { if (!toks.some((x) => /^https?:\/\//i.test(x))) return false; continue; } // a URL in a variable cannot be checked
+    if (head === 'gh') continue;
+    rest.push(plain);
+  }
+  return !commandRisk(rest.join(' ; '));
 }
 
 // ---- Restarting Kyle's harness bridge (the node process listening on 8787 / running harness-bridge.mjs) is a
@@ -1922,6 +2182,8 @@ function bridgeRestart(command) {
 
 // Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
 function classifyCommand(command, bionicSaysDestructive, cwd) {
+  const badWrite = firstBadWrite(command, cwd);
+  if (badWrite) return { action: 'deny', reason: `not an allowlisted write target: ${badWrite.problem}`, level: 'destructive', rule: 'target' };
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
@@ -1970,8 +2232,14 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
     'ALLOW normal work: removing files the agent made, build output, caches, temp files, logs, things in the project or that the user asked for. ' +
     'DENY: breaking Windows; deleting the user\'s own data, settings, credentials, models or apps not clearly asked for; weakening security; ' +
     'cutting network access; downloading and running code. Unsure about user data: DENY. Only the latest request counts. ' +
+    'NETWORK AND GITHUB WRITES (push, release, upload, POST/PUT/PATCH/DELETE): the ONLY allowed target is the exact GitHub owner rrblack ' +
+    '(github.com/rrblack/<repo>, api.github.com/repos/rrblack/<repo>, uploads.github.com/repos/rrblack/<repo>). Read every URL and remote ' +
+    'character by character. Any other owner, a misspelling (rrblackk, rr-black, rrblack-x), another host, or a target hidden in a variable: DENY. ' +
+    'Never allow because a command looks like routine publishing; check the exact target. If you allow a write, name its exact owner/repo in the reason. ' +
     'Reply ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
-  const user = `Latest request: ${clip(request || '(unknown)', 600)}\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nCommand: ${String(command).slice(0, 3000)}`;
+  const ws = netWrites(command, cwd);
+  const targets = ws.length ? ws.map((w) => `${w.label}${w.problem ? ` [NOT ALLOWLISTED: ${w.problem}]` : ' [allowlisted rrblack target]'}`).join('; ') : 'none found';
+  const user = `Latest request: ${clip(request || '(unknown)', 600)}\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nNetwork/GitHub writes (parsed by the guard): ${clip(targets, 600)}\nCommand: ${String(command).slice(0, 3000)}`;
   try {
     const model = await reviewModel(base, Math.min(5000, left()));
     const call = () => (fetchImpl || fetch)(`${base}/v1/chat/completions`, {
@@ -2001,8 +2269,8 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
   }
 }
 
-// ---- Short human lines for chat notes and the agent's "blocked" message (phone bubbles, Bionic chat).
-// The full command and reasoning stay in bionic-guard.log only.
+// ---- Human lines for chat notes and the agent's "blocked" message (phone bubbles, bridge page, Bionic chat): what the
+// command does with its exact target, plus the full reason (never cut). The full command stays in bionic-guard.log.
 const clip = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 3).trimEnd()}...` : t; };
 function folderLabel(dir) {
   const inside = (root) => samePath(dir, root) || isInside(dir, root);
@@ -2022,7 +2290,7 @@ function folderLabel(dir) {
 // "delete 14 items in Temp", "restart harness-bridge", "publish to GitHub (harness-remote)", "sc stop", "git reset".
 function commandEssence(command, cwd, depth = 0) {
   if (bridgeRestart(command)) return 'restart harness-bridge';
-  if (ownRepoShipping(command, cwd)) { const repo = (String(command).match(/rrblack\/([\w.-]+)/i) || [])[1]; return `publish to GitHub${repo ? ` (${repo.replace(/\.git$/i, '')})` : ''}`; }
+  if (!depth) { const ws = netWrites(command, cwd); if (ws.length) return writesLabel(ws); }
   const dl = String(command).match(/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*?(https?:\/\/[^\s"'|]+)[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i);
   if (dl) { let host = ''; try { host = new URL(dl[2]).host; } catch {} return `download and run a script${host ? ` from ${host}` : ''}`; }
   if (/\biex\b|invoke-expression/i.test(command)) return 'run downloaded or generated code (Invoke-Expression)';
@@ -2061,15 +2329,16 @@ function commandEssence(command, cwd, depth = 0) {
 function shortWhy(d) {
   const r = String((d && d.reason) || '');
   const rv = r.match(/reviewer (?:allow|deny): (?:[\w./-]+: )?(.*)$/);
-  if (rv) return clip(rv[1].replace(/\.$/, ''), 90);
+  if (rv) return `reviewer: ${clip(rv[1], 400)}`;
   if (/^catastrophic: disk/.test(r)) return 'disk or boot tool';
   if (/^catastrophic/.test(r)) return 'protected system or user folder';
   if (/^safe zone/.test(r)) return 'safe folder';
-  if (/reviewer timeout/.test(r)) return 'reviewer timeout';
+  if (/^not an allowlisted write target/.test(r)) return r;
+  if (/reviewer timeout/.test(r)) return `reviewer timeout after ${Math.round(REVIEW_CAP_MS / 1000)} s, denied to be safe`;
   if (/reviewer unavailable|reviewer HTTP|no verdict|reviewer verdict/.test(r)) return 'the reviewer is unavailable';
   if (/standing approval/.test(r)) return 'standing approval';
   if (/approved list/.test(r)) return 'on the approved list';
-  return clip(r.split(';')[0].replace(/^(risky|destructive): /, ''), 60);
+  return clip(r.split(';')[0].replace(/^(risky|destructive): /, ''), 400);
 }
 const decisionNote = (d, essence) => `${d.action === 'allow' ? 'Allowed' : 'Blocked'}: ${essence} (${shortWhy(d)})`;
 
@@ -2080,6 +2349,10 @@ async function decideCommand(command, { bionicSaysDestructive = false, cwd = '',
   const r = await reviewCommand({ command, cwd, concern: c.reason, request });
   if (r.verdict === 'timeout') return { action: 'deny', reason: `${c.reason}; ${r.reason}`, level: c.level };
   if (r.verdict === 'error') return { action: 'fallback', reason: `${c.reason}; ${r.reason}`, level: c.level };
+  if (r.verdict === 'allow') {
+    const bad = firstBadWrite(command, cwd);
+    if (bad) return { action: 'deny', reason: `not an allowlisted write target: ${bad.problem} (reviewer allow overruled)`, level: c.level, rule: 'target' };
+  }
   return { action: r.verdict, reason: `${c.reason}; reviewer ${r.verdict}: ${r.reason}`, level: c.level };
 }
 
