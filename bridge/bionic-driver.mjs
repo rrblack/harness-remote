@@ -286,6 +286,29 @@ const AGENT = String.raw`(function (ID, BINDING) {
     return JSON.parse(JSON.stringify({ entries: (res && res.entries) || [], hasMoreBefore: !!(res && res.hasMoreBefore) }, clip));
   };
 
+  // Per-chat shell mode through the sessionConfig writable signal (what the desktop composer's dropdown writes).
+  // Switches only when the current mode is in 'from' (no mode = Bionic's default, autoReview).
+  A.setShellMode = (scope, sessionId, to, from) => new Promise((resolve, reject) => {
+    let sig, set;
+    try { [sig, set] = A.client.createWritableSignal('sessionConfig', { ...scope, sessionId }); } catch (e) { return reject(e); }
+    let done = false, wrote = false, before, unsub = null;
+    const stop = () => { try { if (typeof unsub === 'function') unsub(); else if (unsub && unsub.unsubscribe) unsub.unsubscribe(); } catch (e) {} };
+    const finish = (r, err) => { if (done) return; done = true; clearTimeout(timer); setTimeout(stop, 500); if (err) reject(err); else resolve(r); };
+    const timer = setTimeout(() => finish(null, new Error('Bionic did not send the chat settings within 8s')), 8000);
+    unsub = sig.subscribe((v) => {
+      if (done || !v || typeof v !== 'object' || Array.isArray(v)) return;
+      if (Object.keys(v).some((k) => k !== 'shellMode' && k !== 'presentationStyle')) return; // not the settings value
+      const mode = v.shellMode || 'autoReview';
+      if (wrote) { if (mode === to) finish({ from: before, to, changed: true }); return; }
+      before = mode;
+      if (mode === to || !from.includes(mode)) return finish({ from: mode, to, changed: false });
+      wrote = true;
+      setTimeout(() => {
+        try { if (set({ ...v, shellMode: to }) === false) finish(null, new Error('Bionic did not take the new shell mode')); } catch (e) { finish(null, e); }
+      }, 0);
+    });
+  });
+
   A.unwatch = () => { for (const u of A.subs.splice(0)) { try { u(); } catch (e) {} } };
 
   A.watch = (scope, sessionId) => {
@@ -489,6 +512,7 @@ async function doAttach() {
         if (since) seen.lastTs = since;
       }
       await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
+      await ensureAskMode();
       knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
       if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
     }
@@ -585,8 +609,10 @@ async function openSession() {
     effort = '';
   }
   let placeholder = false;
+  let askConfig = true; // ask before each command; the driver answers the questions (see shellQuestion)
   const request = () => {
     const q = {};
+    if (askConfig) q.sessionConfig = { shellMode: 'manualReview' };
     if (SESSION_NAME) q.sessionName = SESSION_NAME;
     else if (placeholder) q.sessionName = PLACEHOLDER_NAME;
     if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
@@ -600,6 +626,7 @@ async function openSession() {
       break;
     } catch (e) {
       const m = String(e.message || e);
+      if (askConfig && /does not match this Bionic version/.test(m) && /sessionConfig|shellMode/.test(m)) { askConfig = false; continue; }
       // A build that requires a name: retry with a placeholder, renamed once Bionic suggests one.
       if (MODE === 'create-in' && !SESSION_NAME && !placeholder && /does not match this Bionic version/.test(m) && /sessionName/.test(m)) { placeholder = true; continue; }
       if (MODE !== 'create-in' || !/does not match this Bionic version/.test(m) || (!model && !effort)) throw e;
@@ -623,6 +650,19 @@ async function ensureSession() {
   if (bionic.sessionId) return;
   await openSession();
   await watch();
+  await ensureAskMode();
+}
+
+// Bionic's auto-review runs a slow model call per command. Chats driven from the phone use "ask before each
+// command" instead and the driver answers (shellQuestion). Only this chat changes; off / allowAll are kept.
+async function ensureAskMode() {
+  if (!bionic.sessionId) return;
+  try {
+    const r = await agent('setShellMode', scope(), bionic.sessionId, 'manualReview', ['autoReview']);
+    if (r && r.changed) debug(`shell mode ${r.from} -> manualReview for ${bionic.sessionId}`);
+  } catch (e) {
+    out({ type: 'note', text: `Could not switch this chat to ask-before-each-command (${e.message}). Bionic's own command review stays on.` });
+  }
 }
 
 async function watch() {
@@ -1350,6 +1390,186 @@ function onEntry(e) {
   }
 }
 
+// ---------------------------------------------------------------- shell command approvals
+// approvals:begin
+// Chats run in "ask before each command" mode; the driver answers Bionic's per-command question itself:
+// pure read-only commands run, commands approved before (shared file, all drivers and chats) run, the rest
+// asks the phone with an extra "Allow always". Destructive commands always ask and are never remembered.
+// Store: { version, exact: { "<command>": { at } }, heads: { "<head>": { at, example } } }. Exact first, then
+// heads ("git commit", "npm install", "mkdir"); a head match needs every non-read-only part approved.
+
+const APPROVALS_FILE = path.join(process.env.HARNESS_REMOTE_CONTROL ? path.dirname(process.env.HARNESS_REMOTE_CONTROL) : path.join(os.homedir(), '.harness-remote'), 'approvals.json');
+const ALWAYS_LABEL = 'Allow always';
+
+const RO_HEADS = new Set(['cd', 'pwd', 'ls', 'dir', 'grep', 'egrep', 'fgrep', 'rg', 'find', 'cat', 'type', 'head', 'tail', 'wc', 'echo',
+  'which', 'where', 'whoami', 'hostname', 'tasklist', 'tree', 'stat', 'file', 'du', 'df', 'pushd', 'popd', 'basename', 'dirname', 'realpath',
+  'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'get-process', 'gps', 'get-location', 'gl', 'set-location', 'sl',
+  'get-item', 'gi', 'test-path', 'resolve-path', 'split-path', 'join-path', 'measure-object', 'select-object', 'where-object',
+  'sort-object', 'format-table', 'ft', 'format-list', 'fl', 'out-string', 'write-output', 'write-host']);
+const RO_GIT = new Set(['status', 'log', 'diff', 'show', 'ls-files', 'branch', 'rev-parse', 'remote', 'blame']);
+const GIT_BRANCH_LIST = /^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--show-current|--verbose|--no-color|--color(=\S+)?|--sort=\S+|--format=\S+|--merged|--no-merged|--contains|--points-at)$/;
+// "tool sub" heads: approving "npm install x" covers "npm install".
+const FAMILIES = new Set(['git', 'npm', 'pnpm', 'yarn', 'pip', 'pip3', 'cargo', 'go', 'docker', 'dotnet', 'kubectl', 'brew', 'winget', 'choco', 'scoop', 'conda', 'poetry', 'uv', 'gh']);
+// Runs arbitrary code or downloads: only the exact command can be remembered, never the head.
+const EXACT_ONLY = new Set(['python', 'python3', 'py', 'node', 'deno', 'bun', 'ruby', 'perl', 'php', 'bash', 'sh', 'zsh', 'cmd', 'powershell', 'pwsh',
+  'npx', 'curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod', 'start-process', 'start', 'iex', 'invoke-expression', 'eval',
+  'exec', 'source', '.', 'xargs', 'env', 'sudo', 'ssh', 'scp', 'call', 'nohup', 'time', 'command']);
+const WRAPPERS = new Set(['sudo', 'xargs', 'env', 'exec', 'nohup', 'time', 'command', 'start', 'start-process', 'call']);
+const DESTRUCTIVE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'format', 'format-volume', 'diskpart',
+  'dd', 'wipefs', 'fdisk', 'clear-disk', 'initialize-disk', 'remove-partition', 'bcdedit', 'takeown', 'icacls', 'vssadmin', 'wbadmin',
+  'shutdown', 'restart-computer', 'stop-computer', 'taskkill', 'kill', 'pkill', 'killall', 'stop-process', 'set-executionpolicy', 'clear-content']);
+const DESTRUCTIVE_RE = [
+  /\bmkfs/i, /\bgit\s+(-C\s+\S+\s+)?reset\s+[^|;&]*--hard/i, /\bgit\s+(-C\s+\S+\s+)?clean\b/i, /\bgit\s+(-C\s+\S+\s+)?push\b[^|;&]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)/i,
+  /\bgit\s+(-C\s+\S+\s+)?branch\s+[^|;&]*(-D\b|--delete\b)/i, /\bgit\s+(-C\s+\S+\s+)?stash\s+(clear|drop)\b/i, /\bgit\s+(filter-branch|filter-repo)\b/i,
+  /\bgit\s+reflog\s+expire\b/i, /\bgit\s+(checkout|restore)\s+[^|;&]*(\s--\s|\s\.\s*$|--staged|--worktree)/i, /\breg(\.exe)?\s+(delete|import|add)\b/i,
+  /\bcipher(\.exe)?\s+\/w/i, /\b(chmod|chown)\s+-\w*R/i, /\b(powershell|pwsh)\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s/i,
+  /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh)\b/i,
+  /\b(iex|invoke-expression)\b/i, />\s*\/dev\/(sd|nvme|hd)/i, /\\\\\.\\physicaldrive/i,
+];
+// Runs other commands or hides what runs (\" quotes differ between bash and PowerShell): never read-only, never matched by head.
+const OPAQUE = /\$\(|`|<\(|>\(|\\"/;
+
+const normHead = (tok) => String(tok || '').toLowerCase().replace(/^['"]+|['"]+$/g, '').replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|com)$/, '');
+
+// Parts of a command line: quoted text blanked (so |, ; and > inside quotes do not split), split on
+// && || ; | & newlines, braces and parens. Each part: { text, toks, head }. raw: quotes left as they are.
+function shellParts(command, raw = false) {
+  const s = raw ? String(command) : String(command).replace(/'[^'\n]*'/g, "''").replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
+  return s.split(/\s*(?:&&|\|\||;|\|&?|\r?\n|(?<![<>&])&(?![>&])|[{}()])\s*/).map((x) => x.trim()).filter(Boolean).map((text) => {
+    let toks = text.split(/\s+/).filter(Boolean);
+    while (toks.length > 1 && /^(if|then|do|else|elif|while|until|!)$/i.test(toks[0])) toks = toks.slice(1);
+    return { text, toks, head: normHead(toks[0]) };
+  }).filter((p) => p.head && !/^(fi|done|esac)$/.test(p.head));
+}
+
+function writesFile(text) {
+  const r = text.replace(/\d*>&\d+/g, '').replace(/\d*>>?\s*(\/dev\/null|nul|\$null)(?=\s|$)/gi, '');
+  return />/.test(r);
+}
+
+function partIsReadOnly(p) {
+  if (writesFile(p.text) || /=/.test(p.toks[0])) return false;
+  const args = p.toks.slice(1);
+  if (p.head === 'git') {
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) { if (args[i] === '-C') i++; else if (args[i] !== '--no-pager') return false; i++; }
+    const sub = (args[i] || '').toLowerCase();
+    const rest = args.slice(i + 1);
+    if (!RO_GIT.has(sub) || rest.some((a) => /^--output/.test(a))) return false;
+    if (sub === 'branch') return rest.every((a) => GIT_BRANCH_LIST.test(a)) || (rest.some((a) => /^(-l|--list|--contains|--merged|--no-merged|--points-at)$/.test(a)) && !rest.some((a) => /^-[dDmMcC]$|^--(delete|move|copy|force|set-upstream|unset-upstream|edit-description)/.test(a)));
+    if (sub === 'remote') return rest.every((a) => /^(-v|--verbose|show|get-url)$/.test(a) || !a.startsWith('-')) && (!rest.length || /^(-v|--verbose|show|get-url)$/.test(rest[0]));
+    return true;
+  }
+  if (!RO_HEADS.has(p.head)) return false;
+  if (p.head === 'find' && args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a))) return false;
+  if (p.head === 'rg' && args.some((a) => /^--pre/.test(a))) return false;
+  return true;
+}
+
+function isReadOnlyCommand(command) {
+  if (OPAQUE.test(command)) return false;
+  const parts = shellParts(command);
+  return parts.length > 0 && parts.every(partIsReadOnly);
+}
+
+function isDestructiveCommand(command) {
+  if (DESTRUCTIVE_RE.some((re) => re.test(command))) return true;
+  for (const p of [...shellParts(command), ...shellParts(command, true)]) {
+    if (DESTRUCTIVE_HEADS.has(p.head)) return true;
+    if (p.head === 'find' && p.toks.some((t, i) => t === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(t) && DESTRUCTIVE_HEADS.has(normHead(p.toks[i + 1]))))) return true;
+    if (WRAPPERS.has(p.head)) { const inner = p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t)); if (DESTRUCTIVE_HEADS.has(normHead(inner))) return true; }
+  }
+  return false;
+}
+
+// Head keys of the parts that are not read-only; null when only the exact command may be remembered.
+function approvalHeads(command) {
+  if (OPAQUE.test(command)) return null;
+  const heads = [];
+  for (const p of shellParts(command)) {
+    if (partIsReadOnly(p)) continue;
+    if (EXACT_ONLY.has(p.head) || /=/.test(p.toks[0])) return null;
+    let key = p.head;
+    if (FAMILIES.has(p.head)) { const sub = p.toks.slice(1).find((t) => !t.startsWith('-')); if (sub) key += ' ' + sub.toLowerCase(); }
+    if (!heads.includes(key)) heads.push(key);
+  }
+  return heads.length ? heads : null;
+}
+
+const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+
+// Missing or corrupt file = empty (corrupt: flagged so a save keeps a copy). Never throws.
+function loadApprovals() {
+  for (let i = 0; i < 3; i++) {
+    let text;
+    try { text = fs.readFileSync(APPROVALS_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { exact: {}, heads: {} }; continue; }
+    try { const j = JSON.parse(text); return { exact: asMap(j && j.exact), heads: asMap(j && j.heads) }; } catch { return { exact: {}, heads: {}, corrupt: true }; }
+  }
+  return { exact: {}, heads: {} };
+}
+
+function approvedBy(command) {
+  const cmd = String(command).trim();
+  const a = loadApprovals();
+  if (Object.prototype.hasOwnProperty.call(a.exact, cmd)) return 'exact';
+  const heads = approvalHeads(cmd);
+  return heads && heads.every((h) => Object.prototype.hasOwnProperty.call(a.heads, h)) ? 'head' : null;
+}
+
+// Re-read, merge, write whole to a temp file, rename over (other drivers share the file). 0600.
+function saveApproval(command) {
+  const cmd = String(command).trim();
+  if (!cmd || isDestructiveCommand(cmd)) return false;
+  const a = loadApprovals();
+  const now = Date.now();
+  a.exact[cmd] = { at: now };
+  for (const h of approvalHeads(cmd) || []) if (!a.heads[h]) a.heads[h] = { at: now, example: cmd.slice(0, 200) };
+  const tmp = `${APPROVALS_FILE}.${process.pid}.${now}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(APPROVALS_FILE), { recursive: true });
+    if (a.corrupt) { try { fs.copyFileSync(APPROVALS_FILE, `${APPROVALS_FILE}.corrupt`); } catch {} }
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, exact: a.exact, heads: a.heads }, null, 2), { mode: 0o600 });
+    for (let i = 0; ; i++) {
+      try { fs.renameSync(tmp, APPROVALS_FILE); break; } catch (e) { if (i >= 4) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); } // Windows: target briefly locked
+    }
+    try { fs.chmodSync(APPROVALS_FILE, 0o600); } catch {}
+    return true;
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    warn(`Could not save the command approval to ${APPROVALS_FILE}: ${e.message}`);
+    return false;
+  }
+}
+// approvals:end
+
+function rememberCommand(command) {
+  if (!command) return;
+  if (saveApproval(command)) {
+    const heads = approvalHeads(command);
+    out({ type: 'note', text: `Always allowed in all chats: ${command}${heads ? ` (and other ${heads.join(', ')} commands)` : ''}` });
+  }
+}
+
+// Bionic's per-command shell question (manualReview, or autoReview when a chat could not be switched).
+// Returns an auto answer, a phone question with "Allow always", or null when the step is something else.
+function shellQuestion(st, choices, title, message) {
+  const pv = st.question && st.question.partValues;
+  const command = pv && pv.command && typeof pv.command.text === 'string' ? pv.command.text.trim() : '';
+  if (!command || !choices.some((c) => c && c.value === 'yes')) return null;
+  const destructive = /destructive/i.test(`${ask.title}\n${ask.desc}`) || isDestructiveCommand(command);
+  const yes = { auto: { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null } };
+  if (!destructive) {
+    if (isReadOnlyCommand(command)) { debug(`read-only, allowed: ${command}`); return yes; }
+    const by = approvedBy(command);
+    if (by) { debug(`approved before (${by}), allowed: ${command}`); return yes; }
+    if (AUTO) return yes; // auto mode runs non-destructive commands
+  }
+  const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+  if (!destructive) opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
+  const note = destructive ? '\n\nDestructive commands always ask.' : '';
+  return { kind: 'choice', opts, command, request: { method: 'select', title, message: (message || `Run ${command}?`) + note, options: opts.map((o) => o.label) } };
+}
+
 // ---------------------------------------------------------------- elicitations (questions)
 
 let ask = null; // { id, requestId, steps, idx, answers, title, desc, askId, step }
@@ -1401,6 +1621,8 @@ function mapStep(st) {
     }
     case 'choiceOrFreeForm': {
       const choices = st.choices || [];
+      const sq = shellQuestion(st, choices, title, message);
+      if (sq) return sq;
       const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
       if (!opts.length) return { kind: 'choice', opts, request: { method: 'input', title, message, placeholder: '' } };
       const fixed = opts.filter((o) => !o.freeForm);
@@ -1451,6 +1673,7 @@ function answerFor(m, r) {
     case 'choice': {
       if (m.yes && 'confirmed' in r) return { type: 'choiceOrFreeForm', value: (r.confirmed ? m.yes : m.no).value, freeFormDocument: null };
       const o = find(r.value);
+      if (o && o.always) rememberCommand(m.command);
       if (o && !o.freeForm) return { type: 'choiceOrFreeForm', value: o.value, freeFormDocument: null };
       const ff = (m.opts || []).find((x) => x.freeForm);
       return { type: 'choiceOrFreeForm', value: ff ? ff.value : String(r.value), freeFormDocument: doc(r.value) };
