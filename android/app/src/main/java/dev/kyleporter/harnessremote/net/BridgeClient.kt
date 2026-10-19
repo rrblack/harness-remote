@@ -399,6 +399,18 @@ class BridgeClient(val server: Server, private val http: OkHttpClient) {
         request("bionic-move", timeoutMs = 45_000) { put("project", project); put("session", session); put("toProject", toProject) }
     }
 
+    /** Deletes the chat in Bionic; the bridge also closes any bridge session that was open on it. */
+    suspend fun bionicDeleteChat(project: String, session: String) {
+        val r = request("bionic-delete-chat", timeoutMs = 45_000) { put("project", project); put("session", session) }
+        val removed = r.optJSONArray("removed") ?: return
+        for (i in 0 until removed.length()) {
+            val id = removed.optString(i)
+            subscribed.remove(id)
+            eventFlows.remove(id)
+            synced.remove(id)
+        }
+    }
+
     suspend fun bionicSideChat(id: String, entry: String = ""): SessionSummary =
         adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("id", id); if (entry.isNotBlank()) put("entry", entry) })
 

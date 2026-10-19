@@ -102,6 +102,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // chat id whose dropdown is open
     var renameChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var moveChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var deleteChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
 
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
@@ -230,6 +231,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
                                                 menuFor = null
                                                 open("Starting a side chat…") { client.bionicSideChatIn(p.id, chat.id) }
                                             })
+                                            DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { menuFor = null; deleteChat = p to chat })
                                         }
                                     }
                                     // The whole card opens the chat; the chevron says so.
@@ -274,6 +276,52 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
             )
         }
     }
+
+    deleteChat?.let { (p, chat) ->
+        key(chat.id) {
+            DeleteChatDialog(
+                chat = chat,
+                onDelete = { client.bionicDeleteChat(p.id, chat.id) },
+                onDone = { deleteChat = null; say("Deleted"); refresh() },
+                onDismiss = { deleteChat = null },
+            )
+        }
+    }
+}
+
+/** Confirm, then delete the chat in Bionic. A failure shows Bionic's error as it came back. */
+@Composable
+private fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onDone: () -> Unit, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Surface,
+        title = { Text("Delete chat?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Delete this chat? It is removed from Bionic on the PC.")
+                Text(chat.name, color = Gray, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                error?.let { Text(it, color = Red, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                error = null
+                scope.launch {
+                    runCatching { onDelete() }
+                        .onSuccess { onDone() }
+                        .onFailure { error = it.message ?: "Bionic could not delete the chat"; busy = false }
+                }
+            }) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Delete", color = Red)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
+    )
 }
 
 /** "project · model · effort", as Bionic reports them for this chat. */

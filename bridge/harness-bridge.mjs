@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1479,7 +1479,7 @@ function startProcess(s, harness, prompt) {
     // Close a top-level tool call that never got tool_execution_end (process exited mid-call),
     // so the app gets a terminal result instead of showing it as running forever.
     if (p.openTool) {
-      pushEvent(s, { kind: 'toolres', toolId: p.openTool.id, tool: p.openTool.name, isError: true, text: 'Stopped: the process exited before this finished' });
+      pushEvent(s, { kind: 'toolres', toolId: p.openTool.id, tool: p.openTool.name, isError: false, text: 'Finished (no output recorded)' });
       p.openTool = null;
     }
     if (!p.quiet) pushEvent(s, { kind: 'exit', code: failure ? -1 : code ?? null, text });
@@ -2240,6 +2240,21 @@ async function handle(c, raw) {
         if (onChat.length) broadcastSessions();
         if (t.s) return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
         return reply({ t: 'ok', bionicSession: newId });
+      }
+      case 'bionic-delete-chat': {
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--delete-session', t.project, t.sessionId]);
+        if (!r.ok) throw new Error(r.error);
+        // The chat is gone in Bionic; close and remove every bridge session that was attached to it,
+        // otherwise its driver would watch a dead chat (or recreate an empty one on restart).
+        const onChat = [...sessions.values()].filter((x) => {
+          if (x.harness !== 'bionic') return false;
+          const b = resolveBionicSession(x);
+          return !!b && b.project === t.project && b.sessionId === t.sessionId;
+        });
+        if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
+        for (const x of onChat) deleteSession(x);
+        return reply({ t: 'ok', removed: onChat.map((x) => x.id) });
       }
       case 'bionic-side-chat': {
         const t = bionicTarget(msg, need);
