@@ -1423,14 +1423,13 @@ function onEntry(e) {
 
 // ---------------------------------------------------------------- shell command policy
 // approvals:begin
-// Chats run in "ask before each command" mode (no slow model review) and the driver (or the --guard for
-// desktop chats) answers Bionic's per-command question. Only commands that could harm the PC or network ask:
-//   destructive (delete, format, hard reset, force push, download-and-run, shutdown): always ask, never remembered
+// Chats run in "ask before each command" mode (no slow model review); the --guard (or, without it, the phone
+// driver) answers Bionic's per-command question. Decision matrix: see classifyCommand / decideCommand below.
+//   normal (reading, building, editing, git, npm, python...): runs at once
 //   risky (registry, services, network, firewall, startup tasks, Defender, accounts, installers, remote access,
-//     elevation, killing processes, writes into system folders): ask once; "Allow always" remembers that exact
-//     command for every chat (shared approvals.json)
-//   everything else (reading, building, editing, git, npm, python...): runs at once
-// Store: { version, exact: { "<command>": { at } } }.
+//     elevation, killing processes, writes into system folders): approved list -> runs; else the reviewer decides
+//   destructive: by where it acts (safe zone -> runs; catastrophic -> denied; elsewhere -> the reviewer decides)
+// Store (approved list, shared by every chat): { version, exact: { "<command>": { at } } }.
 
 const APPROVALS_FILE = path.join(process.env.HARNESS_REMOTE_CONTROL && MODE !== 'guard' ? path.dirname(process.env.HARNESS_REMOTE_CONTROL) : path.join(os.homedir(), '.harness-remote'), 'approvals.json');
 const ALWAYS_LABEL = 'Allow always';
@@ -1654,12 +1653,239 @@ function saveApproval(command) {
   }
 }
 
-// What to do with one shell command: 'run' or { ask: risk }.
-function decideCommand(command, bionicSaysDestructive) {
-  const risk = bionicSaysDestructive ? { level: 'destructive', why: 'Bionic flags it as potentially destructive' } : commandRisk(command);
-  if (!risk) return 'run';
-  if (risk.level === 'risky' && (isApproved(command) || AUTO)) return 'run'; // auto mode asks only for destructive commands
-  return { ask: risk };
+// ---- Destructive commands: where they act decides, not a person.
+//   catastrophic (disk tools; deleting a drive, the user folder, Windows, Program Files, ~/.lmstudio itself): denied
+//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, Claude Projects, harness-remote): allowed
+//   anything else (rest of ~/.lmstudio, system folders, other places, unclear targets, git reset/clean, shutdown,
+//   download-and-run): a reviewer model decides (same for risky system changes not on the approved list)
+// No person is asked. If the reviewer is unavailable the guard denies (the agent is told why); a phone chat with
+// no guard running asks the phone instead.
+const HOME_DIR = os.homedir();
+const TEMP_DIR = process.env.TEMP || process.env.TMP || os.tmpdir();
+const LMS_DIR = path.join(HOME_DIR, '.lmstudio');
+const BIONIC_PROJECTS = path.join(LMS_DIR, 'apps', 'bionic', 'projects');
+const CLAUDE_PROJECTS = path.join(HOME_DIR, 'Documents', 'Claude Projects');
+const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, CLAUDE_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
+const SYS_DRIVE = (process.env.SystemDrive || 'C:') + '\\';
+const WIN_DIR = process.env.SystemRoot || path.join(SYS_DRIVE, 'Windows');
+const SENSITIVE_ZONES = [LMS_DIR, WIN_DIR, path.join(SYS_DRIVE, 'Program Files'), path.join(SYS_DRIVE, 'Program Files (x86)'), path.join(SYS_DRIVE, 'ProgramData')];
+const CATASTROPHIC_PATHS = [HOME_DIR, path.dirname(HOME_DIR), LMS_DIR, WIN_DIR, path.join(WIN_DIR, 'System32'), ...SENSITIVE_ZONES.slice(2),
+  path.join(HOME_DIR, 'Documents'), path.join(HOME_DIR, 'Desktop'), path.join(HOME_DIR, 'Downloads'), path.join(HOME_DIR, 'AppData')];
+const DELETE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'clear-content']);
+const CATASTROPHIC_RE = /(^|[\s;&|(])(format|format-volume|diskpart|mkfs[\w.]*|wipefs|fdisk|clear-disk|initialize-disk|remove-partition|bcdedit|vssadmin|wbadmin)(\.exe)?(\s|$)|\bcipher(\.exe)?\s+\/w|\bdd\s[^|;&]*\bof=\/dev\/|physicaldrive/i;
+const PS_VALUE_PARAMS = /^-(include|exclude|filter|erroraction|ea|credential|stream|errorvariable|ev|outvariable|ov)$/i;
+
+const normPath = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+const isInside = (p, root) => { const a = normPath(p), r = normPath(root); return a !== r && a.startsWith(r + '\\'); };
+const samePath = (a, b) => normPath(a) === normPath(b);
+
+// Command line -> parts (split on && || ; | & newlines, ( ) and { } outside quotes and $( )), each { raw, toks }
+// with quotes removed. Bash rules inside "...": \" \\ \$ escape, $( ) nests its own quotes. A misread hides text
+// from the delete-target scan, which only ever leads to a review (rest still goes through commandRisk).
+function quotedParts(command) {
+  const parts = [];
+  let toks = [], tok = '', inTok = false, raw = '';
+  const stack = []; // 'sq' | 'dq' | 'sub'
+  const endTok = () => { if (inTok) toks.push(tok); tok = ''; inTok = false; };
+  const endPart = () => { endTok(); if (toks.length) parts.push({ raw: raw.trim(), toks }); toks = []; raw = ''; };
+  const s = String(command);
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i], top = stack[stack.length - 1];
+    if (top === 'sq') { if (c === "'") stack.pop(); else tok += c; raw += c; continue; }
+    if (top === 'dq') {
+      raw += c;
+      if (c === '\\' && /["\\$`]/.test(s[i + 1] || '')) { tok += s[++i]; raw += s[i]; continue; }
+      if (c === '"') { stack.pop(); continue; }
+      if (c === '$' && s[i + 1] === '(') { stack.push('sub'); tok += '$('; raw += '('; i++; continue; }
+      tok += c; continue;
+    }
+    if (c === "'" || c === '"') { stack.push(c === "'" ? 'sq' : 'dq'); inTok = true; raw += c; continue; }
+    if (c === '$' && s[i + 1] === '(') { stack.push('sub'); tok += '$('; raw += '$('; inTok = true; i++; continue; }
+    if (top === 'sub') {
+      raw += c; tok += c;
+      if (c === '(') stack.push('sub'); else if (c === ')') stack.pop();
+      continue;
+    }
+    if (c === '\n' || c === ';' || c === '|' || c === '(' || c === ')' || c === '{' || c === '}' || (c === '&' && s[i - 1] !== '>' && s[i + 1] !== '>')) { endPart(); if ((c === '&' || c === '|') && s[i + 1] === c) i++; continue; }
+    if (/\s/.test(c)) { endTok(); raw += c; continue; }
+    tok += c; inTok = true; raw += c;
+  }
+  endPart();
+  return parts;
+}
+
+// One path argument -> absolute Windows path, or null when it cannot be known (variables, other POSIX roots).
+function resolveArg(arg, cwd) {
+  let a = String(arg).trim();
+  if (!a) return null;
+  a = a.replace(/^~(?=$|[\\/])/, HOME_DIR)
+    .replace(/^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$env:HOME|%USERPROFILE%)(?=$|[\\/])/i, HOME_DIR)
+    .replace(/^(\$TEMP|\$TMP|\$TMPDIR|\$\{TEMP\}|\$\{TMP\}|\$env:TEMP|\$env:TMP|%TEMP%|%TMP%|\/tmp)(?=$|[\\/])/i, TEMP_DIR)
+    .replace(/^\/([a-zA-Z])(?=$|\/)/, (_, d) => `${d.toUpperCase()}:\\`);
+  if (/[$%`]/.test(a)) return null;
+  if (a.startsWith('/') || a.startsWith('\\\\')) return null;
+  if (!/^[a-zA-Z]:/.test(a)) { if (!cwd) return null; a = path.join(cwd, a); }
+  return path.resolve(a);
+}
+
+// Zone of one delete target. Globs count as "the contents of" their folder.
+function zoneOf(abs) {
+  const glob = /[*?[]/.test(abs);
+  const dir = glob ? abs.slice(0, abs.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') || abs : abs;
+  const subject = glob ? dir : abs;
+  if (/^[a-z]:\\?$/i.test(subject) || CATASTROPHIC_PATHS.some((p) => samePath(subject, p))) return { zone: 'catastrophic', path: abs };
+  for (const z of SAFE_ZONES) {
+    if (samePath(subject, z) && glob) return { zone: 'protected', path: abs, why: 'everything in a safe-zone root' };
+    if (!isInside(subject, z) && !(glob && samePath(subject, z))) continue;
+    const rel = path.relative(z, subject).split(/[\\/]/).filter(Boolean);
+    // whole projects, not files in them: Bionic projects/<id>[/workspace], Claude Projects/<name>
+    if (samePath(z, BIONIC_PROJECTS) && (rel.length === 1 || (rel.length === 2 && rel[1].toLowerCase() === 'workspace') || (glob && rel.length <= 2))) return { zone: 'protected', path: abs, why: 'a whole Bionic project' };
+    if (samePath(z, CLAUDE_PROJECTS) && (rel.length === 1 || (glob && rel.length <= 1))) return { zone: 'protected', path: abs, why: 'a whole project folder' };
+    return { zone: 'safe', path: abs, root: z };
+  }
+  if (SENSITIVE_ZONES.some((z) => isInside(subject, z))) return { zone: 'sensitive', path: abs };
+  return { zone: 'other', path: abs };
+}
+
+// Delete commands -> { targets: [zoneOf], unresolved, rest } where rest is the command without its delete parts.
+function deleteTargets(command, cwd) {
+  let cmd = String(command).trim();
+  const out = { targets: [], unresolved: false, rest: [] };
+  let here = cwd || '';
+  for (const p of quotedParts(cmd)) {
+    let toks = p.toks;
+    while (toks.length > 1 && /^(if|then|do|else|!)$/i.test(toks[0])) toks = toks.slice(1);
+    const head = normHead(toks[0]);
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) {
+      const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0];
+      here = t ? resolveArg(t, here) || '' : here;
+      out.rest.push(p.raw);
+      continue;
+    }
+    if (SHELLS.has(head)) {
+      const inner = innerCommand(p.raw);
+      if (inner) { const r = deleteTargets(inner, here); out.targets.push(...r.targets); out.unresolved ||= r.unresolved; out.rest.push(...r.rest); continue; }
+    }
+    if (!DELETE_HEADS.has(head)) { out.rest.push(p.raw); continue; }
+    if (/\$\(|`|<\(/.test(p.raw)) { out.unresolved = true; continue; }
+    const args = [];
+    let endOpts = false;
+    for (let i = 1; i < toks.length; i++) {
+      const t = toks[i];
+      if (!endOpts && t === '--') { endOpts = true; continue; }
+      if (!endOpts && /^-(path|literalpath)$/i.test(t)) { if (toks[i + 1]) args.push(...toks[++i].split(',')); continue; }
+      if (!endOpts && PS_VALUE_PARAMS.test(t)) { i++; continue; }
+      if (!endOpts && /^-/.test(t)) continue;
+      if (!endOpts && /^\/[a-z?]$/i.test(t)) continue; // cmd switches (/s /q /f)
+      if (/^\d?>/.test(t)) { i++; continue; }          // redirections
+      args.push(...(head === 'remove-item' || head === 'ri' || head === 'clear-content' ? t.split(',') : [t]));
+    }
+    const real = args.filter(Boolean);
+    if (!real.length) { out.unresolved = true; continue; }
+    for (const a of real) { const abs = resolveArg(a, here); if (!abs) out.unresolved = true; else out.targets.push(zoneOf(abs)); }
+  }
+  out.rest = out.rest.join(' ; ');
+  return out;
+}
+
+// Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
+function classifyCommand(command, bionicSaysDestructive, cwd) {
+  let risk = commandRisk(command);
+  if (!risk && bionicSaysDestructive) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
+  if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
+  if (risk.level === 'risky') {
+    if (isApproved(command)) return { action: 'allow', reason: 'on the approved list', level: 'risky' };
+    if (AUTO) return { action: 'allow', reason: 'auto mode (risky, not destructive)', level: 'risky' };
+    return { action: 'review', reason: `risky: ${risk.why}`, level: 'risky' };
+  }
+  if (CATASTROPHIC_RE.test(command)) return { action: 'deny', reason: 'catastrophic: disk, boot or backup tool', level: 'destructive' };
+  const t = deleteTargets(command, cwd);
+  const cat = t.targets.find((x) => x.zone === 'catastrophic');
+  if (cat) return { action: 'deny', reason: `catastrophic: deletes ${cat.path}`, level: 'destructive' };
+  const pathOnly = t.targets.length && !t.unresolved && !commandRisk(t.rest) && !DESTRUCTIVE_RE.some((re) => re.test(command));
+  if (pathOnly && t.targets.every((x) => x.zone === 'safe')) return { action: 'allow', reason: `safe zone: ${[...new Set(t.targets.map((x) => x.root))].join(', ')}`, level: 'destructive' };
+  const where = t.targets.filter((x) => x.zone !== 'safe').map((x) => `${x.path} (${x.zone}${x.why ? `: ${x.why}` : ''})`);
+  const why = t.unresolved ? 'targets could not be resolved' : where.length ? `targets ${where.join(', ')}` : risk.why;
+  return { action: 'review', reason: `destructive: ${why}`, level: 'destructive' };
+}
+
+// ---- Reviewer: the local LM Studio model already loaded (no model is loaded just for this).
+const REVIEW_CACHE = new Map(); // `${cwd}\n${command}` -> expiry, for commands the reviewer allowed (retries)
+function lmBase() {
+  if (process.env.BIONIC_GUARD_REVIEW_URL) return process.env.BIONIC_GUARD_REVIEW_URL.replace(/\/+$/, '');
+  try { const c = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.harness-remote', 'config.json'), 'utf8')); const u = typeof c.lmstudio === 'string' ? c.lmstudio : c.lmstudio && c.lmstudio.url; if (u) return String(u).replace(/\/+$/, '').replace(/\/v1$/, ''); } catch {}
+  return 'http://127.0.0.1:1234';
+}
+async function reviewModel(base) {
+  if (process.env.BIONIC_GUARD_REVIEW_MODEL) return process.env.BIONIC_GUARD_REVIEW_MODEL;
+  const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(5000) });
+  if (!r.ok) throw new Error(`model list HTTP ${r.status}`);
+  const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
+  if (!m) throw new Error('no chat model is loaded in LM Studio');
+  return m.id;
+}
+// -> { verdict: 'allow' | 'deny' | 'error', reason }
+async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
+  const key = `${cwd}\n${command}`;
+  if ((REVIEW_CACHE.get(key) || 0) > Date.now()) return { verdict: 'allow', reason: 'reviewer allowed the same command here in the last 15 minutes' };
+  const base = lmBase();
+  const system = 'You check one shell command a coding agent wants to run on the user\'s Windows PC (Git Bash or PowerShell). ' +
+    'The user is not available, so you decide. ALLOW normal work: deleting or changing files the agent created, build output, caches, ' +
+    'temp files, logs, things inside the project or that the user asked for. DENY anything that could break Windows, delete or corrupt ' +
+    'the user\'s own data, settings, credentials, models or app installs that the request does not clearly call for, weaken security ' +
+    '(Defender, firewall, execution policy), cut network access, or download and run code. When unsure about user data, DENY. ' +
+    'Reply with ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
+  const user = `User's latest request:\n${String(request || '(unknown)').slice(-1500)}\n\nWorking folder: ${cwd || '(unknown)'}\n` +
+    `Why it was flagged: ${concern}\n\nCommand:\n${String(command).slice(0, 4000)}\n\n/no_think`;
+  try {
+    const model = await reviewModel(base);
+    const call = () => (fetchImpl || fetch)(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(120000),
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 2000, stream: false, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+    });
+    // LM Studio can briefly refuse while the chat model is busy: one retry (not after a timeout).
+    let res;
+    try { res = await call(); } catch (e) { if (e.name === 'TimeoutError') throw e; }
+    if (!res || !res.ok) { await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 3000)); res = await call(); }
+    if (!res.ok) { let body = ''; try { body = (await res.text()).slice(0, 160); } catch {} return { verdict: 'error', reason: `reviewer HTTP ${res.status}${body ? ` ${body}` : ''}` }; }
+    const j = await res.json();
+    const msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
+    const text = String(msg.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+    const found = (s) => (String(s || '').match(/\{[^{}]*"verdict"[^{}]*\}/g) || []).pop();
+    const m = [found(text) || found(msg.reasoning_content)].filter(Boolean); // the answer, else the last one it reasoned to
+    if (!m.length) return { verdict: 'error', reason: 'reviewer gave no verdict' };
+    const v = JSON.parse(m[0]);
+    const verdict = v.verdict === 'allow' ? 'allow' : v.verdict === 'deny' ? 'deny' : 'error';
+    const reason = `${model}: ${String(v.reason || '').trim().slice(0, 300)}`;
+    if (verdict === 'allow') REVIEW_CACHE.set(key, Date.now() + 15 * 60000);
+    return verdict === 'error' ? { verdict, reason: `reviewer verdict "${v.verdict}"` } : { verdict, reason };
+  } catch (e) {
+    return { verdict: 'error', reason: `reviewer unavailable: ${e.name === 'TimeoutError' ? 'timed out' : e.message}` };
+  }
+}
+
+// Full decision: { action: 'allow' | 'deny' | 'fallback', reason, level }. 'fallback' = needed a review, none was possible.
+async function decideCommand(command, { bionicSaysDestructive = false, cwd = '', request = '' } = {}) {
+  const c = classifyCommand(command, bionicSaysDestructive, cwd);
+  if (c.action !== 'review') return c;
+  const r = await reviewCommand({ command, cwd, concern: c.reason, request });
+  if (r.verdict === 'error') return { action: 'fallback', reason: `${c.reason}; ${r.reason}`, level: c.level };
+  return { action: r.verdict, reason: `${c.reason}; reviewer ${r.verdict}: ${r.reason}`, level: c.level };
+}
+
+// Working folder of a shell question ("Working directory: <path>" in its description).
+function questionCwd(v) {
+  const pv = v && v.description && v.description.partValues;
+  return pv && pv.path && typeof pv.path.text === 'string' ? pv.path.text : '';
+}
+const denyAnswer = (st, text) => ({ type: 'choiceOrFreeForm', value: ((st.choices || []).find((c) => c && c.value !== 'yes') || { value: 'noTellAgentToDoSomethingElse' }).value, freeFormDocument: doc(text) });
+const denyText = (d) => `Blocked by the Harness Remote guard: ${d.reason}. Do not retry or work around it. If it is really needed, tell the user exactly what you wanted to run and why.`;
+
+// Every decision goes to ~/.harness-remote/bionic-guard.log (guard and phone drivers alike).
+const DECISION_LOG = path.join(HOME_DIR, '.harness-remote', 'bionic-guard.log');
+function logDecision(who, d, command) {
+  const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
+  try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()} (${d.reason}): ${short}\n`); } catch {}
 }
 
 // Bionic's per-command shell question (step of a manualReview/autoReview elicitation): the command text, or ''.
@@ -1674,16 +1900,55 @@ function rememberCommand(command) {
   if (command && saveApproval(command)) out({ type: 'note', text: `Always allowed in all chats: ${command}` });
 }
 
-// Phone side of the shell question: auto answer, or a phone question (risky ones get "Allow always").
-function shellQuestion(st, choices, title, message) {
+// Is a guard running and attached to Bionic? Asked over its lock pipe (it answers "attached" or "detached").
+const GUARD_PIPE = process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock');
+let guardUp = false;
+function probeGuard() {
+  const s = net.connect(GUARD_PIPE);
+  let got = '';
+  const done = (v) => { guardUp = v; try { s.destroy(); } catch {} };
+  s.setTimeout(1500, () => done(false));
+  s.on('data', (d) => { got += d; if (got.includes('\n')) done(got.startsWith('attached')); });
+  s.on('error', () => done(false));
+  s.on('end', () => done(got.startsWith('attached')));
+}
+if (MODE !== 'guard' && !ONE_SHOT) { probeGuard(); setInterval(probeGuard, 10000).unref(); }
+
+// Last user message of a chat, for the reviewer.
+async function lastUserRequest(sc, sessionId) {
+  try {
+    const page = await agent('entriesPage', sc, sessionId, null, 40);
+    const users = (page.entries || []).filter((e) => e && e.type === 'message' && e.message && e.message.role === 'user' && !e.hidden);
+    return users.length ? userText(users[users.length - 1].message) : '';
+  } catch { return ''; }
+}
+
+const YES = { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null };
+
+// Phone side of the shell question. A running guard decides (one decider per question); without one the driver
+// decides itself, and only if the reviewer is unavailable the phone is asked (risky ones get "Allow always").
+function shellQuestion(st, choices, title, message, local = false) {
   const command = shellCommandOf(st);
   if (!command) return null;
-  const d = decideCommand(command, /destructive/i.test(`${ask.title}\n${ask.desc}`));
-  if (d === 'run') { debug(`allowed: ${command}`); return { auto: { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null } }; }
-  const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
-  if (d.ask.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
-  const why = d.ask.level === 'destructive' ? `Destructive: ${d.ask.why}. Always asks.` : `Risky: ${d.ask.why}.`;
-  return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\n${why}`, options: opts.map((o) => o.label) } };
+  const bionicSaysDestructive = /destructive/i.test(`${ask.title}\n${ask.desc}`);
+  const quick = classifyCommand(command, bionicSaysDestructive, ask.cwd);
+  if (!local && guardUp) {
+    if (quick.action === 'review') out({ type: 'note', text: `The guard's reviewer is checking: ${command}` });
+    return { defer: true };
+  }
+  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command); return { auto: YES }; }
+  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command); out({ type: 'note', text: `Blocked: ${command} (${quick.reason})` }); return { auto: denyAnswer(st, denyText(quick)) }; }
+  out({ type: 'note', text: `Reviewer checking: ${command}` });
+  const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd;
+  return { pending: (async () => {
+    const d = await decideCommand(command, { bionicSaysDestructive, cwd, request: await lastUserRequest(sc, sid) });
+    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command);
+    if (d.action === 'allow') return { auto: YES };
+    if (d.action === 'deny') { out({ type: 'note', text: `Blocked: ${command} (${d.reason})` }); return { auto: denyAnswer(st, denyText(d)) }; }
+    const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+    if (d.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
+    return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\nThe reviewer could not check it (${d.reason}).`, options: opts.map((o) => o.label) } };
+  })() };
 }
 
 // ---------------------------------------------------------------- elicitations (questions)
@@ -1717,9 +1982,9 @@ const SHELL_LABELS = { off: 'Off (no shell commands)', manualReview: 'Ask me bef
 const PERMISSION_LABELS = { allowOnce: 'Allow once', allowSession: 'Allow for this session', deny: 'Deny' };
 
 function onElicitation(v) {
-  if (!v) { ask = null; return; }  // answered or withdrawn (possibly in the Bionic app)
+  if (!v) { if (ask && ask.deferred) clearTimeout(ask.deferred); ask = null; return; }  // answered or withdrawn (possibly in the Bionic app)
   if (ask && ask.id === v.id) return;
-  ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description) };
+  ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description), cwd: questionCwd(v) };
   if (Array.isArray(v.details)) ask.desc = [ask.desc, ...v.details.map(say)].filter(Boolean).join('\n');
   nextStep();
 }
@@ -1766,6 +2031,28 @@ function nextStep() {
   if (ask.idx >= ask.steps.length) return submitAnswers();
   const st = ask.steps[ask.idx];
   const mapped = mapStep(st);
+  if (mapped && mapped.defer) {
+    // The guard answers. If it has not within 3 minutes (stuck, or lost Bionic), decide here.
+    const a = ask;
+    a.deferred = setTimeout(() => {
+      if (ask !== a) return;
+      const title = a.title || 'Bionic is asking';
+      const message = [say(st.question), a.desc].filter(Boolean).join('\n\n');
+      const m = shellQuestion(st, st.choices || [], title, message, true);
+      if (m) applyMapped(m);
+    }, 180000);
+    return;
+  }
+  if (mapped && mapped.pending) {
+    const a = ask;
+    mapped.pending.then((m) => { if (ask === a) applyMapped(m); }, (e) => warn(`command check failed: ${e.message}`));
+    return;
+  }
+  applyMapped(mapped);
+}
+
+function applyMapped(mapped) {
+  const st = ask.steps[ask.idx];
   if (!mapped) {
     fail('question', `Bionic asked a kind of question this bridge cannot answer yet ("${st.type}"). Answer it in the Bionic app.`);
     ask = null;
@@ -1902,13 +2189,19 @@ async function guardQuestion(project, sid, v) {
   const command = steps.length === 1 ? shellCommandOf(steps[0]) : '';
   if (!command) return; // not a shell question: the person at the PC answers it
   guard.answered.add(v.requestId);
-  const d = decideCommand(command, /destructive/i.test(`${say(v.title)}\n${say(v.description)}`));
-  const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
-  if (d !== 'run') { glog(`left for you (${d.ask.level}: ${d.ask.why}): ${short}`); return; }
+  const opts = { bionicSaysDestructive: /destructive/i.test(`${say(v.title)}\n${say(v.description)}`), cwd: questionCwd(v) };
+  const quick = classifyCommand(command, opts.bionicSaysDestructive, opts.cwd);
+  let d = quick;
+  if (quick.action === 'review') {
+    glog(`reviewing (${quick.reason}): ${command.slice(0, 300)}`);
+    d = await decideCommand(command, { ...opts, request: await lastUserRequest(gscope(project), sid) });
+  }
+  if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
+  logDecision('guard', d, command);
+  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d));
   try {
-    await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [{ type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null }] } });
-    glog(`allowed: ${short}`);
-  } catch (e) { glog(`allowed, but Bionic did not take it (answered elsewhere?): ${e.message}`); }
+    await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [answer] } });
+  } catch (e) { glog(`Bionic did not take the answer (answered elsewhere?): ${e.message}`); }
 }
 
 function guardEvent(o) {
@@ -1926,7 +2219,7 @@ function guardEvent(o) {
 function guardMain() {
   try { fs.mkdirSync(path.dirname(GUARD_LOG), { recursive: true }); if (fs.statSync(GUARD_LOG).size > 1048576) fs.renameSync(GUARD_LOG, `${GUARD_LOG}.old`); } catch {}
   // One guard at a time: the pipe name is the lock (released by Windows when the process ends).
-  const lock = net.createServer();
+  const lock = net.createServer((s) => { s.end(attached ? 'attached\n' : 'detached\n'); }); // phone drivers ask: defer to us?
   lock.on('error', () => { glog('another guard is already running; exiting'); process.exit(0); });
   lock.listen(process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock'), () => {
     glog(`guard started (pid ${process.pid}), approvals in ${APPROVALS_FILE}`);
