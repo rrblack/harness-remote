@@ -26,3 +26,15 @@ node delegate.mjs stop <id>
 - Output per wait is capped (`--think-cap 2000`, `--text-cap 6000` chars) to protect Bionic's context; the
   app always has the full stream.
 - Needs the bridge running on this PC (port and token from ~\.harness-remote\config.json).
+
+## Watch it live on the PC (no polling needed)
+
+The bridge serves a live web UI at `http://127.0.0.1:8787`. Every session (vibe, pi, bionic) shows there with
+the full thinking, tool calls and replies, updating as they happen.
+
+- In Bionic desktop, open it in the in-app browser (`open_url_in_app_browser` with
+  `http://127.0.0.1:8787`). It appears as a tab next to the chat, so Kyle can watch Claude work directly
+  instead of waiting for relayed summaries.
+- `wait` then has ONE job: detect when the turn ends. Each `wait` blocks up to 100 s, so call it a few times
+  at most per turn, not in a tight loop. Do not spam waits to "watch" the run; the pane is the live view.
+- On the phone, the app already shows the same live stream.
