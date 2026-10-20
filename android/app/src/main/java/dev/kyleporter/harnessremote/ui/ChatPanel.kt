@@ -1,6 +1,5 @@
 package dev.kyleporter.harnessremote.ui
 
-import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -29,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -39,9 +37,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,11 +58,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.DownloadManager
+import dev.kyleporter.harnessremote.net.DownloadPhase
+import dev.kyleporter.harnessremote.net.DownloadState
 import dev.kyleporter.harnessremote.net.FileEntry
+import dev.kyleporter.harnessremote.net.downloadProgressText
 import dev.kyleporter.harnessremote.net.humanSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.io.File
 
 // Material icons that are only in material-icons-extended (not a dependency here), drawn from their paths.
 private fun pathIcon(name: String, path: String): ImageVector =
@@ -115,8 +116,9 @@ private fun iconFor(name: String): ImageVector = when (fileExtension(name)) {
 /**
  * The chat's side panel, sliding in from the right over the chat: the files in the chat's folder (a Bionic chat:
  * its project workspace) to download to the phone, and Delete chat at the bottom. It stays composed while hidden,
- * so the list and running downloads survive closing and reopening it. Snackbars show on [snackbar] (the chat's;
- * its own host is drawn here while the panel is open, above the scrim).
+ * so the list survives closing and reopening it. Downloads run in [DownloadManager], not here, so they keep going
+ * after the chat is left; the rows only show its state. Snackbars show on [snackbar] (the chat's; its own host is
+ * drawn here while the panel is open, above the scrim).
  */
 @Composable
 fun ChatSidePanel(
@@ -135,8 +137,7 @@ fun ChatSidePanel(
     var loading by remember(sessionId) { mutableStateOf(false) }
     var loadError by remember(sessionId) { mutableStateOf<String?>(null) }
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
-    val downloading = remember(sessionId) { mutableStateMapOf<String, Boolean>() }
-    var installAsk by remember { mutableStateOf<Pair<String, Uri>?>(null) }
+    val downloads by DownloadManager.states.collectAsState()
     val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
     val slide = remember { Animatable(0f) }
     var shown by remember { mutableStateOf(false) }
@@ -173,44 +174,11 @@ fun ChatSidePanel(
             scope.launch { snackbar.showSnackbar("Over 256 MB; open it on the PC") }
             return
         }
-        if (downloading[f.path] == true) return
-        storageGate {
-            downloading[f.path] = true
-            scope.launch {
-                val tmp = File(context.cacheDir, "artifacts/${f.name.replace('/', '_').replace('\\', '_')}")
-                try {
-                    client.downloadFile(f.path, tmp)
-                    val uri = saveToDownloads(context, f.name, tmp, mimeForName(f.name))
-                    launch { snackbar.showSnackbar("Saved to Downloads: ${f.name}") }
-                    if (fileExtension(f.name) == "apk") installAsk = f.name to uri
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    launch { snackbar.showSnackbar("Could not save ${f.name}: ${e.message ?: "download failed"}", withDismissAction = true) }
-                } finally {
-                    tmp.delete()
-                    downloading.remove(f.path)
-                }
-            }
-        }
-    }
-
-    installAsk?.let { (name, uri) ->
-        AlertDialog(
-            onDismissRequest = { installAsk = null },
-            containerColor = Surface,
-            title = { Text("Install $name?") },
-            text = { Text("It is saved in Downloads. Android asks once to allow installs from Harness Remote.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    installAsk = null
-                    runCatching { installApk(context, uri) }.onFailure {
-                        scope.launch { snackbar.showSnackbar("Could not open the installer: ${it.message}") }
-                    }
-                }) { Text("Install", color = Red) }
-            },
-            dismissButton = { TextButton(onClick = { installAsk = null }) { Text("Later") } },
-        )
+        // Running or already saved: nothing to do (a failed one is retried).
+        val st = downloads[f.path]
+        if (st != null && (st.active || st.phase == DownloadPhase.Done)) return
+        // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
+        storageGate { DownloadManager.start(context, client, f.name, f.path) }
     }
 
     if (!shown && !visible) return
@@ -256,7 +224,7 @@ fun ChatSidePanel(
                     files.isEmpty() -> Text("No files yet in this folder.", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     else -> LazyColumn(Modifier.fillMaxSize()) {
                         items(files, key = { it.path }) { f ->
-                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt, busy = downloading[f.path] == true) { download(f) }
+                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt, state = downloads[f.path]) { download(f) }
                         }
                     }
                 }
@@ -274,14 +242,21 @@ fun ChatSidePanel(
 }
 
 @Composable
-private fun ArtifactRow(f: FileEntry, isNew: Boolean, busy: Boolean, onClick: () -> Unit) {
+private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onClick: () -> Unit) {
+    val busy = state?.active == true
+    val saved = state?.phase == DownloadPhase.Done
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !busy, onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clickable(enabled = !busy && !saved, onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-            if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Red, strokeWidth = 2.dp)
+            val pct = state?.percent ?: -1
+            if (busy && state?.phase == DownloadPhase.Downloading && pct >= 0) {
+                CircularProgressIndicator(
+                    progress = { pct / 100f }, modifier = Modifier.size(20.dp), color = Red, strokeWidth = 2.dp, trackColor = SurfaceHigh,
+                )
+            } else if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Red, strokeWidth = 2.dp)
             else Icon(iconFor(f.name), null, tint = if (f.over) Gray.copy(alpha = 0.5f) else Gray, modifier = Modifier.size(22.dp))
         }
         Column(Modifier.weight(1f)) {
@@ -297,13 +272,31 @@ private fun ArtifactRow(f: FileEntry, isNew: Boolean, busy: Boolean, onClick: ()
                         modifier = Modifier.background(Red, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 1.dp),
                     )
                 }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (f.rel != f.name) {
-                    Text(f.rel, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    Text("  \u00b7  ", color = Gray, fontSize = 11.sp)
+                if (saved) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Saved", color = Black, fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.background(Green, RoundedCornerShape(4.dp)).padding(horizontal = 4.dp, vertical = 1.dp),
+                    )
                 }
-                Text(humanSize(f.size) + if (f.over) " \u00b7 over 256 MB" else "", color = Gray, fontSize = 11.sp, maxLines = 1)
+            }
+            when (state?.phase) {
+                DownloadPhase.Downloading -> Text(
+                    (if (state.percent >= 0) "${state.percent}%  \u00b7  " else "") + downloadProgressText(state.received, state.total),
+                    color = Gray, fontSize = 11.sp, maxLines = 1,
+                )
+                DownloadPhase.Saving -> Text("Saving...", color = Gray, fontSize = 11.sp, maxLines = 1)
+                DownloadPhase.Failed -> Text(
+                    (state.error ?: "Download failed") + "  \u00b7  tap to retry", color = Red, fontSize = 11.sp, maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                else -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (f.rel != f.name) {
+                        Text(f.rel, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                        Text("  \u00b7  ", color = Gray, fontSize = 11.sp)
+                    }
+                    Text(humanSize(f.size) + if (f.over) " \u00b7 over 256 MB" else "", color = Gray, fontSize = 11.sp, maxLines = 1)
+                }
             }
         }
     }

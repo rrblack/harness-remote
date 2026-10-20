@@ -47,8 +47,8 @@ sealed interface ConnState {
     data object Closed : ConnState
 }
 
-/** [context] (the application) is used to read picked files for chunked uploads. */
-class BridgeClient(val server: Server, private val http: OkHttpClient, private val context: Context? = null) {
+/** [context] (the application) is used to read picked files for chunked uploads. [http] is shared with [DownloadManager]. */
+class BridgeClient(val server: Server, internal val http: OkHttpClient, private val context: Context? = null) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
     private val rid = AtomicInteger()

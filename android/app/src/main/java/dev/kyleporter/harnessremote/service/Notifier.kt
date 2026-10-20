@@ -19,6 +19,7 @@ import dev.kyleporter.harnessremote.net.plainText
 
 const val CHANNEL_CONNECTION = "connection"
 const val CHANNEL_AGENT = "agent"
+const val CHANNEL_DOWNLOADS = "downloads"
 const val EXTRA_SESSION = "session"
 
 fun ensureChannels(context: Context) {
@@ -31,6 +32,11 @@ fun ensureChannels(context: Context) {
     nm.createNotificationChannel(
         NotificationChannel(CHANNEL_AGENT, "Agent activity", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "A turn finished or a harness is waiting for your input"
+        }
+    )
+    nm.createNotificationChannel(
+        NotificationChannel(CHANNEL_DOWNLOADS, "Downloads", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "Progress and results of files saved from your computer to the phone"
         }
     )
 }
