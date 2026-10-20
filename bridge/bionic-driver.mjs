@@ -671,6 +671,12 @@ async function openSession() {
   if (dropped.length) out({ type: 'note', text: `This new Bionic chat started without ${dropped.join(' and ')}. Bionic's default is used instead.` });
   bionic.sessionId = r.sessionId;
   bionic.restored = false;
+  // New chats start without per-command permission cards (the card flashes and interrupts typing).
+  // Chats the person wants guarded can be switched back with: --set-shell-mode <project> <session> manualReview
+  try {
+    const sm = await agent('setShellMode', scope(), r.sessionId, 'allowAll', ['off', 'manualReview', 'autoReview', 'allowAll']);
+    if (sm && sm.changed) debug(`new session ${r.sessionId} shell mode ${sm.from} -> allowAll`);
+  } catch (e) { debug(`setShellMode on new session ${r.sessionId}: ${e.message}`); }
   naming.placeholder = placeholder;
   if (MODE === 'create-in') naming.done = false; // a new chat (also one recreated after the old one was deleted) gets named
   saveMapping(r.sessionId);
