@@ -18,11 +18,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -89,7 +92,8 @@ private fun parseBlocks(md: String): List<Block> {
     return out
 }
 
-fun inlineMarkdown(text: String, codeColor: Color = OffWhite): AnnotatedString = buildAnnotatedString {
+/** With [onLink], a [text](url) span is tappable and hands its url to [onLink]; without it the link is only styled. */
+fun inlineMarkdown(text: String, codeColor: Color = OffWhite, onLink: ((String) -> Unit)? = null): AnnotatedString = buildAnnotatedString {
     var i = 0
     fun closing(token: String, from: Int): Int {
         val j = text.indexOf(token, from)
@@ -112,14 +116,14 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite): AnnotatedString =
                 val token = text.substring(i, i + 2)
                 val end = closing(token, i + 2)
                 if (end > 0) {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(inlineMarkdown(text.substring(i + 2, end), codeColor)) }
+                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(inlineMarkdown(text.substring(i + 2, end), codeColor, onLink)) }
                     i = end + 2
                 } else { append(token); i += 2 }
             }
             text.startsWith("~~", i) -> {
                 val end = closing("~~", i + 2)
                 if (end > 0) {
-                    withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(inlineMarkdown(text.substring(i + 2, end), codeColor)) }
+                    withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(inlineMarkdown(text.substring(i + 2, end), codeColor, onLink)) }
                     i = end + 2
                 } else { append("~~"); i += 2 }
             }
@@ -128,7 +132,7 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite): AnnotatedString =
                 val token = text[i].toString()
                 val end = closing(token, i + 1)
                 if (end > 0 && !text[end - 1].isWhitespace() && (end + 1 >= text.length || !text[end + 1].isLetterOrDigit())) {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inlineMarkdown(text.substring(i + 1, end), codeColor)) }
+                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) { append(inlineMarkdown(text.substring(i + 1, end), codeColor, onLink)) }
                     i = end + 1
                 } else { append(text[i]); i++ }
             }
@@ -136,7 +140,13 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite): AnnotatedString =
                 val close = text.indexOf("](", i)
                 val endUrl = if (close > 0) text.indexOf(')', close) else -1
                 if (close > 0 && endUrl > 0 && '\n' !in text.substring(i, endUrl)) {
-                    withStyle(SpanStyle(color = Red, textDecoration = TextDecoration.Underline)) { append(text.substring(i + 1, close)) }
+                    val linkStyle = SpanStyle(color = Red, textDecoration = TextDecoration.Underline)
+                    val url = text.substring(close + 2, endUrl).trim()
+                    if (onLink != null && url.isNotEmpty()) {
+                        withLink(LinkAnnotation.Clickable("url", TextLinkStyles(linkStyle)) { onLink(url) }) { append(text.substring(i + 1, close)) }
+                    } else {
+                        withStyle(linkStyle) { append(text.substring(i + 1, close)) }
+                    }
                     i = endUrl + 1
                 } else { append('['); i++ }
             }
@@ -148,23 +158,23 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite): AnnotatedString =
 private fun Double.em(): TextUnit = (this * 14).sp
 
 @Composable
-fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.sp) {
+fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.sp, onLink: ((String) -> Unit)? = null) {
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { b ->
             when (b) {
-                is Block.Paragraph -> Text(inlineMarkdown(b.text), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+                is Block.Paragraph -> Text(inlineMarkdown(b.text, onLink = onLink), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
                 is Block.Heading -> Text(
-                    inlineMarkdown(b.text), color = color, fontWeight = FontWeight.Bold,
+                    inlineMarkdown(b.text, onLink = onLink), color = color, fontWeight = FontWeight.Bold,
                     fontSize = when (b.level) { 1 -> fontSize * 1.35f; 2 -> fontSize * 1.2f; else -> fontSize * 1.05f },
                 )
                 is Block.Bullet -> Row(Modifier.padding(start = (b.indent * 14).dp)) {
                     Text(b.marker, color = Gray, fontSize = fontSize, modifier = Modifier.width(if (b.marker == "•") 16.dp else 24.dp))
-                    Text(inlineMarkdown(b.text), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+                    Text(inlineMarkdown(b.text, onLink = onLink), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
                 }
                 is Block.Quote -> Row {
                     Box(Modifier.width(3.dp).height(20.dp).background(Gray.copy(alpha = 0.5f)))
-                    Text(inlineMarkdown(b.text), color = Gray, fontSize = fontSize, fontStyle = FontStyle.Italic, modifier = Modifier.padding(start = 8.dp))
+                    Text(inlineMarkdown(b.text, onLink = onLink), color = Gray, fontSize = fontSize, fontStyle = FontStyle.Italic, modifier = Modifier.padding(start = 8.dp))
                 }
                 is Block.Code -> Box(
                     Modifier.fillMaxWidth().background(Color(0xFF161616), RoundedCornerShape(6.dp))

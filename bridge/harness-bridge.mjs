@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.17';
+const VERSION = '1.5.18';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2717,6 +2717,7 @@ async function handle(c, raw) {
         if (title !== s.title) { s.title = title; broadcastSessions(); scheduleSave(); markTranscript(s); } // a driver re-sends the name it already gave
         return reply({ t: 'ok' });
       }
+      case 'files': return reply({ t: 'files', ...listSessionFiles(need(msg.id)) });
       case 'delete': deleteSession(need(msg.id)); return reply({ t: 'ok' });
       case 'ping': return reply({ t: 'pong' });
       default: throw new Error(`Unknown message type: ${msg.t}`);
@@ -2797,6 +2798,51 @@ function fileScopeDirs() {
     if (safeIsDir(r)) dirs.push(r);
   }
   return dirs;
+}
+
+// WS 'files': the files in a session's folder, for the phone's Artifacts panel. A Bionic chat lists its
+// project workspace (the folder Bionic's agent works in); any other session lists its own folder. Newest
+// first, capped in count and depth so a big tree stays cheap. Same limits as GET /file: never a drive root
+// or the user folder (a Bionic chat whose project folder is missing falls back to home).
+const FILES_SKIP_DIRS = new Set(['.git', '.gradle', '.kotlin', '.idea', 'node_modules', '__pycache__', '.venv', 'venv']);
+const FILES_MAX = 500;
+const FILES_DEPTH = 6;
+const FILE_DOWNLOAD_MAX = 256 * 1024 * 1024; // keep in step with the GET /file cap
+function listSessionFiles(s) {
+  let root = null;
+  if (s.harness === 'bionic' && s.bionicProject) {
+    try { const r = realpath(path.join(BIONIC_PROJECTS_DIR, String(s.bionicProject), 'workspace')); if (safeIsDir(r)) root = r; } catch {}
+  }
+  if (!root) {
+    try { root = realpath(s.cwd); } catch {}
+  }
+  if (!root || !safeIsDir(root)) throw new Error('This chat has no folder on the computer');
+  let home = '';
+  try { home = realpath(os.homedir()); } catch {}
+  if (samePath(root) === samePath(path.parse(root).root) || (home && (samePath(root) === samePath(home) || isUnder(home, root)))) {
+    throw new Error('This chat works in a drive root or your user folder, so its files are not listed');
+  }
+  const files = [];
+  const walk = (dir, depth) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (files.length >= FILES_MAX) return;
+      if (e.name.startsWith('.')) continue; // also covers .git, .gradle, .kotlin, .idea, .venv
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (depth < FILES_DEPTH && !FILES_SKIP_DIRS.has(e.name)) walk(full, depth + 1);
+        continue;
+      }
+      if (!e.isFile()) continue; // links are skipped: no loops, no escapes
+      let st;
+      try { st = fs.statSync(full); } catch { continue; }
+      files.push({ name: e.name, path: full, rel: path.relative(root, full).split(path.sep).join('/'), size: st.size, mtime: Math.round(st.mtimeMs), over: st.size > FILE_DOWNLOAD_MAX });
+    }
+  };
+  walk(root, 1);
+  files.sort((a, b) => b.mtime - a.mtime);
+  return { root, files };
 }
 
 async function routeRequest(req, res) {
@@ -2891,7 +2937,7 @@ async function routeRequest(req, res) {
     if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
     if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
     const ext = path.extname(real).toLowerCase();
-    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip' };
+    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive' };
     // Header values must be Latin-1 (Node throws ERR_INVALID_CHAR otherwise), so filename= is plain ASCII
     // and filename* (RFC 6266 / 5987) carries the real UTF-8 name for clients that read it.
     const name = path.basename(real);

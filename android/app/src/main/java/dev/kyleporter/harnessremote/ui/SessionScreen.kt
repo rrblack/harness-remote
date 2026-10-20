@@ -87,7 +87,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -340,6 +340,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
+    var viewFile by remember { mutableStateOf<String?>(null) } // a text file from the computer open in the viewer
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
@@ -434,6 +436,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
+    // Links in replies: web links open in the browser, links to text files on the computer in the in-app viewer.
+    fun openLink(url: String) {
+        val u = url.trim()
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            if (!openInBrowser(context, u)) error = "No app on this phone can open that link"
+            return
+        }
+        val path = localPathOf(u, session?.cwd) ?: return
+        if (fileExtension(path) in VIEWABLE_TEXT_EXTS) viewFile = path
+        else scope.launch { snackbar.showSnackbar("Only text files can be opened here") }
+    }
+
     val activity = when (val last = items.lastOrNull()) {
         is Item.Tool -> if (last.result == null) "Running ${toolLabel(last.name)}" else null
         is Item.Thinking -> "Thinking"
@@ -493,7 +507,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     if (interactive && session?.state == "exited") {
                         IconButton(onClick = { act { client.restart(id) } }) { Icon(Icons.Filled.Refresh, "Restart") }
                     }
-                    IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Filled.Delete, "Delete", tint = Gray) }
+                    IconButton(onClick = { sidePanel = true }) { Icon(Icons.Filled.Menu, "Chat options", tint = Gray) }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
             )
@@ -515,6 +529,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         thinkingLive = busy && item === items.lastOrNull(),
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         onPhoto = { thumb, photo -> zoomPhoto = ZoomTarget(thumb, photo) },
+                        onLink = { openLink(it) },
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
@@ -539,7 +554,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
             // row that pushes the message box around.
-            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
+            // While the side panel is open its own host shows them, above its scrim.
+            if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
             if (!follow) {
                 SmallFloatingActionButton(
                     onClick = { follow = true },
@@ -745,6 +761,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         )
     }
 
+    ChatSidePanel(
+        visible = sidePanel,
+        client = client,
+        sessionId = id,
+        createdAt = session?.createdAt ?: 0L,
+        snackbar = snackbar,
+        onClose = { sidePanel = false },
+        onDelete = { sidePanel = false; confirmDelete = true },
+    )
+
+    viewFile?.let { p -> FileViewerDialog(client, p) { viewFile = null } }
+
     zoomPhoto?.let { z ->
         // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
         val load = z.photo?.let { name -> suspend { client.downloadPhoto(id, name, context.cacheDir) } }
@@ -835,7 +863,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (thumb: String, photo: String?) -> Unit = { _, _ -> }) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (thumb: String, photo: String?) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -865,7 +893,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         }
         is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
-            SelectionContainer { MarkdownText(item.text) }
+            SelectionContainer { MarkdownText(item.text, onLink = onLink) }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive)
         is Item.Tool -> ToolBlock(item, progress)
