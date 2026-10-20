@@ -44,8 +44,9 @@
 // repeat them), BIONIC_HEALTH_MS (how often the live stream is checked, default 30000).
 //
 // Naming (--create-in): the chat is created without a name so Bionic names it from the first message, like
-// its desktop UI. Once the name exists the driver prints {"type":"session_name","name"} and also sets the bridge
-// session title over the bridge WebSocket (rename), only while that title is still the default.
+// its desktop UI. Naming (--attach and --create-in): the driver also follows the chat's name for its whole life
+// (a rename in the Bionic app). Whenever the name changes it prints {"type":"session_name","name","project",
+// "sessionId"} and also sets the bridge session title over the bridge WebSocket (rename), for older bridges.
 
 import fs from 'node:fs';
 import net from 'node:net';
@@ -71,7 +72,6 @@ const CWD = path.resolve(MODE === 'folder' ? (ARGS[0] || process.cwd()) : proces
 const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : null;
 const PLACEHOLDER_NAME = 'New chat'; // only if a Bionic build requires a name at creation
 const LEGACY_NAME = 'Harness Remote chat'; // what older drivers pinned
-const DEFAULT_BRIDGE_TITLE = 'New Bionic chat'; // the bridge's title for a create-in session nobody named
 const HISTORY_CAP = 600;
 const ID = `d${process.pid.toString(36)}${Date.now().toString(36)}`; // unique per driver lifetime
 const BINDING = `__hrBionicEmit_${ID}`;
@@ -555,6 +555,7 @@ async function doAttach() {
     pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
     clearInterval(healthTimer);
     healthTimer = setInterval(() => { checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
+    startNameWatch();
     return true;
   } catch (e) {
     const msg = e.message || String(e);
@@ -673,6 +674,7 @@ async function openSession() {
   bionic.sessionId = r.sessionId;
   bionic.restored = false;
   naming.placeholder = placeholder;
+  if (MODE === 'create-in') naming.done = false; // a new chat (also one recreated after the old one was deleted) gets named
   saveMapping(r.sessionId);
   debug(`created Bionic session ${r.sessionId} (${r.resolvedProgramId})`);
 }
@@ -895,10 +897,13 @@ function endTool(uid, isError, text) {
     result: { content: [{ type: 'text', text: String(text ?? '') }] } });
 }
 
-// ---------------------------------------------------------------- chat name (--create-in)
+// ---------------------------------------------------------------- chat name (--attach and --create-in)
 
-// Bionic names an unnamed chat after its first turn, sometimes seconds after the run ends: poll for a while.
-const naming = { done: MODE !== 'create-in', placeholder: false, timer: null, until: 0 };
+// Bionic names an unnamed chat after its first turn, sometimes seconds after the run ends: poll for a while
+// (create-in). On top of that, a slow watcher follows the chat's name for the driver's whole life in both
+// attach and create-in modes, so a rename done in the Bionic app reaches the phone.
+const NAME_WATCH_MS = 12000;
+const naming = { done: MODE !== 'create-in', placeholder: false, timer: null, until: 0, watch: null, lastPushed: null, inflight: null };
 function scheduleNameCheck() {
   if (naming.done || !bionic.sessionId || shuttingDown) return;
   naming.until = Date.now() + 120000;
@@ -909,28 +914,53 @@ function scheduleNameCheck() {
 async function checkName() {
   naming.timer = null;
   if (naming.done || !bionic.sessionId || shuttingDown) return;
+  const got = await syncName();
+  if (!got && !naming.done && Date.now() < naming.until) naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 3000);
+}
+
+// The continuous watcher: only for a live driver bound to a chat (never --guard, one-shots or folder mode).
+function startNameWatch() {
+  if (MODE !== 'attach' && MODE !== 'create-in') return;
+  clearInterval(naming.watch);
+  naming.watch = setInterval(() => { syncName().catch((e) => debug(`name watch: ${e.message}`)); }, NAME_WATCH_MS);
+  setTimeout(() => { syncName().catch((e) => debug(`name watch: ${e.message}`)); }, 2000); // the first look comes soon
+}
+
+// Reads the chat's current name and, when it changed since the last push, tells the bridge. One at a time.
+// Returns true once the chat has a usable name (or is a legacy chat to leave alone).
+function syncName() {
+  if (naming.inflight) return naming.inflight;
+  naming.inflight = syncNameNow().finally(() => { naming.inflight = null; });
+  return naming.inflight;
+}
+
+async function syncNameNow() {
+  if (!bionic.sessionId || shuttingDown || !attached) return false;
+  const sessionId = bionic.sessionId;
   let n = null;
-  try { if (attached) n = await agent('sessionName', scope(), bionic.sessionId); } catch (e) { debug(`session name: ${e.message}`); }
-  if (n) {
-    const pinned = n.user || n.name;
-    if (pinned === LEGACY_NAME) { naming.done = true; return; } // an older driver's chat: leave it alone
-    let name = n.user || (n.name && n.name !== PLACEHOLDER_NAME ? n.name : '') || n.suggested;
-    name = String(name || '').trim();
-    if (name) {
-      naming.done = true;
-      if (naming.placeholder && !n.user && n.name === PLACEHOLDER_NAME) {
-        try { await agent('rpc', 'renameSession', { ...scope(), sessionId: bionic.sessionId, sessionName: name }); } catch (e) { debug(`rename: ${e.message}`); }
-      }
-      out({ type: 'session_name', name });
-      await setBridgeTitle(name).catch((e) => debug(`bridge title: ${e.message}`));
-      return;
+  try { n = await agent('sessionName', scope(), sessionId); } catch (e) { debug(`session name: ${e.message}`); }
+  if (!n || shuttingDown || sessionId !== bionic.sessionId) return false;
+  const pinned = n.user || n.name;
+  if (pinned === LEGACY_NAME) { naming.done = true; return true; } // an older driver's chat: leave it alone
+  let name = n.user || (n.name && n.name !== PLACEHOLDER_NAME ? n.name : '') || n.suggested;
+  name = String(name || '').trim();
+  if (!name) return false;
+  if (!naming.done) {
+    naming.done = true;
+    if (naming.placeholder && !n.user && n.name === PLACEHOLDER_NAME) {
+      try { await agent('rpc', 'renameSession', { ...scope(), sessionId, sessionName: name }); } catch (e) { debug(`rename: ${e.message}`); }
     }
   }
-  if (Date.now() < naming.until) naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 3000);
+  const key = `${sessionId}\n${name}`;
+  if (key === naming.lastPushed) return true;
+  naming.lastPushed = key;
+  out({ type: 'session_name', name, project, sessionId });
+  await setBridgeTitle(name).catch((e) => debug(`bridge title: ${e.message}`));
+  return true;
 }
 
 // Sets this bridge session's title through the bridge's own WebSocket (rename), so it also works with a bridge
-// that predates the session_name record. Skipped once the title is no longer the default (renamed by hand).
+// that predates the session_name record. A no-op when the title already matches.
 async function setBridgeTitle(name) {
   const ctl = process.env.HARNESS_REMOTE_CONTROL;
   const id = ctl && (/^control-(.+)\.json$/.exec(path.basename(ctl)) || [])[1];
@@ -948,8 +978,9 @@ async function setBridgeTitle(name) {
       try { o = JSON.parse(String(ev.data)); } catch { return; }
       if (o.t === 'hello' && !o.rid) ws.send(JSON.stringify({ t: 'list', rid: 'hrname1' }));
       else if (o.rid === 'hrname1') {
+        // A newer bridge lists one session per Bionic chat, so this one may be missing from the list: rename anyway.
         const s = (o.sessions || []).find((x) => x && x.id === id);
-        if (!s || s.title !== DEFAULT_BRIDGE_TITLE) return done();
+        if (s && s.title === name.slice(0, 120)) return done();
         ws.send(JSON.stringify({ t: 'rename', id, title: name.slice(0, 120), rid: 'hrname2' }));
       } else if (o.rid === 'hrname2') done(o.t === 'error' ? new Error(o.error || 'rename failed') : null);
     };
@@ -2951,6 +2982,7 @@ async function shutdown(code = 0) {
   clearInterval(pingTimer);
   clearInterval(healthTimer);
   clearTimeout(naming.timer);
+  clearInterval(naming.watch);
   saveSeen();
   if (run.active && run.interrupting) settle(true);
   try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}

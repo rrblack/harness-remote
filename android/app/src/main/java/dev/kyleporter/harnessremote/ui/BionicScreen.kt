@@ -18,8 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -59,13 +57,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -256,7 +249,8 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
     renameChat?.let { (p, chat) ->
         key(chat.id) {
             RenameChatDialog(
-                chat = chat,
+                current = chat.name,
+                failText = "Bionic could not rename the chat",
                 onRename = { name -> client.bionicRenameChat(p.id, chat.id, name) },
                 onDone = { name -> renameChat = null; say("Renamed to \u201c$name\u201d"); refresh() },
                 onDismiss = { renameChat = null },
@@ -327,62 +321,6 @@ private fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onD
 /** "project · model · effort", as Bionic reports them for this chat. */
 private fun chatSubtitle(p: BionicProject, chat: BionicChat): String =
     listOf(p.name, chat.model.ifBlank { "default model" }, "effort ${chat.effort.ifBlank { "default" }}").joinToString(" · ")
-
-/**
- * Stays open while Bionic renames the chat (spinner on the button); a failure is shown inline so the
- * user can fix the name and retry. The keyboard's Done submits.
- */
-@Composable
-private fun RenameChatDialog(chat: BionicChat, onRename: suspend (String) -> Unit, onDone: (String) -> Unit, onDismiss: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var name by remember { mutableStateOf(TextFieldValue(chat.name, TextRange(0, chat.name.length))) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val focus = remember { FocusRequester() }
-
-    fun submit() {
-        val n = name.text.trim()
-        if (busy || n.isEmpty()) return
-        if (n == chat.name) { onDismiss(); return }
-        busy = true
-        error = null
-        scope.launch {
-            runCatching { onRename(n) }
-                .onSuccess { onDone(n) }
-                .onFailure { error = it.message ?: "Bionic could not rename the chat"; busy = false }
-        }
-    }
-
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
-
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        containerColor = Surface,
-        title = { Text("Rename chat") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = if (it.text.length > 120) it.copy(text = it.text.take(120)) else it; error = null },
-                    label = { Text("Name") },
-                    singleLine = true,
-                    enabled = !busy,
-                    isError = error != null,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                )
-                error?.let { Text(it, color = Red, fontSize = 13.sp) }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = !busy && name.text.isNotBlank(), onClick = { submit() }) {
-                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Rename")
-            }
-        },
-        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
-    )
-}
 
 /**
  * Pick a destination, read what the move does, then confirm. Bionic gives a chat a new id when it moves

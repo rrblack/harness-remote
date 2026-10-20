@@ -1,9 +1,12 @@
 package dev.kyleporter.harnessremote.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,28 +15,39 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +58,7 @@ import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.Route
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.ConnState
+import dev.kyleporter.harnessremote.net.SessionSummary
 import dev.kyleporter.harnessremote.net.baseName
 import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
@@ -52,7 +67,7 @@ import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val conn by client.conn.collectAsState()
@@ -62,9 +77,26 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val harnessNames = hello?.harnesses?.associate { it.id to it.name }.orEmpty()
     val harnessById = hello?.harnesses?.associateBy { it.id }.orEmpty()
     val bionic = hello?.harnesses?.any { it.id == "bionic" && it.available } == true
+    val snackbar = remember { SnackbarHostState() }
+    var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
+    var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
+
+    fun say(text: String) {
+        scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
+    }
+
+    // Bionic chats renamed in the desktop app while nothing watched them: ask the bridge to pull the current
+    // names from Bionic, so the list is fresh on open. Fire and forget (an older bridge just says no). The bridge
+    // reuses a sync from the last minute unless forced (the Refresh button).
+    fun syncBionicNames(force: Boolean = false) {
+        if (!bionic || conn != ConnState.Connected) return
+        scope.launch { runCatching { client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", force) } } }
+    }
+    LaunchedEffect(conn, bionic) { syncBionicNames() }
 
     Scaffold(
         containerColor = Black,
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -78,7 +110,10 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 },
                 actions = {
                     IconButton(onClick = {
-                        if (conn == ConnState.Connected) scope.launch { runCatching { client.request("list") } } else client.reconnectNow()
+                        if (conn == ConnState.Connected) {
+                            scope.launch { runCatching { client.request("list") } }
+                            syncBionicNames(force = true)
+                        } else client.reconnectNow()
                     }) { Icon(Icons.Filled.Refresh, "Refresh") }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
@@ -125,7 +160,12 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 if (bionic) item(key = "bionic-hub") { BionicCard { hub.route.value = Route.Bionic } }
                 items(sessions, key = { it.id }) { s ->
                     Card(
-                        Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable { hub.route.value = Route.Session(s.id) },
+                        // Tap opens the chat; a long press (or the menu on the right) renames it.
+                        Modifier.fillMaxWidth().padding(bottom = 10.dp).combinedClickable(
+                            onClick = { hub.route.value = Route.Session(s.id) },
+                            onLongClick = { renameTarget = s },
+                            onLongClickLabel = "Rename",
+                        ),
                         colors = CardDefaults.cardColors(containerColor = Surface),
                     ) {
                         Column(Modifier.padding(14.dp)) {
@@ -136,6 +176,14 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 )
                                 Spacer(Modifier.width(8.dp))
                                 StateChip(s.state)
+                                Box {
+                                    IconButton(onClick = { menuFor = s.id }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                                    }
+                                    DropdownMenu(expanded = menuFor == s.id, onDismissRequest = { menuFor = null }) {
+                                        DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { menuFor = null; renameTarget = s })
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(4.dp))
                             Text(
@@ -163,6 +211,21 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     }
                 }
             }
+        }
+    }
+
+    // A Bionic chat is renamed in Bionic itself (the bridge then updates every copy of it); any other
+    // session only on the bridge.
+    renameTarget?.let { s ->
+        key(s.id) {
+            RenameChatDialog(
+                current = s.title,
+                failText = if (s.harness == "bionic") "Bionic could not rename the chat" else "Could not rename the chat",
+                onRename = { name -> if (s.harness == "bionic") client.bionicRename(s.id, name) else client.rename(s.id, name) },
+                onDone = { name -> renameTarget = null; say("Renamed to \u201c$name\u201d") },
+                onDismiss = { renameTarget = null },
+                onFailure = { msg -> renameTarget = null; say(msg) },
+            )
         }
     }
 }
