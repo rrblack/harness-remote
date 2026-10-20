@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.11';
+const VERSION = '1.5.12';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1101,7 +1101,8 @@ function piRecordHandler(s, p) {
     if (s.harness === 'bionic' && BIONIC_SYNC_RECORDS.has(o.type)) s.bionicSyncedAt = Date.now();
     switch (o.type) {
       case 'agent_start':
-        if (s.state !== 'waiting') setState(s, 'running');
+        // A new turn with no open question means any earlier question was settled elsewhere: stop "waiting".
+        if (s.state !== 'waiting' || !p.asks.size) setState(s, 'running');
         setActivity('waiting', waitingLabel());
         return;
       case 'turn_start':
@@ -1217,6 +1218,10 @@ function piRecordHandler(s, p) {
             setActivity('running', `Running ${p.lastTool || 'tool'}`);
           }
         }
+        return;
+      case 'ask_resolved': // bionic-driver: a question was answered outside the bridge (guard or Bionic app)
+        p.asks.delete(o.askId);
+        if (!p.asks.size && s.state === 'waiting') setState(s, 'running');
         return;
       case 'extension_error':
         pushEvent(s, { kind: 'err', text: `${p.harness && p.harness.id === 'bionic' ? 'Bionic' : 'Extension error'} (${o.event}): ${o.error}\n` });

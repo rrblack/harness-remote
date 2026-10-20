@@ -2621,6 +2621,12 @@ const doc = (text) => ({ type: 'doc', content: String(text).split('\n').map((lin
 const SHELL_LABELS = { off: 'Off (no shell commands)', manualReview: 'Ask me before each command', autoReview: 'Auto-review commands', allowAll: 'Allow all commands' };
 const PERMISSION_LABELS = { allowOnce: 'Allow once', allowSession: 'Allow for this session', deny: 'Deny' };
 
+// A phone question that was answered elsewhere (by the guard, or in the Bionic app): tell the bridge, so the
+// session stops showing "Waiting for your answer" while the run carries on.
+function askResolvedElsewhere(a) {
+  if (a && a.phone && a.askId) out({ type: 'ask_resolved', askId: a.askId });
+}
+
 function onElicitation(v) {
   if (!v) { // answered or withdrawn (possibly in the Bionic app)
     if (ask && ask.deferred) {
@@ -2628,10 +2634,12 @@ function onElicitation(v) {
       const req = ask.requestId, review = ask.deferReview;
       setTimeout(() => { const n = guardNoteFor(req); if (n && (review || n.startsWith('Blocked'))) out({ type: 'note', text: n }); }, 400);
     }
+    askResolvedElsewhere(ask);
     ask = null;
     return;
   }
   if (ask && ask.id === v.id) return;
+  askResolvedElsewhere(ask); // a new question replaced one still open on the phone
   ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description), cwd: questionCwd(v) };
   if (Array.isArray(v.details)) ask.desc = [ask.desc, ...v.details.map(say)].filter(Boolean).join('\n');
   nextStep();
