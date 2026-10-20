@@ -33,6 +33,12 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
+/** One file in a session's folder (WS "files"), for the Artifacts panel. [over]: above the bridge's 256 MB download cap. */
+data class FileEntry(val name: String, val path: String, val rel: String, val size: Long, val mtime: Long, val over: Boolean)
+
+/** A session's folder on the computer ([root]; a Bionic chat: its project workspace) and its files, newest first. */
+data class SessionFiles(val root: String, val files: List<FileEntry>)
+
 sealed interface ConnState {
     data object Connecting : ConnState
     data object Connected : ConnState
@@ -531,6 +537,43 @@ class BridgeClient(val server: Server, private val http: OkHttpClient, private v
             dest.parentFile?.mkdirs()
             body.byteStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
             dest
+        }
+    }
+
+    /** The files in session [id]'s folder on the computer (up to 500, newest first). */
+    suspend fun sessionFiles(id: String): SessionFiles {
+        val r = request("files", timeoutMs = 30_000) { put("id", id) }
+        val a = r.optJSONArray("files")
+        val files = (0 until (a?.length() ?: 0)).mapNotNull { a?.optJSONObject(it) }.map {
+            FileEntry(it.str("name"), it.str("path"), it.str("rel"), it.optLong("size"), it.optLong("mtime"), it.optBoolean("over"))
+        }
+        return SessionFiles(r.str("root"), files)
+    }
+
+    /** A text file from the computer over GET /file, as UTF-8. Past [maxBytes] it is cut off, with a note at the end. */
+    suspend fun fetchText(path: String, maxBytes: Int = 2_000_000): String = withContext(Dispatchers.IO) {
+        val url = server.baseUrl.trimEnd('/') + "/file?path=" + java.net.URLEncoder.encode(path, "UTF-8")
+        val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()?.ifBlank { null }
+                throw BridgeException(msg ?: "The bridge refused the file (HTTP ${res.code})")
+            }
+            val body = res.body ?: throw BridgeException("The bridge sent no data")
+            val buf = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            var cut = false
+            body.byteStream().use { input ->
+                while (true) {
+                    val n = input.read(chunk)
+                    if (n < 0) break
+                    val room = maxBytes - buf.size()
+                    if (n > room) { buf.write(chunk, 0, room); cut = true; break }
+                    buf.write(chunk, 0, n)
+                }
+            }
+            val text = String(buf.toByteArray(), Charsets.UTF_8)
+            if (cut) text + "\n\n\u2026 (cut off: only the first ${humanSize(maxBytes.toLong())} are shown; save the file to read all of it)" else text
         }
     }
 

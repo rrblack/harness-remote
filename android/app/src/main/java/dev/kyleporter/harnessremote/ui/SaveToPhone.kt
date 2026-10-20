@@ -1,0 +1,127 @@
+package dev.kyleporter.harnessremote.ui
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+const val APK_MIME = "application/vnd.android.package-archive"
+
+fun fileExtension(name: String): String = name.substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
+
+/**
+ * The MIME type a saved file is filed under. Taken from Android's own table where it knows the extension, so
+ * MediaStore does not append a second extension to the name; an APK is always the package type (the installer
+ * needs it), and anything unknown is plain bytes.
+ */
+fun mimeForName(name: String): String {
+    val ext = fileExtension(name)
+    if (ext == "apk") return APK_MIME
+    if (ext.isEmpty()) return "application/octet-stream"
+    return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+}
+
+/** Android 8 and 9 write to the shared Downloads folder directly, which needs the storage permission. */
+fun needsStoragePermission(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+
+/**
+ * Copies [sourceFile] into the phone's Downloads folder as [name] and returns a content Uri for it (usable for an
+ * install or open intent). Android 10+ goes through MediaStore (no permission needed; a clashing name gets " (1)");
+ * Android 8 and 9 write the file into the public Downloads folder (see [rememberStorageGate] for the permission).
+ */
+suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mime: String): Uri = withContext(Dispatchers.IO) {
+    val safeName = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().ifEmpty { "download" }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw java.io.IOException("Android would not create the file in Downloads")
+        try {
+            val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("Could not write to Downloads")
+            out.use { o -> sourceFile.inputStream().use { it.copyTo(o, 256 * 1024) } }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        uri
+    } else {
+        saveToDownloadsLegacy(context, safeName, sourceFile, mime)
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun saveToDownloadsLegacy(context: Context, name: String, sourceFile: File, mime: String): Uri {
+    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+    if (!dir.isDirectory && !dir.mkdirs()) throw java.io.IOException("The Downloads folder is not available")
+    val base = name.substringBeforeLast('.', name)
+    val ext = name.substringAfterLast('.', "").let { if (it.isEmpty() || it == name) "" else ".$it" }
+    var dest = File(dir, name)
+    var n = 1
+    while (dest.exists()) dest = File(dir, "$base ($n)$ext").also { n++ }
+    sourceFile.inputStream().use { input -> dest.outputStream().use { input.copyTo(it, 256 * 1024) } }
+    MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
+    return FileProvider.getUriForFile(context, "${context.packageName}.files", dest)
+}
+
+/** Hands a saved APK to Android's package installer (it asks to allow installs from this app the first time). */
+fun installApk(context: Context, uri: Uri) {
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, APK_MIME)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
+}
+
+/**
+ * Returns a runner for actions that write to Downloads: on Android 10+ the action runs at once; on Android 8 and 9
+ * the storage permission is asked for first (the action runs once granted, [onDenied] runs otherwise).
+ */
+@Composable
+fun rememberStorageGate(onDenied: () -> Unit): (() -> Unit) -> Unit {
+    val context = LocalContext.current
+    val denied by rememberUpdatedState(onDenied)
+    var waiting by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = waiting
+        waiting = null
+        if (granted) action?.invoke() else denied()
+    }
+    return remember(launcher) {
+        { action: () -> Unit ->
+            if (!needsStoragePermission(context)) action()
+            else {
+                waiting = action
+                launcher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+    }
+}
