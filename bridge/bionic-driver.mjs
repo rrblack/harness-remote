@@ -11,6 +11,8 @@
 //   node bionic-driver.mjs --rename <projectId> <sessionId> <name>   one-shot: rename a chat
 //   node bionic-driver.mjs --move <projectId> <sessionId> <destId>   one-shot: move a chat to another project
 //   node bionic-driver.mjs --side-chat <projectId> <sessionId> [entryId]  one-shot: branch a side chat
+//   node bionic-driver.mjs --set-shell-mode <projectId> <sessionId> <off|manualReview|autoReview|allowAll>
+//                                                                   one-shot: per-chat shell mode (allowAll = no permission card)
 //   node bionic-driver.mjs --parts <projectId> <sessionId>               one-shot: message roles + part types
 //   node bionic-driver.mjs --guard                                   background: same command policy for chats used
 //                                                                    in the Bionic window (see "--guard" below)
@@ -60,10 +62,10 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts', 'guard'];
+const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts', 'guard'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
-const ONE_SHOT = ['list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -3099,6 +3101,14 @@ async function oneShotWork() {
     if (!entryId) throw new Error('This chat has no completed assistant turn yet. Send a message first, or create the side chat in the Bionic app.');
     const r = await agent('rpc', 'createSideChat', { device, projectIdentifier, sessionId, chatEntryId: entryId });
     return { sideChat: { id: (r && r.sessionId) || '', parentSessionId: sessionId, entryId } };
+  }
+  if (MODE === 'set-shell-mode') {
+    const mode = String(extra || '').trim();
+    if (!projectIdentifier || !sessionId || !mode) throw new Error('Usage: --set-shell-mode <projectId> <sessionId> <off|manualReview|autoReview|allowAll>');
+    if (!['off', 'manualReview', 'autoReview', 'allowAll'].includes(mode)) throw new Error(`Unknown shell mode: ${mode}`);
+    // 'from' lists every mode so the switch applies whichever mode the chat is currently in.
+    const r = await agent('setShellMode', { device, projectIdentifier }, sessionId, mode, ['off', 'manualReview', 'autoReview', 'allowAll']);
+    return { shellMode: r || null };
   }
   throw new Error(`Unknown one-shot mode: ${MODE}`);
 }
