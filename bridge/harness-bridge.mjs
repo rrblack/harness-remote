@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.6';
+const VERSION = '1.5.7';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1111,9 +1111,15 @@ function piRecordHandler(s, p) {
       case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
       case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
-      case 'session_name': { // Bionic named a new chat: follow it unless the title was set by hand
+      case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
-        if (name && s.bionicMode === 'create-in' && s.title === 'New Bionic chat') { s.title = name; broadcastSessions(); scheduleSave(); markTranscript(s); }
+        if (!name) return;
+        if (s.harness !== 'bionic') return;
+        // A newer driver names the chat; an older one does not, so look it up from this session.
+        const b = typeof o.project === 'string' && o.project && typeof o.sessionId === 'string' && o.sessionId
+          ? { project: o.project, sessionId: o.sessionId } : resolveBionicSession(s);
+        if (b) applyBionicName(b.project, b.sessionId, name, [s]);
+        else if (s.title !== name) { s.title = name; broadcastSessions(); scheduleSave(); markTranscript(s); }
         return;
       }
       case 'agent_settled':
@@ -1533,17 +1539,99 @@ function bionicHarness() {
   return h;
 }
 
+// The drivers' bridge session -> Bionic chat map. Read often (the session list resolves every Bionic session),
+// so it is cached until the file changes. An unreadable file keeps the last good copy.
+let bionicMapCache = { key: '', at: 0, map: {} };
+function readBionicMap() {
+  const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+  try {
+    const st = fs.statSync(mapFile);
+    const key = `${st.mtimeMs}:${st.size}`;
+    if (key !== bionicMapCache.key || Date.now() - bionicMapCache.at > 5000) {
+      const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+      bionicMapCache = { key, at: Date.now(), map: map && typeof map === 'object' ? map : {} };
+    }
+    return bionicMapCache.map;
+  } catch (e) {
+    if (e.code === 'ENOENT') { bionicMapCache = { key: '', at: 0, map: {} }; return {}; }
+    return bionicMapCache.map;
+  }
+}
+
 // A bionic-create session gets its Bionic chat id from the driver's map (keyed by the control file);
 // a bionic-open (attach) session has it directly. Resolve either way.
 function resolveBionicSession(s) {
   if (s.bionicSession) return { project: s.bionicProject, sessionId: s.bionicSession };
-  try {
-    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
-    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
-    const v = map[`control-${s.id}.json`];
-    if (v && v.sessionId) return { project: v.project || s.bionicProject, sessionId: v.sessionId };
-  } catch {}
+  const v = readBionicMap()[`control-${s.id}.json`];
+  if (v && v.sessionId) return { project: v.project || s.bionicProject, sessionId: v.sessionId };
   return null;
+}
+
+// Every bridge session on one Bionic chat: opened from the hub (attach), created on the phone (create-in), or both.
+function bionicSessionsOnChat(project, sessionId) {
+  if (!project || !sessionId) return [];
+  return [...sessions.values()].filter((x) => {
+    if (x.harness !== 'bionic') return false;
+    const b = resolveBionicSession(x);
+    return !!b && b.project === project && b.sessionId === sessionId;
+  });
+}
+
+// Gives every bridge session on a Bionic chat (plus `extra`) the chat's current name. Only sessions whose
+// title differs are touched. Returns the sessions it changed. Legacy folder-mode sessions (no bionicMode, their
+// Bionic chat carries a pinned "Harness Remote" name) keep their own title.
+const bionicNamed = (x) => x.bionicMode === 'attach' || x.bionicMode === 'create-in';
+function applyBionicName(project, sessionId, name, extra = []) {
+  const title = String(name ?? '').trim().slice(0, 120);
+  if (!title) return [];
+  const onChat = bionicSessionsOnChat(project, sessionId).filter(bionicNamed);
+  for (const x of extra) if (x && !onChat.includes(x)) onChat.push(x);
+  const changed = onChat.filter((x) => x.title !== title);
+  for (const x of changed) { x.title = title; markTranscript(x); }
+  if (changed.length) { broadcastSessions(); scheduleSave(); }
+  return changed;
+}
+
+// What a --list shows for a chat nobody named yet (or one an older driver pinned): not a real name.
+const BIONIC_UNNAMED = new Set(['Untitled chat', 'New chat', 'Harness Remote chat']);
+
+// A --list carries every chat's current name: bring each bridge session whose chat is listed up to date.
+// This covers renames done in the Bionic app while no driver was attached to the chat.
+function applyBionicListNames(sessionsByProject) {
+  if (!sessionsByProject || typeof sessionsByProject !== 'object') return 0;
+  let changed = 0;
+  const seen = new Set();
+  for (const x of [...sessions.values()]) {
+    if (x.harness !== 'bionic' || !bionicNamed(x)) continue;
+    const b = resolveBionicSession(x);
+    if (!b || !b.project || !b.sessionId) continue;
+    const key = `${b.project}\n${b.sessionId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const chats = sessionsByProject[b.project];
+    const chat = Array.isArray(chats) ? chats.find((ch) => ch && ch.id === b.sessionId) : null;
+    const name = chat ? String(chat.name ?? '').trim() : '';
+    if (!name || BIONIC_UNNAMED.has(name)) continue;
+    changed += applyBionicName(b.project, b.sessionId, name).length;
+  }
+  return changed;
+}
+
+// One --list at a time for name syncs (the main list asks whenever it opens). Each one starts a driver that reads
+// every project's chats, so a recent sync is reused for a minute unless the user asked (`force`, Refresh).
+let bionicNameSync = null, bionicNameSyncAt = 0;
+function syncBionicNames(force = false) {
+  if (bionicNameSync) return bionicNameSync;
+  if (Date.now() - bionicNameSyncAt < (force ? 3000 : 60000)) return Promise.resolve(0);
+  if (![...sessions.values()].some((x) => x.harness === 'bionic')) return Promise.resolve(0);
+  bionicNameSync = (async () => {
+    const r = await bionicOneShot(['--list']);
+    if (!r.ok) throw new Error(r.error);
+    if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
+    bionicNameSyncAt = Date.now();
+    return applyBionicListNames(r.sessionsByProject);
+  })().finally(() => { bionicNameSync = null; });
+  return bionicNameSync;
 }
 
 // Rename / move / side-chat work either from an open bridge session (msg.id) or straight from the
@@ -1574,6 +1662,7 @@ function setBionicSessionInMap(sessionId, project, bionicId) {
     const tmp = `${mapFile}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
     fs.renameSync(tmp, mapFile);
+    bionicMapCache = { key: '', at: 0, map: {} }; // re-read on the next lookup
   } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
 }
 
@@ -1628,10 +1717,15 @@ function createBionicSession(c, msg, mode) {
   if (typeof project !== 'string' || !project.trim()) throw new Error('Missing Bionic project id');
   if (mode === 'attach' && (typeof msg.session !== 'string' || !msg.session.trim())) throw new Error('Missing Bionic chat id');
   if (mode === 'attach') {
-    // Already open on the bridge: reuse that session instead of a second copy with its own replay.
-    const open = [...sessions.values()].find((x) => x.bionicMode === 'attach' && x.bionicProject === project && x.bionicSession === msg.session);
+    // Already open on the bridge: reuse that session instead of a second copy with its own replay. That includes
+    // a chat created on the phone (create-in, found through the driver's map), not only one opened from the hub.
+    // A create-in session is only taken while its own project matches: its driver creates a new chat otherwise.
+    const open = bestBionicSession(bionicSessionsOnChat(project, msg.session)
+      .filter((x) => x.bionicMode === 'attach' || (x.bionicMode === 'create-in' && x.bionicProject === project)), `${project}\n${msg.session}`);
     if (open) {
       c.subs.add(open.id);
+      const title = String(msg.title || '').trim();
+      if (title && !BIONIC_UNNAMED.has(title)) applyBionicName(project, msg.session, title, [open]); // the hub's name is fresh
       if (!procs.get(open.id)) startProcess(open, h, null);
       return open;
     }
@@ -2362,8 +2456,50 @@ function broadcastSessions() {
   }, 50);
 }
 
+// Of several bridge sessions on one Bionic chat, the one to show: a busy one first, else the most recent.
+// Their drivers watch the same chat, so they change state and updatedAt together: once one is shown it stays
+// shown until another wins on state (busy over idle). Otherwise the entry would flip between ids, and the phone
+// (which notifies on a state change of the same id) would miss "done" and "needs you".
+const bionicLive = (x) => x.state === 'running' || x.state === 'waiting';
+const bionicShown = new Map(); // chat key -> id of the session last shown for it
+function bestBionicSession(list, key) {
+  let best = null;
+  for (const x of list) if (!best || (bionicLive(x) && !bionicLive(best)) || (bionicLive(x) === bionicLive(best) && x.updatedAt > best.updatedAt)) best = x;
+  if (key && best) {
+    const prev = list.find((x) => x.id === bionicShown.get(key));
+    if (prev && bionicLive(prev) === bionicLive(best)) best = prev;
+    bionicShown.set(key, best.id);
+  }
+  return best;
+}
+
+// One entry per Bionic chat: when several bridge sessions sit on the same chat (opened from the hub and created
+// on the phone), clients get only the best one, which names the others in `aliases`. All stay in the store,
+// so a client holding another one's id keeps working. Non-Bionic sessions always pass through.
 function sortedSummaries() {
-  return [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(summary);
+  const all = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  const chatOf = new Map();
+  const onChat = new Map();
+  for (const x of all) {
+    if (x.harness !== 'bionic') continue;
+    const b = resolveBionicSession(x);
+    if (!b || !b.project || !b.sessionId) continue;
+    const key = `${b.project}\n${b.sessionId}`;
+    chatOf.set(x, key);
+    if (!onChat.has(key)) onChat.set(key, []);
+    onChat.get(key).push(x);
+  }
+  const best = new Map([...onChat].map(([key, list]) => [key, bestBionicSession(list, key)]));
+  for (const key of [...bionicShown.keys()]) if (!onChat.has(key)) bionicShown.delete(key);
+  const out = [];
+  for (const x of all) {
+    const key = chatOf.get(x);
+    if (!key) { out.push(summary(x)); continue; }
+    if (best.get(key) !== x) continue;
+    const others = onChat.get(key).filter((y) => y !== x).map((y) => y.id);
+    out.push(others.length ? { ...summary(x), aliases: others } : summary(x));
+  }
+  return out;
 }
 
 function hello() {
@@ -2397,8 +2533,12 @@ async function handle(c, raw) {
         const r = await bionicOneShot(['--list']);
         if (!r.ok) throw new Error(r.error);
         if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
+        applyBionicListNames(r.sessionsByProject); // the list has every chat's current name
+        bionicNameSyncAt = Date.now();
         return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels });
       }
+      // Brings the titles of the bridge's Bionic sessions up to date with Bionic (the main list asks on connect).
+      case 'bionic-sync-names': return reply({ t: 'ok', changed: await syncBionicNames(!!msg.force) });
       case 'bionic-open': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
       case 'bionic-create': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'create-in')) });
       case 'bionic-new-project': {
@@ -2421,14 +2561,16 @@ async function handle(c, raw) {
         const t = bionicTarget(msg, need);
         const name = String(msg.name ?? '').trim();
         if (!name) throw new Error('The chat needs a name');
-        if (/\x00-\x1f/.test(name) || name.length > 120) throw new Error('The name is invalid or too long (120 characters max)');
+        if (/[\x00-\x1f]/.test(name) || name.length > 120) throw new Error('The name is invalid or too long (120 characters max)');
         const r = await bionicOneShot(['--rename', t.project, t.sessionId, name]);
         if (!r.ok) throw new Error(r.error);
+        // Every bridge session on this chat takes the new name, not only the one the rename came from.
+        applyBionicName(t.project, t.sessionId, name, t.s ? [t.s] : []);
         if (t.s) {
-          t.s.title = name;
           t.s.bionicSession = t.sessionId;
           pushEvent(t.s, { kind: 'status', text: `Renamed to "${name}" in Bionic` });
           broadcastSessions();
+          scheduleSave();
           return reply({ t: 'ok', session: summary(t.s) });
         }
         return reply({ t: 'ok' });
@@ -2560,7 +2702,12 @@ async function handle(c, raw) {
         if (!procs.get(s.id)) startProcess(s, h, null);
         return reply({ t: 'ok' });
       }
-      case 'rename': { const s = need(msg.id); s.title = String(msg.title || s.title).slice(0, 120); broadcastSessions(); scheduleSave(); markTranscript(s); return reply({ t: 'ok' }); }
+      case 'rename': {
+        const s = need(msg.id);
+        const title = String(msg.title || s.title).slice(0, 120);
+        if (title !== s.title) { s.title = title; broadcastSessions(); scheduleSave(); markTranscript(s); } // a driver re-sends the name it already gave
+        return reply({ t: 'ok' });
+      }
       case 'delete': deleteSession(need(msg.id)); return reply({ t: 'ok' });
       case 'ping': return reply({ t: 'pong' });
       default: throw new Error(`Unknown message type: ${msg.t}`);
@@ -3077,7 +3224,7 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
       setConn('Connected · ' + o.host + ' · bridge ' + o.version, 'var(--green)');
       setSessions(o.sessions);
       if (current) subscribe(current);
-      else { var want = decodeURIComponent((/[#&]s=([^&]+)/.exec(location.hash) || [])[1] || '') || store.get('hr-last'); if (want && sessions.some(function (s) { return s.id === want; })) select(want); }
+      else { var want = decodeURIComponent((/[#&]s=([^&]+)/.exec(location.hash) || [])[1] || '') || store.get('hr-last'); if (want && sessionOf(want)) select(want); }
     } else if (o.t === 'sessions') setSessions(o.sessions);
     else if (o.t === 'event') {
       var list = events[o.id]; if (!list) return;
@@ -3112,7 +3259,12 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 
   // ------------------------------------------------------------ sessions list
 
-  function sessionOf(id) { for (var i = 0; i < sessions.length; i++) if (sessions[i].id === id) return sessions[i]; return null; }
+  // The bridge lists one session per Bionic chat; another one on the same chat follows the listed one (aliases).
+  function sessionOf(id) {
+    for (var i = 0; i < sessions.length; i++) if (sessions[i].id === id) return sessions[i];
+    for (var j = 0; j < sessions.length; j++) if ((sessions[j].aliases || []).indexOf(id) >= 0) return sessions[j];
+    return null;
+  }
   function harnessOf(s) { if (!hello || !s) return null; for (var i = 0; i < hello.harnesses.length; i++) if (hello.harnesses[i].id === s.harness) return hello.harnesses[i]; return null; }
   function base(p) { return String(p || '').split(/[\\/]/).filter(Boolean).pop() || p; }
   function busy(s) { return s && (s.state === 'running' || s.state === 'waiting'); }

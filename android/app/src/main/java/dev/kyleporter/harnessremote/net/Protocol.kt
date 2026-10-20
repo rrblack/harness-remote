@@ -97,6 +97,8 @@ data class SessionSummary(
     val preview: String,
     val reply: String = "",
     val ask: String = "",
+    /** Other bridge sessions on the same Bionic chat, left out of the list (the bridge shows one per chat). */
+    val aliases: List<String> = emptyList(),
 ) {
     val busy get() = state == "running" || state == "waiting"
 }
@@ -303,6 +305,7 @@ fun parseSession(o: JSONObject) = SessionSummary(
     preview = o.str("preview"),
     reply = o.str("reply"),
     ask = o.str("ask"),
+    aliases = o.optJSONArray("aliases")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optString(i).ifBlank { null } } }.orEmpty(),
 )
 
 fun parseSessions(a: JSONArray?) = a.mapObjects(::parseSession)

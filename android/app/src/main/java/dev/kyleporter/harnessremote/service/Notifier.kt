@@ -45,7 +45,8 @@ class Notifier(private val context: Context) {
         if (old.isEmpty()) return
         val before = old.associateBy { it.id }
         for (s in new) {
-            val prev = before[s.id] ?: continue
+            // The bridge lists one session per Bionic chat and may switch which one: compare with the one it replaced.
+            val prev = before[s.id] ?: s.aliases.firstNotNullOfOrNull { before[it] } ?: continue
             if (prev.state == s.state || foreground) continue
             val (title, body) = when {
                 s.state == "waiting" -> waitingText(s)

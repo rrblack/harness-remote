@@ -326,7 +326,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val outboxError by client.outboxError.collectAsState()
     val uploadProgress by client.uploadProgress.collectAsState()
     val sent = remember { mutableStateMapOf<String, String>() }
-    val session = sessions.find { it.id == id }
+    // A second bridge session on a Bionic chat is left out of the list (one entry per chat); while it is open
+    // here, follow the listed one on the same chat (same title and state).
+    val session = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
     val harness = hello?.harnesses?.find { it.id == session?.harness }
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
