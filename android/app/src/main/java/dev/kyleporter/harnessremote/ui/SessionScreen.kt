@@ -418,7 +418,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         progress.values.sumOf { it.length }
     LaunchedEffect(lastIndex, growth, follow, imeBottom) {
         if (follow && lastIndex >= 0) {
-            listState.scrollToItem(lastIndex)
+            // Only re-anchor to the last item when the viewport is far from it. scrollToItem snaps to the
+            // TOP of that item, so doing it on every delta made a tall streaming bubble jump up and back down.
+            // Near the bottom, scrollBy alone clamps at the content end and keeps growing content pinned.
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            if (lastVisible < lastIndex - 2) listState.scrollToItem(lastIndex)
             listState.scrollBy(100_000f)
         }
     }
