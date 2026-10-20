@@ -942,6 +942,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
 }
 
 private const val TOOL_PREVIEW_LINES = 3
+private const val TOOL_PREVIEW_CHARS = 500
 private const val LIVE_LINES = 8
 
 @Composable
@@ -955,7 +956,10 @@ private fun ToolBlock(item: Item.Tool, progress: String?) {
         else -> Green
     }
     val lines = item.result?.trimEnd()?.lines().orEmpty()
-    val long = lines.size > TOOL_PREVIEW_LINES
+    val fullText = lines.joinToString("\n")
+    // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
+    // by line count AND by character count; tap to expand, tap again to collapse.
+    val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
     Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded }) {
         Row {
             Dot(dot, Modifier.padding(top = 6.dp))
@@ -980,8 +984,9 @@ private fun ToolBlock(item: Item.Tool, progress: String?) {
                 }
                 running -> "Running… no output yet"
                 lines.isEmpty() || lines.all { it.isBlank() } -> if (item.isError) "Failed" else "(no output)"
-                expanded || !long -> lines.joinToString("\n")
-                else -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
+                expanded || !long -> fullText
+                lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
+                else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
             }
             SelectionContainer {
                 Text(
