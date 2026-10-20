@@ -7,6 +7,8 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+rem Bring the Bionic guard up (hidden; no-op when it already runs).
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-guard-if-down.ps1"
 node "%~dp0harness-bridge.mjs" %*
 echo.
 echo The bridge has stopped.
