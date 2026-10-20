@@ -8,7 +8,10 @@ import android.net.Network
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.mutableStateListOf
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.FileAttachment
+import dev.kyleporter.harnessremote.net.Photo
 import dev.kyleporter.harnessremote.net.Server
 import dev.kyleporter.harnessremote.service.ConnectionService
 import dev.kyleporter.harnessremote.service.Notifier
@@ -51,6 +54,12 @@ class HarnessApp : Application() {
 }
 
 val Context.hub: Hub get() = (applicationContext as HarnessApp).hub
+
+/** Photos and files attached in a chat but not sent yet. The lists are Compose state, so the chat redraws on change. */
+class PendingAttachments {
+    val photos = mutableStateListOf<Photo>()
+    val files = mutableStateListOf<FileAttachment>()
+}
 
 class Hub(private val app: Application) {
     val http: OkHttpClient = OkHttpClient.Builder()
@@ -133,6 +142,14 @@ class Hub(private val app: Application) {
         val key = "draft:${client.value?.server?.id}:$sessionId"
         prefs.edit().apply { if (text.isBlank()) remove(key) else putString(key, text) }.apply()
     }
+
+    // Attachments not sent yet, per server + session like the draft text, so leaving a chat and coming back keeps
+    // them. Kept in memory, not in prefs: full-quality photos are megabytes of base64. They survive navigation and
+    // the app going to the background, but not Android closing the app.
+    private val pending = HashMap<String, PendingAttachments>()
+
+    fun pendingAttachments(sessionId: String): PendingAttachments =
+        pending.getOrPut("${client.value?.server?.id}:$sessionId") { PendingAttachments() }
 
     fun disconnect() {
         client.value?.close()

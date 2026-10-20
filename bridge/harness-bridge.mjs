@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.4';
+const VERSION = '1.5.5';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1925,7 +1925,17 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
   }
   const fileInfo = saved.length ? { files: saved.slice(0, MAX_FILES).map((f) => f.name), fileSizes: saved.slice(0, MAX_FILES).map((f) => f.size) } : {};
   if (saved.length) text = `${text}${text ? '\n\n' : ''}${saved.map((f) => `Attached file: ${f.path} (${f.name}, ${humanSize(f.size)}, ${f.mimeType})`).join('\n')}`;
-  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...fileInfo, ...extra });
+  // The full photos are kept on disk (the event only carries 200 px thumbs), so the app can fetch one over
+  // GET /photo when it is zoomed in the chat. Harnesses without native image input also read them from there.
+  let photoFiles = [];
+  if (images.length) {
+    try { photoFiles = saveUploads(s, images); } catch (e) {
+      if (h.mode !== 'rpc') throw e; // those harnesses need the files; rpc ones get the bytes directly
+      console.error(`Could not keep the photos sent to ${s.id}: ${e.message}`);
+    }
+  }
+  const photoInfo = photoFiles.length ? { photos: photoFiles.map((p) => path.basename(p)) } : {};
+  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...photoInfo, ...fileInfo, ...extra });
   if (h.mode === 'rpc') {
     const p = running || startProcess(s, h, null);
     if (!p) return;
@@ -1948,9 +1958,8 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     s.turns++;
     return;
   }
-  if (images.length) {
-    const files = saveUploads(s, images);
-    text = `${text}${text ? '\n\n' : ''}${files.map((f) => `Attached image: ${f}`).join('\n')}`;
+  if (photoFiles.length) {
+    text = `${text}${text ? '\n\n' : ''}${photoFiles.map((f) => `Attached image: ${f}`).join('\n')}`;
   }
   if (h.mode === 'interactive') {
     pushEvent(s, userEvent(interrupt && running ? { interrupt: true } : {}));
@@ -2102,6 +2111,8 @@ function deleteSession(s) {
   stopSession(s, 'SIGTERM');
   try { fs.unlinkSync(controlPath(s)); } catch {}
   removeTranscript(s);
+  // Photos and files sent in this session (kept for GET /photo and for the agent to read).
+  if (UPLOAD_ID_RE.test(s.id)) { try { fs.rmSync(path.join(UPLOADS_ROOT, s.id), { recursive: true, force: true }); } catch {} }
   sessions.delete(s.id);
   broadcastSessions();
   scheduleSave();
@@ -2678,6 +2689,28 @@ async function routeRequest(req, res) {
     // Big files from the phone, in chunks streamed to disk (see handleUpload). Token-checked like /file.
     if (req.method !== 'POST') { req.resume(); return json(res, 405, { error: 'Use POST' }); }
     return handleUpload(req, res, url);
+  }
+  if (req.method === 'GET' && url.pathname === '/photo') {
+    // The full-resolution photo sent with a chat message (user events name them under "photos"; the event itself
+    // only carries 200 px thumbs). Token-checked like /file; only names saveUploads() makes, in that session's folder.
+    const token = (req.headers.authorization || '').startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
+    if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
+    const sid = String(url.searchParams.get('session') || '');
+    const name = String(url.searchParams.get('name') || '');
+    const m = /^\d{1,16}-\d{1,2}\.(jpg|png|webp)$/.exec(name);
+    if (!UPLOAD_ID_RE.test(sid) || !sessions.has(sid) || !m) return json(res, 400, { error: 'Unknown session or bad photo name' });
+    const file = path.join(UPLOADS_ROOT, sid, name);
+    let st;
+    try { st = fs.statSync(file); } catch { return json(res, 404, { error: 'That photo is no longer on the computer' }); }
+    if (!st.isFile()) return json(res, 404, { error: 'That photo is no longer on the computer' });
+    res.writeHead(200, {
+      'content-type': m[1] === 'png' ? 'image/png' : m[1] === 'webp' ? 'image/webp' : 'image/jpeg',
+      'content-length': st.size,
+      'cache-control': 'no-store',
+    });
+    const stream = fs.createReadStream(file);
+    stream.on('error', () => { try { res.destroy(); } catch {} });
+    return stream.pipe(res);
   }
   if (req.method === 'GET' && url.pathname === '/file') {
     // Streams a single file from the computer to the phone. Token-checked (Bearer or ?token=) and

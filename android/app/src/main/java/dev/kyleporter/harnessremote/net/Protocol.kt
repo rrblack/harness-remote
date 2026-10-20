@@ -137,6 +137,8 @@ data class BridgeEvent(
     /** Names of the files attached to a user message, and their sizes in bytes (same order). */
     val files: List<String> = emptyList(),
     val fileSizes: List<Long> = emptyList(),
+    /** Bridge names of the full photos sent with a user message, same order as [thumbs] (fetched over GET /photo). */
+    val photos: List<String> = emptyList(),
 )
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
@@ -329,6 +331,7 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     parent = o.str("parent"),
     files = o.optJSONArray("files").strings(),
     fileSizes = o.optJSONArray("fileSizes").let { a -> if (a == null) emptyList() else (0 until a.length()).map { a.optLong(it) } },
+    photos = o.optJSONArray("photos").strings(),
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)
