@@ -2211,6 +2211,53 @@ function bridgeRestart(command) {
   return !!b && !commandRisk(b.sanitized);
 }
 
+// ---- Killing leftover vibe-session workers (claude_cli.py --rpc, one per delegate session) is a
+// standing-approved routine: after a finished session they are just leftovers, and cleaning them is
+// what restart-bridge.ps1 would do if it could see the session is done. Every kill in the command must
+// provably target one (a literal PID that is currently a claude_cli.py process, or a pipeline fed by a
+// claude_cli lookup). Those kills are blanked and the rest is classified as usual, so a kill of a
+// claude_cli PID bundled with anything risky still goes to the reviewer.
+const CLAUDE_CLI_MARK = /claude_cli(\.py)?\b/i;
+let claudeCliPidCache = { pids: '', at: 0 };
+function claudeCliPids() {
+  if (Date.now() - claudeCliPidCache.at < 10000) return claudeCliPidCache.pids.split(' ').filter(Boolean);
+  let pids = '';
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object CommandLine -match 'claude_cli\\.py' | ForEach-Object ProcessId"], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    pids = out.trim().split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\d+$/.test(l)).join(' ');
+  } catch {}
+  claudeCliPidCache = { pids, at: Date.now() };
+  return claudeCliPidCache.pids.split(' ').filter(Boolean);
+}
+function blankClaudeCliKills(command) {
+  const text = String(command);
+  if (!/(stop-process|spps|taskkill|kill)/i.test(text)) return null;
+  const pids = new Set(claudeCliPids());
+  let kills = 0, ok = true;
+  const sanitized = text.replace(/(^|[\s;&|{(\x27"])(stop-process|spps|taskkill|kill)(\.exe)?\b([^;&|\n{}]*(?:\([^)]*\)[^;&|\n{}]*)*)/gi, (all, pre, head, exe, args, offset) => {
+    kills++;
+    if (/(-name|-processname|\/im\b|\/\/im\b|-im\b)/i.test(args)) { ok = false; return all; }
+    const idm = /(?:-id|\/pid|\/\/pid|-pid)\s*[:=]?\s*/i.exec(args);
+    let target = '';
+    if (idm) {
+      const rest = args.slice(idm.index + idm[0].length);
+      target = (rest.match(/^\S+/) || [''])[0].replace(/["')]+$/, '');
+    } else if (/kill/i.test(head) && !/taskkill/i.test(head)) target = (args.trim().split(/\s+/).find((x) => x && !/^-/.test(x)) || '').replace(/["')]+$/, '');
+    let good = false;
+    if (!target) {
+      const stmt = text.slice(0, offset).split(/[;\n{]/).pop();
+      good = pre === '|' || /\|\s*$/.test(stmt) ? CLAUDE_CLI_MARK.test(stmt) : false;
+    } else if (/^\d+$/.test(target)) good = pids.has(target);
+    if (!good) { ok = false; return all; }
+    return `${pre}true`;
+  });
+  return ok && kills ? { sanitized, kills } : null;
+}
+function claudeCliCleanup(command) {
+  const b = blankClaudeCliKills(command);
+  return !!b && !commandRisk(b.sanitized);
+}
+
 // Standing approvals (Kyle's standing rule, shared by every chat and session): the routine operations we always
 // run on this machine. A match runs without the reviewer model. What it must never override: a non-allowlisted
 // network write (firstBadWrite denies first), a catastrophic tool (denied first), and a real delete target
@@ -2257,6 +2304,7 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   if (badWrite) return { action: 'deny', reason: `not an allowlisted write target: ${badWrite.problem}`, level: 'destructive', rule: 'target' };
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
+  if (claudeCliCleanup(command)) return { action: 'allow', reason: 'leftover vibe-session cleanup (verified claude_cli.py PIDs, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
   // Pure reads (the parser verified every part is a read-only command) are never escalated by Bionic's flag alone.
   if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command)) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
