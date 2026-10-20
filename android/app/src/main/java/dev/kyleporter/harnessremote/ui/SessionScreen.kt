@@ -88,6 +88,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -341,6 +342,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var confirmDelete by remember { mutableStateOf(false) }
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
     var showSettings by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
     var bionicCreating by remember { mutableStateOf(false) }
     var bionicError by remember { mutableStateOf<String?>(null) }
@@ -449,7 +451,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 },
                 title = {
                     Column {
-                        Text(session?.title ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp)
+                        // Tapping the title renames the chat, once it is loaded and the bridge is reachable.
+                        val canRename = session != null && conn == ConnState.Connected
+                        Row(
+                            Modifier.clip(RoundedCornerShape(6.dp)).clickable(enabled = canRename, onClickLabel = "Rename chat") { renaming = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(session?.title ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp, modifier = Modifier.weight(1f, fill = false))
+                            if (canRename) {
+                                Spacer(Modifier.width(6.dp))
+                                Icon(Icons.Filled.Edit, null, tint = Gray, modifier = Modifier.size(14.dp))
+                            }
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (conn != ConnState.Connected) Box(Modifier.clickable { client.wake() }) { ConnLine(conn) }
                             else {
@@ -755,6 +768,22 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }) { Text("Delete", color = Red) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+
+    // A Bionic chat is renamed in Bionic itself (the bridge then updates every copy of it); any other
+    // session only on the bridge. Failures stay inline in the dialog so the name can be fixed and retried.
+    if (renaming && session != null) {
+        val isBionic = harness?.id == "bionic"
+        RenameChatDialog(
+            current = session.title,
+            failText = if (isBionic) "Bionic could not rename the chat" else "Could not rename the chat",
+            onRename = { name -> if (isBionic) client.bionicRename(id, name) else client.rename(id, name) },
+            onDone = { name ->
+                renaming = false
+                scope.launch { snackbar.showSnackbar("Renamed to \u201c$name\u201d") }
+            },
+            onDismiss = { renaming = false },
         )
     }
 }
