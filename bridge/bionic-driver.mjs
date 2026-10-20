@@ -1453,7 +1453,7 @@ const DESTRUCTIVE_RE = [
   /\bmkfs/i, /\bgit\s+(-C\s+\S+\s+)?reset\s+[^|;&]*--hard/i, /\bgit\s+(-C\s+\S+\s+)?clean\b/i, /\bgit\s+(-C\s+\S+\s+)?push\b[^|;&]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)/i,
   /\bgit\s+(-C\s+\S+\s+)?branch\s+[^|;&]*(-D\b|--delete\b)/i, /\bgit\s+(-C\s+\S+\s+)?stash\s+(clear|drop)\b/i, /\bgit\s+(filter-branch|filter-repo)\b/i,
   /\bgit\s+reflog\s+expire\b/i, /\bgit\s+(checkout|restore)\s+[^|;&]*(\s--\s|\s\.\s*$|--staged|--worktree)/i, /\breg(\.exe)?\s+delete\b/i,
-  /\bcipher(\.exe)?\s+\/w/i, /\bwsl(\.exe)?\s+[^|;&]*--unregister/i, /\b(powershell|pwsh)\b[^\n]*\s-(e|ec|en|enc|encodedcommand)\s/i,
+  /\bcipher(\.exe)?\s+\/w/i, /\bwsl(\.exe)?\s+[^|;&]*--unregister/i, /\b(powershell|pwsh)(?:\.exe)?\b[^\n|;&]*?\s-(e|ec|en|enc|encodedcommand)\b/i,
   /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i,
   /\b(iex|invoke-expression)\b/i, />\s*\/dev\/(sd|nvme|hd)/i, /\\\\\.\\physicaldrive/i,
   /\bgh\s+repo\s+delete\b/i, /(-X|--request|-Method)\s*['"]?delete\b[^\n]*api\.github\.com\/repos\/[\w.-]+\/[\w.-]+\/?(['"\s]|$)/i, // deleting a whole GitHub repo
@@ -2180,6 +2180,46 @@ function bridgeRestart(command) {
   return !!b && !commandRisk(b.sanitized);
 }
 
+// Standing approvals (Kyle's standing rule, shared by every chat and session): the routine operations we always
+// run on this machine. A match runs without the reviewer model. What it must never override: a non-allowlisted
+// network write (firstBadWrite denies first), a catastrophic tool (denied first), and a real delete target
+// (the safe-zone rules still decide those, below).
+const STANDING_ALLOW = [
+  { re: /\bnode\s+(?:\.{1,2}[\\/])?delegate\.mjs\b/i, why: 'vibe session control (delegate.mjs)' },
+  { re: /\bstart-bridge(?:-hidden)?\.(?:ps1|cmd)\b/i, why: 'harness bridge startup script' },
+  { re: /\brestart-bridge\.ps1\b/i, why: 'scoped bridge restart (kills only the bridge)' },
+  { re: /\b(?:127\.0\.0\.1|localhost):8787\b|\bLocalPort\s+8787\b/i, why: 'local bridge probe (127.0.0.1:8787)' },
+  { re: /\bgit\s+credential\s+fill\b/i, why: 'local git credential read' },
+  { re: /\bGet-CimInstance\s+Win32_(?:Process|Service|OperatingSystem|LogicalDisk)\b/i, why: 'process/service inspection' },
+  { re: /\bGet-Process\b/i, why: 'process inspection' },
+  { re: /\btasklist\b/i, why: 'process list' },
+  { re: /\bGet-NetTCPConnection\b/i, why: 'port/connection check' },
+];
+// Why it is safe: a command qualifies only when EVERY part the risk analyzer flags is itself covered by a
+// standing pattern (unflagged parts are risk-free by definition); a risky part that no pattern covers keeps
+// the command on the reviewer path. Catastrophic tools, non-allowlisted network writes (firstBadWrite) and
+// real delete targets are all decided before this is reached.
+function standingAllow(command) {
+  const c = String(command);
+  if (CATASTROPHIC_RE.test(c)) return '';
+  const covered = (s) => STANDING_ALLOW.find((x) => x.re.test(s));
+  const flagged = quotedParts(c).map((p) => ({ raw: p.raw, r: commandRisk(p.raw) })).filter((x) => x.r);
+  for (const x of flagged) if (!covered(x.raw)) return '';
+  const whole = covered(c);
+  if (whole) {
+    if (DESTRUCTIVE_RE.some((re) => re.test(c))) return ''; // a real destructive syntax: reviewer's call
+    return whole.why;
+  }
+  for (const x of flagged) { const s = covered(x.raw); if (s) return s.why; }
+  // The one destructive syntax with a standing exception: "download and pipe into an interpreter" where the
+  // download is Kyle's own GitHub (already verified allowlisted by firstBadWrite), the pipe target is a local
+  // node, and no other part is flagged. The routine release-fetch flow, not a download-and-run.
+  if (DESTRUCTIVE_RE.some((re) => re.test(c)) && !flagged.length &&
+      /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i.test(c) &&
+      /\b(?:curl|wget)\b[^|\n]*rrblack[^|\n]*\|\s*node\b/i.test(c)) return 'own-repo fetch processed locally (node)';
+  return '';
+}
+
 // Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
 function classifyCommand(command, bionicSaysDestructive, cwd) {
   const badWrite = firstBadWrite(command, cwd);
@@ -2187,10 +2227,13 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
-  if (!risk && bionicSaysDestructive) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
+  // Pure reads (the parser verified every part is a read-only command) are never escalated by Bionic's flag alone.
+  if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command)) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
   if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
   if (risk.level === 'risky') {
     if (isApproved(command)) return { action: 'allow', reason: 'on the approved list', level: 'risky' };
+    const standing = standingAllow(command);
+    if (standing) return { action: 'allow', reason: `standing approval: ${standing}`, level: 'risky' };
     if (AUTO) return { action: 'allow', reason: 'auto mode (risky, not destructive)', level: 'risky' };
     return { action: 'review', reason: `risky: ${risk.why}`, level: 'risky' };
   }
@@ -2200,6 +2243,10 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   if (cat) return { action: 'deny', reason: `catastrophic: deletes ${cat.path}`, level: 'destructive' };
   const pathOnly = t.targets.length && !t.unresolved && !commandRisk(t.rest) && !DESTRUCTIVE_RE.some((re) => re.test(command));
   if (pathOnly && t.targets.every((x) => x.zone === 'safe')) return { action: 'allow', reason: `safe zone: ${[...new Set(t.targets.map((x) => x.root))].join(', ')}`, level: 'destructive' };
+  if (!t.targets.length && !t.unresolved) {
+    const standing = standingAllow(command);
+    if (standing) return { action: 'allow', reason: `standing approval: ${standing}`, level: 'destructive' };
+  }
   const where = t.targets.filter((x) => x.zone !== 'safe').map((x) => `${x.path} (${x.zone}${x.why ? `: ${x.why}` : ''})`);
   const why = t.unresolved ? 'targets could not be resolved' : where.length ? `targets ${where.join(', ')}` : risk.why;
   return { action: 'review', reason: `destructive: ${why}`, level: 'destructive' };
