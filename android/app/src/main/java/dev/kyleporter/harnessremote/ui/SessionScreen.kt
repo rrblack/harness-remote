@@ -142,6 +142,8 @@ private sealed interface Item {
         val interrupt: Boolean = false,
         val files: List<String> = emptyList(),
         val fileSizes: List<Long> = emptyList(),
+        /** Bridge names of the full photos behind [thumbs] (same order), for the zoom viewer. */
+        val photos: List<String> = emptyList(),
     ) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
@@ -221,7 +223,7 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
                     bufKey = "$bufKind${e.seq}.${++part}"
                 }
             }
-            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes) }
+            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
@@ -335,7 +337,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
-    var zoomPhoto by remember { mutableStateOf<String?>(null) } // base64 of the photo open full screen
+    var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
     var showSettings by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     var bionicCreating by remember { mutableStateOf(false) }
@@ -346,18 +348,23 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         snackbar.showSnackbar(e, withDismissAction = true, duration = SnackbarDuration.Long)
         if (error == e) error = null
     }
-    val photos = remember { mutableStateListOf<Photo>() }
+    // Photos and files picked but not sent live in the hub, per session (like the draft text), so backing out
+    // of the chat and coming back keeps them.
+    val pending = remember(id) { hub.pendingAttachments(id) }
+    val photos = pending.photos
     val context = LocalContext.current
-    val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(4)) { uris ->
+    val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
         scope.launch {
-            for (uri in uris) {
+            val room = (MAX_PHOTOS - photos.size).coerceAtLeast(0)
+            if (uris.size > room) error = "Up to $MAX_PHOTOS photos per message: added the first $room"
+            for (uri in uris.take(room)) {
                 runCatching { loadPhoto(context, uri) }.onSuccess { photos += it }.onFailure { error = "Could not read a photo: ${it.message}" }
             }
         }
     }
     // Files of any type, each up to the smaller of the phone's and the bridge's per-file cap. Files over 1 MiB
     // stream to the bridge in chunks when the message goes out (see loadFile and net/FileUpload.kt).
-    val files = remember { mutableStateListOf<FileAttachment>() }
+    val files = pending.files
     val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -488,7 +495,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
-                        onPhoto = { zoomPhoto = it },
+                        onPhoto = { thumb, photo -> zoomPhoto = ZoomTarget(thumb, photo) },
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
@@ -570,7 +577,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     photos.forEachIndexed { i, photo ->
                         Box {
                             val bmp = remember(photo.thumb) { decodeThumb(photo.thumb) }
-                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = photo.data }, contentScale = ContentScale.Crop)
+                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = ZoomTarget(photo.data) }, contentScale = ContentScale.Crop)
                             Text(
                                 "✕", color = OffWhite, fontSize = 11.sp,
                                 modifier = Modifier.align(Alignment.TopEnd).background(Black.copy(alpha = 0.7f), CircleShape)
@@ -596,7 +603,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             ) {
                 IconButton(
                     onClick = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    enabled = photos.size < 4,
+                    enabled = photos.size < MAX_PHOTOS,
                 ) { Icon(PhotoIcon, "Attach photos", tint = Gray) }
                 IconButton(
                     onClick = {
@@ -719,7 +726,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         )
     }
 
-    zoomPhoto?.let { ZoomableImageDialog(it) { zoomPhoto = null } }
+    zoomPhoto?.let { z ->
+        // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
+        val load = z.photo?.let { name -> suspend { client.downloadPhoto(id, name, context.cacheDir) } }
+        ZoomableImageDialog(z.base64, loadFull = load) { zoomPhoto = null }
+    }
 
     if (confirmDelete) {
         AlertDialog(
@@ -745,6 +756,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         )
     }
 }
+
+/**
+ * A photo open in the zoom viewer: [base64] shows first (the full photo for one not sent yet, the 200 px thumb
+ * for a sent one), and [photo] is the bridge name of the sent photo's full-resolution file, fetched on open.
+ */
+private data class ZoomTarget(val base64: String, val photo: String? = null)
 
 /** Opens a downloaded file with the app of the user's choice (the FileProvider grants read access). */
 private fun shareDownloaded(context: android.content.Context, file: java.io.File) {
@@ -783,14 +800,14 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (String) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (thumb: String, photo: String?) -> Unit = { _, _ -> }) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
-                    item.thumbs.forEach { t ->
+                    item.thumbs.forEachIndexed { i, t ->
                         val bmp = remember(t) { decodeThumb(t) }
-                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(t) }, contentScale = ContentScale.Crop)
+                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(t, item.photos.getOrNull(i)) }, contentScale = ContentScale.Crop)
                     }
                 }
             }
@@ -947,37 +964,57 @@ private fun askHeading(item: Item.Ask) = item.title.lineSequence().firstOrNull()
 private fun askDetail(item: Item.Ask) =
     (item.title.lines().drop(1) + listOfNotNull(item.message.ifBlank { null })).joinToString("\n").trim()
 
-// In the transcript a question is one line; the buttons live in the docked ApprovalPanel.
+// In the transcript a question is one line; the buttons live in the docked ApprovalPanel. Like ToolBlock and
+// ThinkingBlock, a tap opens the whole card (full heading, command and reason) and another tap folds it back.
 @Composable
 private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?) {
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     val answer = item.answer ?: sentAnswer
     val heading = askHeading(item)
+    val detail = askDetail(item)
     val pending = answer == null && answerable
     val declined = answer != null && (answer.startsWith("No") || answer == "Cancelled" || answer.startsWith("Deny") || answer.startsWith("Block"))
-    val summary = askDetail(item).lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.endsWith(":") } ?: heading
-    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.Top) {
-        Text(
-            when { pending -> "●"; answer == null -> "–"; declined -> "✗"; else -> "✓" },
-            color = when { pending -> if (heading.startsWith("⚠")) Red else Amber; answer == null -> Gray; declined -> Red; else -> Green },
-            fontSize = 13.sp, modifier = Modifier.width(18.dp),
-        )
-        Text(
-            buildAnnotatedString {
-                withStyle(SpanStyle(color = if (pending) Amber else OffWhite)) {
-                    append(
-                        when {
-                            pending -> "${heading.removePrefix("⚠ ")} · answer below"
-                            answer == null -> "Expired"
-                            item.answer == null -> "Sending: $answer"
-                            declined -> "Declined"
-                            else -> answer
-                        },
-                    )
-                }
-                withStyle(SpanStyle(color = Gray)) { append("  ·  $summary") }
-            },
-            fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
+    val summary = detail.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.endsWith(":") } ?: heading
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Text(
+                when { pending -> "●"; answer == null -> "–"; declined -> "✗"; else -> "✓" },
+                color = when { pending -> if (heading.startsWith("⚠")) Red else Amber; answer == null -> Gray; declined -> Red; else -> Green },
+                fontSize = 13.sp, modifier = Modifier.width(18.dp),
+            )
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = if (pending) Amber else OffWhite)) {
+                        append(
+                            when {
+                                pending -> "${heading.removePrefix("⚠ ")} · answer below"
+                                answer == null -> "Expired"
+                                item.answer == null -> "Sending: $answer"
+                                declined -> "Declined"
+                                else -> answer
+                            },
+                        )
+                    }
+                    if (!expanded) withStyle(SpanStyle(color = Gray)) { append("  ·  $summary") }
+                },
+                fontSize = 12.sp, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight, if (expanded) "Hide details" else "Show details",
+                tint = Gray, modifier = Modifier.padding(start = 2.dp).size(16.dp).rotate(turn),
+            )
+        }
+        if (expanded) {
+            SelectionContainer {
+                Text(
+                    listOf(heading, detail).filter { it.isNotBlank() }.joinToString("\n\n"),
+                    Modifier.padding(start = 18.dp, top = 4.dp).fillMaxWidth().background(Surface, RoundedCornerShape(6.dp)).padding(8.dp),
+                    color = OffWhite, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
+                )
+            }
+        }
     }
 }
 

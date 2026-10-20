@@ -534,7 +534,46 @@ class BridgeClient(val server: Server, private val http: OkHttpClient, private v
         }
     }
 
+    /**
+     * The full-resolution photo sent with a chat message ([name] from the user event's "photos"), fetched over
+     * GET /photo into [cacheDir]/photos. A sent photo never changes, so a cached copy is reused; only the newest
+     * [PHOTO_CACHE_FILES] are kept.
+     */
+    suspend fun downloadPhoto(session: String, name: String, cacheDir: java.io.File): java.io.File = withContext(Dispatchers.IO) {
+        val safe = { s: String -> s.replace(Regex("[^A-Za-z0-9._-]"), "_") }
+        val dir = java.io.File(cacheDir, "photos").apply { mkdirs() }
+        val dest = java.io.File(dir, "${safe(server.id)}-${safe(session)}-${safe(name)}")
+        if (dest.isFile && dest.length() > 0) {
+            dest.setLastModified(System.currentTimeMillis())
+            return@withContext dest
+        }
+        val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+        val url = server.baseUrl.trimEnd('/') + "/photo?session=" + enc(session) + "&name=" + enc(name)
+        val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) {
+                val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()
+                throw BridgeException(msg ?: "The bridge could not send the photo (HTTP ${res.code})")
+            }
+            val body = res.body ?: throw BridgeException("The bridge sent no data")
+            // Written to a temp name first, so a cut-off download is never mistaken for a cached photo.
+            val part = java.io.File(dir, dest.name + ".part")
+            try {
+                body.byteStream().use { input -> part.outputStream().use { input.copyTo(it) } }
+                if (!part.renameTo(dest)) throw BridgeException("Could not save the photo")
+            } finally {
+                part.delete()
+            }
+        }
+        dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.sortedByDescending { it.lastModified() }
+            ?.drop(PHOTO_CACHE_FILES)?.forEach { it.delete() }
+        dest
+    }
+
     companion object {
+        /** Full photos kept in the app cache for zooming in the chat (each at most a few MB). */
+        const val PHOTO_CACHE_FILES = 24
+
         /** Largest message the phone sends over the WebSocket: under OkHttp's fixed 16 MiB send-queue limit. */
         const val MAX_SEND_BYTES = 15L * 1024 * 1024
 

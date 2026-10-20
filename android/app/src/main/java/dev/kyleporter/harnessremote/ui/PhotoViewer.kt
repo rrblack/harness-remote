@@ -34,6 +34,15 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.max
 import kotlin.math.min
 
@@ -57,10 +66,35 @@ private const val MAX_ZOOM = 4f
  * Full-screen photo preview with pinch-to-zoom (1x to 4x) and pan. [base64] is a JPEG/PNG in base64
  * (a full-res photo before sending, or a chat thumbnail). Closes on back, the close button, or a tap
  * while not zoomed in. Double tap toggles zoom.
+ *
+ * With [loadFull] (a sent photo: [base64] is then its 200 px thumb), the thumb shows at once while the
+ * full-resolution file is fetched and decoded off the main thread; it then replaces the thumb in place (same
+ * aspect ratio, so the current zoom and pan carry over). If that fails the thumb stays, with a note. The full
+ * bitmap is decoded only here, once per opening, and is dropped when the dialog closes.
  */
 @Composable
-fun ZoomableImageDialog(base64: String, onDismiss: () -> Unit) {
-    val bmp = remember(base64) { decodeThumb(base64) }
+fun ZoomableImageDialog(base64: String, loadFull: (suspend () -> File)? = null, onDismiss: () -> Unit) {
+    val thumb = remember(base64) { decodeThumb(base64) }
+    var full by remember(base64) { mutableStateOf<ImageBitmap?>(null) }
+    var note by remember(base64) { mutableStateOf<String?>(null) }
+    if (loadFull != null) {
+        LaunchedEffect(base64) {
+            note = "Loading full photo\u2026"
+            note = try {
+                val file = loadFull()
+                val decoded = withContext(Dispatchers.IO) { decodePhotoFile(file) }
+                full = decoded
+                if (decoded == null) "Showing the small preview: the full photo could not be read" else null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                "Showing the small preview: ${e.message ?: "the full photo could not be loaded"}"
+            }
+        }
+    }
+    // Release the full-size bitmap (up to 64 MB) as soon as the viewer closes rather than holding it in state.
+    DisposableEffect(base64) { onDispose { full = null } }
+    val bmp = full ?: thumb
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         var scale by remember { mutableFloatStateOf(1f) }
         var offset by remember { mutableStateOf(Offset.Zero) }
@@ -122,6 +156,15 @@ fun ZoomableImageDialog(base64: String, onDismiss: () -> Unit) {
                 )
             } else {
                 Text("Could not show this photo", color = Gray)
+            }
+            note?.let {
+                Text(
+                    it,
+                    color = OffWhite,
+                    fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(24.dp)
+                        .background(Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
+                )
             }
             IconButton(
                 onClick = onDismiss,
