@@ -291,7 +291,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
   };
 
   // Per-chat shell mode through the sessionConfig writable signal (what the desktop composer's dropdown writes).
-  // Switches only when the current mode is in 'from' (no mode = Bionic's default, autoReview).
+  // Switches only when the current mode is in 'from' (no mode = Bionic's default, autoReview). Not used: chats keep Bionic's mode.
   A.setShellMode = (scope, sessionId, to, from) => new Promise((resolve, reject) => {
     let sig, set;
     try { [sig, set] = A.client.createWritableSignal('sessionConfig', { ...scope, sessionId }); } catch (e) { return reject(e); }
@@ -543,7 +543,6 @@ async function doAttach() {
         if (since) seen.lastTs = since;
       }
       await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
-      await ensureAskMode();
       knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
       if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
     }
@@ -641,10 +640,8 @@ async function openSession() {
     effort = '';
   }
   let placeholder = false;
-  let askConfig = true; // ask before each command; the driver answers the questions (see shellQuestion)
   const request = () => {
     const q = {};
-    if (askConfig) q.sessionConfig = { shellMode: 'manualReview' };
     if (SESSION_NAME) q.sessionName = SESSION_NAME;
     else if (placeholder) q.sessionName = PLACEHOLDER_NAME;
     if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
@@ -658,7 +655,6 @@ async function openSession() {
       break;
     } catch (e) {
       const m = String(e.message || e);
-      if (askConfig && /does not match this Bionic version/.test(m) && /sessionConfig|shellMode/.test(m)) { askConfig = false; continue; }
       // A build that requires a name: retry with a placeholder, renamed once Bionic suggests one.
       if (MODE === 'create-in' && !SESSION_NAME && !placeholder && /does not match this Bionic version/.test(m) && /sessionName/.test(m)) { placeholder = true; continue; }
       if (MODE !== 'create-in' || !/does not match this Bionic version/.test(m) || (!model && !effort)) throw e;
@@ -683,20 +679,10 @@ async function ensureSession() {
   if (bionic.sessionId) return;
   await openSession();
   await watch();
-  await ensureAskMode();
 }
 
-// Bionic's auto-review runs a slow model call per command. Chats driven from the phone use "ask before each
-// command" instead and the driver answers (shellQuestion). Only this chat changes; off / allowAll are kept.
-async function ensureAskMode() {
-  if (!bionic.sessionId) return;
-  try {
-    const r = await agent('setShellMode', scope(), bionic.sessionId, 'manualReview', ['autoReview']);
-    if (r && r.changed) debug(`shell mode ${r.from} -> manualReview for ${bionic.sessionId}`);
-  } catch (e) {
-    out({ type: 'note', text: `Could not switch this chat to ask-before-each-command (${e.message}). Bionic's own command review stays on.` });
-  }
-}
+// The chat keeps Bionic's own shell mode (autoReview by default): Bionic runs safe commands without asking and
+// raises a question only for risky ones, which the guard or this driver answers (shellQuestion).
 
 async function watch() {
   await agent('watch', scope(), bionic.sessionId);
@@ -2743,7 +2729,7 @@ function answerFor(m, r) {
     }
     case 'shell': {
       const o = find(r.value) || m.opts.find((x) => x.value === r.value);
-      return { type: 'firstShellWarning', value: o ? o.value : 'manualReview', freeFormDocument: null };
+      return { type: 'firstShellWarning', value: o ? o.value : 'autoReview', freeFormDocument: null };
     }
     case 'model': return { type: 'modelSpecifier', modelSpecifier: null };
     case 'connector': return { type: 'connectConnector', connectorId: null };
@@ -2772,14 +2758,14 @@ async function submitAnswers() {
 }
 
 // ---------------------------------------------------------------- --guard (chats used in the Bionic window)
-// One background process, started next to Bionic at sign-in. When any chat starts running it is switched from
-// auto-review (a slow model call per command) to ask mode, and its shell questions are answered here with the
-// same policy as phone chats: safe commands run, risky / destructive ones stay in the Bionic window for the
+// One background process, started next to Bionic at sign-in. Chats keep Bionic's auto-review mode (safe commands
+// run without a question); the questions Bionic raises for risky commands are answered here with the same
+// policy as phone chats: safe commands run, risky / destructive ones stay in the Bionic window for the
 // person at the PC (and on the phone, if a phone chat drives it). Log: ~/.harness-remote/bionic-guard.log.
 
 const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
 const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
-const guard = { projects: new Set(), active: new Map(), switched: new Set(), answered: new Set(), timer: null, shapeLogged: false };
+const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false };
 const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
 
 async function guardAttach() {
@@ -2834,12 +2820,6 @@ async function guardChatActive(project, sid) {
   if (s) { s.idleSince = 0; return; }
   guard.active.set(sid, { project, idleSince: 0 });
   try { await agent('guardElic', gscope(project), sid, true); } catch (e) { glog(`cannot follow chat ${sid}: ${e.message}`); }
-  if (guard.switched.has(sid)) return;
-  guard.switched.add(sid);
-  try {
-    const r = await agent('setShellMode', gscope(project), sid, 'manualReview', ['autoReview']);
-    if (r && r.changed) glog(`chat ${sid}: auto-review -> ask mode`);
-  } catch (e) { glog(`chat ${sid}: could not switch to ask mode (${e.message})`); }
 }
 
 async function guardQuestion(project, sid, v) {
