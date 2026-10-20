@@ -92,13 +92,13 @@ private fun saveToDownloadsLegacy(context: Context, name: String, sourceFile: Fi
     return FileProvider.getUriForFile(context, "${context.packageName}.files", dest)
 }
 
-/** Hands a saved APK to Android's package installer (it asks to allow installs from this app the first time). */
-fun installApk(context: Context, uri: Uri) {
-    val intent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, APK_MIME)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    context.startActivity(intent)
+/**
+ * The intent that hands a saved APK to Android's package installer (it asks to allow installs from this app the
+ * first time). Fired by the download notification's Install action (see DownloadManager).
+ */
+fun installApkIntent(uri: Uri): Intent = Intent(Intent.ACTION_VIEW).apply {
+    setDataAndType(uri, APK_MIME)
+    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
 }
 
 /**
