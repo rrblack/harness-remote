@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -80,6 +81,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val snackbar = remember { SnackbarHostState() }
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
+    var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
 
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
@@ -182,6 +184,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                     }
                                     DropdownMenu(expanded = menuFor == s.id, onDismissRequest = { menuFor = null }) {
                                         DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { menuFor = null; renameTarget = s })
+                                        DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { menuFor = null; deleteTarget = s })
                                     }
                                 }
                             }
@@ -227,6 +230,38 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 onFailure = { msg -> renameTarget = null; say(msg) },
             )
         }
+    }
+
+    // The generic delete does the right thing per harness: a Bionic chat is only closed on the bridge (it stays
+    // in Bionic on the PC); any other session is stopped and its transcript removed. The bridge then sends the
+    // new list, so the row goes away on its own.
+    deleteTarget?.let { s ->
+        val isBionic = s.harness == "bionic"
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            containerColor = Surface,
+            title = { Text(if (isBionic) "Close chat?" else "Delete session?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        if (isBionic) "Close this chat from the phone? The chat itself stays in Bionic on your PC."
+                        else "Stops the process if it is running and removes the transcript from the bridge. Files the agent changed stay as they are.",
+                    )
+                    Text(s.title, color = Gray, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteTarget = null
+                    scope.launch {
+                        runCatching { client.delete(s.id) }
+                            .onSuccess { say("Deleted") }
+                            .onFailure { say(it.message ?: "Could not delete the session") }
+                    }
+                }) { Text("Delete", color = Red) }
+            },
+            dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
+        )
     }
 }
 
