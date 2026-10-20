@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.15';
+const VERSION = '1.5.17';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1227,8 +1227,11 @@ function piRecordHandler(s, p) {
         pushEvent(s, { kind: 'err', text: `${p.harness && p.harness.id === 'bionic' ? 'Bionic' : 'Extension error'} (${o.event}): ${o.error}\n` });
         return;
       case 'response':
-        // bionic-driver errors already say what happened and what to do; pi's are prefixed with the command.
-        if (o.success === false) pushEvent(s, { kind: 'err', text: p.harness && p.harness.id === 'bionic' ? `${o.error || 'Bionic reported an unknown error'}\n` : `pi rejected ${o.command}: ${o.error || 'unknown error'}\n` });
+        // bionic-driver errors already say what happened and what to do; the others are prefixed with the harness name.
+        if (o.success === false) {
+          const hname = p.harness ? (p.harness.name || p.harness.id) : 'pi';
+          pushEvent(s, { kind: 'err', text: p.harness && p.harness.id === 'bionic' ? `${o.error || 'Bionic reported an unknown error'}\n` : `${hname} rejected ${o.command}: ${o.error || 'unknown error'}\n` });
+        }
         return;
       default:
     }
@@ -1255,6 +1258,7 @@ function answerAsk(s, askId, msg) {
 const sessions = new Map();
 for (const s of loadJson(sessionsPath, [])) {
   if (!s || !s.id) continue;
+  s.wasBusy = s.state === 'running' || s.state === 'waiting'; // the previous bridge died mid-turn: keep its worker out of the orphan sweep
   s.state = s.state === 'running' || s.state === 'waiting' ? 'idle' : s.state || 'idle';
   if (!s.events) s.events = [];
   if (s.provider == null) s.provider = OLLAMA;
@@ -3004,6 +3008,54 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+// ---------------------------------------------------------------- worker lifecycle
+
+// A finished worker is dead weight: the whole session is saved to disk, and the next message
+// respawns it in seconds. So an idle RPC worker is reaped after a while instead of piling up as
+// stray python.exe / pi processes. Busy workers are never touched.
+const WORKER_IDLE_MS = 15 * 60 * 1000;
+function reapIdleWorkers() {
+  const now = Date.now();
+  for (const s of sessions.values()) {
+    if (s.harness === 'bionic') continue; // its driver is a long-lived watcher; its own spawn path owns it
+    const p = procs.get(s.id);
+    if (!p || !p.rpc) continue;
+    if (s.state === 'running' || s.state === 'waiting') continue;
+    if (now - (s.updatedAt || 0) < WORKER_IDLE_MS) continue;
+    console.log(`worker reaper: session ${s.id} idle ${Math.round((now - s.updatedAt) / 60000)} min, stopping its worker`);
+    stopSession(s, 'SIGTERM');
+  }
+}
+setInterval(reapIdleWorkers, 60 * 1000);
+
+// If the bridge died hard (crash, kill, reboot) its workers survive on Windows. Sweep them at
+// startup: anything whose session finished (or was deleted) is an orphan; a session that was busy
+// when the old bridge died is left alone, since its worker may still be doing real work.
+function sweepOrphanWorkers() {
+  const busy = new Set();
+  for (const s of sessions.values()) {
+    if (s.harness === 'bionic') continue;
+    if (s.wasBusy || s.state === 'running' || s.state === 'waiting') busy.add(s.id);
+  }
+  const script = 'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like \'*--session-id harness-remote-*\' } | ForEach-Object { $m = [regex]::Match($_.CommandLine, \'--session-id harness-remote-([0-9a-f]+)\'); if ($m.Success) { $_.ProcessId.ToString() + \'|\' + $m.Groups[1].Value } }';
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.on('error', () => {});
+  child.on('exit', () => {
+    for (const line of out.split(/\r?\n/)) {
+      const i = line.indexOf('|');
+      if (i < 0) continue;
+      const pid = Number(line.slice(0, i).trim());
+      const id = line.slice(i + 1).trim();
+      if (!pid || !id || busy.has(id)) continue;
+      console.log(`orphan sweep: killing stale worker ${pid} (session ${id})`);
+      spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+    }
+  });
+}
+if (IS_WIN) sweepOrphanWorkers();
 
 // ---------------------------------------------------------------- web page
 
