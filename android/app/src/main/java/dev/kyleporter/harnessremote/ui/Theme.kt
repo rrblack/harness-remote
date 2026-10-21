@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -81,6 +82,11 @@ fun StateChip(state: String) {
     ) {
         Box(Modifier.size(6.dp).background(color, CircleShape))
         Spacer(Modifier.width(6.dp))
-        Text(stateLabel(state), color = color, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+        Text(
+            stateLabel(state), color = color, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+            // The line box carries descender space, so the glyphs render low in the pill. Pull them up
+            // to the visual center (padding stays symmetric).
+            modifier = Modifier.offset(y = (-2).dp),
+        )
     }
 }
