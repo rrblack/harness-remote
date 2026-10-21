@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.20';
+const VERSION = '1.5.25';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -3166,7 +3166,7 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--red)}
 .srow .t{display:flex;align-items:center;gap:8px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .srow .m,.srow .p{font-size:12px;color:var(--gray);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--gray)}
-.dot.running{background:var(--amber)}.dot.waiting{background:var(--red)}.dot.idle{background:var(--green)}
+.dot.running{background:var(--green)}.dot.waiting{background:var(--amber)}.dot.idle{background:var(--gray)}.dot.exited{background:var(--gray)}
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
 #top{padding:12px 18px;border-bottom:1px solid var(--high);display:flex;align-items:center;gap:12px;min-height:58px}
 #top .ti{flex:1;min-width:0}
