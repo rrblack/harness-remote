@@ -8,7 +8,8 @@
 //        -> prints "SESSION <id>" once the turn is running, then exits.
 //   node delegate.mjs wait <id> [--secs 100] [--idle 300] [--think-cap 2000] [--text-cap 6000]
 //        -> prints everything new since the last wait, returns when the turn ends or after --secs.
-//           exit 0 = DONE, 3 = RUNNING (call wait again), 4 = KILLED (idle), 5 = WAITING (question), 1 = error
+//           exits 0 for every normal state; the printed line's first word is the state:
+//           DONE | RUNNING (call wait again) | WAITING (answer in app) | KILLED (idle stop); 1 = hard error
 //   node delegate.mjs result <id>        -> the final reply of the last turn
 //   node delegate.mjs send <id> --prompt "<text>" | --prompt-file <f>   -> follow-up turn
 //   node delegate.mjs stop <id>
@@ -215,10 +216,10 @@ async function cmdWait() {
   if (text) console.log(text);
   const quiet = Math.round((Date.now() - lastActivity) / 1000);
   if (outcome === 'DONE') { console.log(`DONE session ${id} (turn finished). Final reply: node delegate.mjs result ${id}`); process.exit(0); }
-  if (outcome === 'WAITING') { console.log(`WAITING session ${id} is asking a question (answer it in the app)`); process.exit(5); }
-  if (outcome === 'KILLED') { console.log(`KILLED session ${id}: no activity for ${idle}s, stopped`); process.exit(4); }
+  if (outcome === 'WAITING') { console.log(`WAITING session ${id} is asking a question (answer it in the app)`); process.exit(0); }
+  if (outcome === 'KILLED') { console.log(`KILLED session ${id}: no activity for ${idle}s, stopped`); process.exit(0); }
   console.log(`RUNNING session ${id} (quiet ${quiet}s). Call wait again.`);
-  process.exit(3);
+  process.exit(0);
 }
 
 async function cmdResult() {

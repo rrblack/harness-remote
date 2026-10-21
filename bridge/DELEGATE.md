@@ -12,14 +12,14 @@ cd "C:\Users\Kyle\Documents\Claude Projects\Remote Access App"
 node delegate.mjs start --cwd "<folder Claude works in>" --prompt-file "<prompt.txt>" --model opus --effort high --title "<short title>"
    -> SESSION <id>
 node delegate.mjs wait <id>          # blocks up to 100 s, prints what is new
-   exit 0 DONE | 3 RUNNING (call wait again) | 4 KILLED (idle) | 5 WAITING (question, answer in the app) | 1 error
+   exit 0 for DONE / RUNNING / WAITING / KILLED (act on the printed state line: RUNNING = call wait again) | 1 = hard error
 node delegate.mjs result <id>        # final reply of the last turn
 node delegate.mjs send <id> --prompt "<follow-up>"   # next turn, same session (keeps context)
 node delegate.mjs stop <id>
 ```
 
 - Watchdog policy is built in: no activity for 300 s (`--idle`) -> stop. A tool call still running counts as
-  activity. There is NO total time cap; keep calling `wait` until it returns 0, 4 or 5.
+  activity. There is NO total time cap; keep calling `wait` until the state line says DONE, WAITING or KILLED.
 - Permissions are auto (same as the old `-y`). Effort low|medium|high; models haiku|sonnet|opus|fable.
 - Thinking is visible because claude_cli.py now requests `thinking.display = "summarized"` (the 5.5 API
   default is "omitted", which streamed empty thinking).
