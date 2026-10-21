@@ -14,13 +14,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 
 val Black = Color(0xFF080808)
 val Surface = Color(0xFF111111)
@@ -74,6 +80,13 @@ fun stateLabel(state: String): String = when (state) {
 @Composable
 fun StateChip(state: String) {
     val color = stateColor(state)
+    val label = stateLabel(state)
+    // Compose centers the text's line box, not its glyphs: the box reserves descender room below the
+    // baseline, so "Running"/"Needs input" rendered low and "Idle"/"Exited" slightly high, and the line box
+    // differs by context (the top bar inherits titleLarge's 28sp line height). So measure the real glyph
+    // outlines of the laid-out text and shift it until its ink is centered in its own box. Padding stays
+    // symmetric and the chip size is unchanged; only the glyphs move, by about a dp at most.
+    var inkShiftPx by remember(label) { mutableIntStateOf(0) }
     Row(
         Modifier
             .background(color.copy(alpha = 0.12f), RoundedCornerShape(50))
@@ -83,10 +96,13 @@ fun StateChip(state: String) {
         Box(Modifier.size(6.dp).background(color, CircleShape))
         Spacer(Modifier.width(6.dp))
         Text(
-            stateLabel(state), color = color, fontSize = 11.sp, fontWeight = FontWeight.Medium,
-            // The line box carries descender space, so the glyphs render low in the pill. Pull them up
-            // to the visual center (padding stays symmetric).
-            modifier = Modifier.offset(y = (-2).dp),
+            label, color = color, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+            onTextLayout = { layout ->
+                val ink = layout.getPathForRange(0, layout.layoutInput.text.length).getBounds()
+                inkShiftPx = if (ink.isEmpty) 0 else (layout.size.height / 2f - ink.center.y).roundToInt()
+            },
+            // Read in the placement phase only, so a new measurement re-places the text without recomposing.
+            modifier = Modifier.offset { IntOffset(0, inkShiftPx) },
         )
     }
 }
