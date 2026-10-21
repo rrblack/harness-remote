@@ -76,7 +76,7 @@ fun StateChip(state: String) {
     Row(
         Modifier
             .background(color.copy(alpha = 0.12f), RoundedCornerShape(50))
-            .padding(start = 8.dp, top = 3.dp, end = 8.dp, bottom = 5.dp), // the 11.sp label sits low; the extra bottom room keeps it off the edge
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(6.dp).background(color, CircleShape))
