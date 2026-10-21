@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.18';
+const VERSION = '1.5.20';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2943,13 +2943,44 @@ async function routeRequest(req, res) {
     const name = path.basename(real);
     const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_').trim() || 'download';
     const utf8Name = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-    res.writeHead(200, {
+    const total = st.size;
+    const lastModified = st.mtime.toUTCString();
+    const headers = {
       'content-type': MIME[ext] || 'application/octet-stream',
-      'content-length': st.size,
       'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`,
       'cache-control': 'no-store',
-    });
-    const stream = fs.createReadStream(real);
+      'accept-ranges': 'bytes',
+      'last-modified': lastModified,
+    };
+    // Range (one range only): "bytes=N-", "bytes=N-M" or the suffix form "bytes=-N"; lets the phone pause and
+    // resume a big download. Malformed, multi-range or unsatisfiable (start past the end) answers 416. With an
+    // If-Range that is not this file's Last-Modified (it changed since the pause) the Range is ignored: full 200.
+    let start = 0;
+    let end = total - 1;
+    const ifRange = req.headers['if-range'];
+    const range = ifRange !== undefined && ifRange !== lastModified ? undefined : req.headers.range;
+    if (range !== undefined) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+      let ok = false;
+      if (m && (m[1] !== '' || m[2] !== '')) {
+        if (m[1] === '') {
+          const n = Number(m[2]);
+          if (Number.isSafeInteger(n) && n > 0) { start = Math.max(0, total - n); end = total - 1; ok = true; }
+        } else {
+          start = Number(m[1]);
+          end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
+          ok = Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start;
+        }
+      }
+      if (!ok || start >= total) {
+        res.writeHead(416, { 'content-range': `bytes */${total}`, 'accept-ranges': 'bytes', 'cache-control': 'no-store' });
+        return res.end();
+      }
+      res.writeHead(206, { ...headers, 'content-range': `bytes ${start}-${end}/${total}`, 'content-length': end - start + 1 });
+    } else {
+      res.writeHead(200, { ...headers, 'content-length': total });
+    }
+    const stream = range !== undefined ? fs.createReadStream(real, { start, end }) : fs.createReadStream(real);
     stream.on('error', () => { try { res.destroy(); } catch {} });
     return stream.pipe(res);
   }

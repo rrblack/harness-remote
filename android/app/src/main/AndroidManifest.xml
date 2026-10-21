@@ -37,6 +37,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Pause, Resume and Cancel on download notifications. -->
+        <receiver
+            android:name=".service.DownloadActionReceiver"
+            android:exported="false" />
+
         <!-- Shares files downloaded from the computer with the app of the user's choice. -->
         <provider
             android:name="androidx.core.content.FileProvider"

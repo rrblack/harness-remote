@@ -99,7 +99,6 @@ fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) 
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     val name = remember(path) { baseName(path).ifBlank { path } }
-    val markdown = fileExtension(name) in setOf("md", "markdown")
     var attempt by remember(path) { mutableIntStateOf(0) }
     var text by remember(path) { mutableStateOf<String?>(null) }
     var error by remember(path) { mutableStateOf<String?>(null) }
@@ -137,13 +136,70 @@ fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) 
         }
     }
 
+    TextFileDialog(
+        name = name, subtitle = path, text = text, error = error, onRetry = { attempt++ },
+        actionLabel = if (saving) "Saving\u2026" else "Save to phone", actionBusy = saving, onAction = { save() },
+        snackbar = snackbar, onDismiss = onDismiss,
+    )
+}
+
+/**
+ * A text file already saved on the phone (a Downloads content Uri), in the same full-screen viewer, read through
+ * the ContentResolver (up to 2 MB shown) instead of fetched from the computer. Opened by tapping a saved file in
+ * the chat panel or the download notification; Share hands the file to another app.
+ */
+@Composable
+fun LocalFileViewerDialog(file: LocalFile, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
+    var attempt by remember(file) { mutableIntStateOf(0) }
+    var text by remember(file) { mutableStateOf<String?>(null) }
+    var error by remember(file) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(file, attempt) {
+        text = null
+        error = null
+        try {
+            text = readLocalText(context, file.uri)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Could not open the file"
+        }
+    }
+
+    TextFileDialog(
+        name = file.name, subtitle = "Saved in Downloads", text = text, error = error, onRetry = { attempt++ },
+        actionLabel = "Share", actionBusy = false,
+        onAction = { if (!shareSavedFile(context, file)) scope.launch { snackbar.showSnackbar("No app on the phone can take it") } },
+        snackbar = snackbar, onDismiss = onDismiss,
+    )
+}
+
+/** The full-screen text viewer both dialogs share: title bar, Markdown or monospace body, one action button. */
+@Composable
+private fun TextFileDialog(
+    name: String,
+    subtitle: String,
+    text: String?,
+    error: String?,
+    onRetry: () -> Unit,
+    actionLabel: String,
+    actionBusy: Boolean,
+    onAction: () -> Unit,
+    snackbar: SnackbarHostState,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val markdown = fileExtension(name) in setOf("md", "markdown")
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.97f))) {
             Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                 Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(name, color = OffWhite, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(path, color = Gray, fontSize = 11.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(subtitle, color = Gray, fontSize = 11.sp, fontFamily = Mono, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     IconButton(onClick = onDismiss, modifier = Modifier.background(Black.copy(alpha = 0.6f), CircleShape)) {
                         Icon(Icons.Filled.Close, "Close", tint = OffWhite)
@@ -158,7 +214,7 @@ fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) 
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(error.orEmpty(), color = Red, fontSize = 14.sp)
-                            TextButton(onClick = { attempt++ }) { Text("Retry") }
+                            TextButton(onClick = onRetry) { Text("Retry") }
                         }
                         t == null -> CircularProgressIndicator(Modifier.align(Alignment.Center), color = Red)
                         else -> SelectionContainer {
@@ -175,16 +231,16 @@ fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) 
                     }
                 }
                 Button(
-                    onClick = { save() },
-                    enabled = !saving,
+                    onClick = onAction,
+                    enabled = !actionBusy,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Red, contentColor = OffWhite),
                 ) {
-                    if (saving) {
+                    if (actionBusy) {
                         CircularProgressIndicator(Modifier.size(16.dp), color = OffWhite, strokeWidth = 2.dp)
                         Spacer(Modifier.width(8.dp))
                     }
-                    Text(if (saving) "Saving\u2026" else "Save to phone")
+                    Text(actionLabel)
                 }
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 8.dp, vertical = 64.dp))
