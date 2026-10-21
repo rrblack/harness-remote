@@ -1,5 +1,6 @@
 package dev.kyleporter.harnessremote.ui
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -65,7 +66,15 @@ import dev.kyleporter.harnessremote.net.FileEntry
 import dev.kyleporter.harnessremote.net.downloadProgressText
 import dev.kyleporter.harnessremote.net.humanSize
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+// A LAN round trip for the file list takes a few ms; the refresh spinner stays up at least this long so a refresh
+// is visibly a refresh even when the list comes back unchanged.
+private const val MIN_REFRESH_SPIN_MS = 450L
 
 // Material icons that are only in material-icons-extended (not a dependency here), drawn from their paths.
 private fun pathIcon(name: String, path: String): ImageVector =
@@ -137,6 +146,8 @@ fun ChatSidePanel(
     var loading by remember(sessionId) { mutableStateOf(false) }
     var loadError by remember(sessionId) { mutableStateOf<String?>(null) }
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
+    var loadedAt by remember(sessionId) { mutableStateOf(0L) } // wall clock of the last successful listing
+    var viewLocal by remember { mutableStateOf<LocalFile?>(null) } // a saved text file open in the viewer
     val downloads by DownloadManager.states.collectAsState()
     val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
     val slide = remember { Animatable(0f) }
@@ -156,29 +167,43 @@ fun ChatSidePanel(
         if (!visible) return@LaunchedEffect
         loading = true
         loadError = null
+        val began = SystemClock.elapsedRealtime()
+        suspend fun holdSpinner() = delay((MIN_REFRESH_SPIN_MS - (SystemClock.elapsedRealtime() - began)).coerceAtLeast(0))
         try {
             val r = client.sessionFiles(sessionId)
             root = r.root
             files = r.files
+            loadedAt = System.currentTimeMillis()
+            holdSpinner()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             loadError = e.message ?: "Could not list the files"
+            holdSpinner()
         } finally {
             loading = false
         }
     }
 
-    fun download(f: FileEntry) {
-        if (f.over) {
-            scope.launch { snackbar.showSnackbar("Over 256 MB; open it on the PC") }
-            return
-        }
-        // Running or already saved: nothing to do (a failed one is retried).
+    // Row taps: not downloaded (or failed) starts it, downloading or saving cancels it, paused resumes it, saved opens it.
+    fun onRowTap(f: FileEntry) {
         val st = downloads[f.path]
-        if (st != null && (st.active || st.phase == DownloadPhase.Done)) return
-        // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
-        storageGate { DownloadManager.start(context, client, f.name, f.path) }
+        when (st?.phase) {
+            DownloadPhase.Downloading, DownloadPhase.Saving -> DownloadManager.cancel(context, f.path)
+            DownloadPhase.Paused -> DownloadManager.resume(context, f.path)
+            DownloadPhase.Done -> {
+                val uri = st.savedUri ?: return
+                if (!openSavedFile(context, uri, f.name) { viewLocal = it }) scope.launch { snackbar.showSnackbar(noAppMessage(f.name)) }
+            }
+            else -> {
+                if (f.over) {
+                    scope.launch { snackbar.showSnackbar("Over 256 MB; open it on the PC") }
+                    return
+                }
+                // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
+                storageGate { DownloadManager.start(context, client, f.name, f.path) }
+            }
+        }
     }
 
     if (!shown && !visible) return
@@ -216,19 +241,26 @@ fun ChatSidePanel(
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
+            if (loadedAt > 0) {
+                val at = remember(loadedAt) { SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(loadedAt)) }
+                Text(
+                    if (loading) "Refreshing\u2026" else "${files.size} file${if (files.size == 1) "" else "s"}  \u00b7  updated $at",
+                    color = Gray, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(horizontal = 16.dp),
+                )
+            }
             Spacer(Modifier.height(6.dp))
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    loading && files.isEmpty() -> CircularProgressIndicator(Modifier.align(Alignment.TopCenter).padding(top = 24.dp), color = Red)
+                    loading && files.isEmpty() -> Text("Listing files\u2026", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     loadError != null -> Text(loadError.orEmpty(), color = Red, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     files.isEmpty() -> Text("No files yet in this folder.", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     else -> LazyColumn(Modifier.fillMaxSize()) {
                         items(files, key = { it.path }) { f ->
-                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt, state = downloads[f.path]) { download(f) }
+                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt, state = downloads[f.path]) { onRowTap(f) }
                         }
                     }
                 }
-                if (loading && files.isNotEmpty()) {
+                if (loading) {
                     CircularProgressIndicator(Modifier.align(Alignment.TopEnd).padding(8.dp).size(18.dp), color = Red, strokeWidth = 2.dp)
                 }
             }
@@ -239,14 +271,16 @@ fun ChatSidePanel(
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(horizontal = 8.dp, vertical = 56.dp))
     }
+    viewLocal?.let { f -> LocalFileViewerDialog(f) { viewLocal = null } }
 }
 
 @Composable
 private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onClick: () -> Unit) {
     val busy = state?.active == true
     val saved = state?.phase == DownloadPhase.Done
+    val paused = state?.phase == DownloadPhase.Paused
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !busy && !saved, onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -257,6 +291,11 @@ private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onC
                     progress = { pct / 100f }, modifier = Modifier.size(20.dp), color = Red, strokeWidth = 2.dp, trackColor = SurfaceHigh,
                 )
             } else if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Red, strokeWidth = 2.dp)
+            else if (paused) {
+                CircularProgressIndicator(
+                    progress = { pct.coerceAtLeast(0) / 100f }, modifier = Modifier.size(20.dp), color = Gray, strokeWidth = 2.dp, trackColor = SurfaceHigh,
+                )
+            }
             else Icon(iconFor(f.name), null, tint = if (f.over) Gray.copy(alpha = 0.5f) else Gray, modifier = Modifier.size(22.dp))
         }
         Column(Modifier.weight(1f)) {
@@ -265,7 +304,7 @@ private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onC
                     f.name, color = if (f.over) Gray else OffWhite, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                if (isNew) {
+                if (isNew && !saved) { // a saved file is not "new" any more
                     Spacer(Modifier.width(6.dp))
                     Text(
                         "new", color = OffWhite, fontSize = 9.sp, fontWeight = FontWeight.Bold,
@@ -286,6 +325,10 @@ private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onC
                     color = Gray, fontSize = 11.sp, maxLines = 1,
                 )
                 DownloadPhase.Saving -> Text("Saving...", color = Gray, fontSize = 11.sp, maxLines = 1)
+                DownloadPhase.Paused -> Text(
+                    "Paused  \u00b7  " + downloadProgressText(state.received, state.total) + "  \u00b7  tap to resume",
+                    color = Gray, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
                 DownloadPhase.Failed -> Text(
                     (state.error ?: "Download failed") + "  \u00b7  tap to retry", color = Red, fontSize = 11.sp, maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
