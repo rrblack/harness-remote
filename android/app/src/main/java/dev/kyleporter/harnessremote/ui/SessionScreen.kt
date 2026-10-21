@@ -468,7 +468,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
                 title = {
-                    Column {
+                    Column(Modifier.padding(bottom = 8.dp)) { // room below the Idle/Running chip before the messages start
                         // Tapping the title renames the chat, once it is loaded and the bridge is reachable.
                         val canRename = session != null && conn == ConnState.Connected
                         Row(
