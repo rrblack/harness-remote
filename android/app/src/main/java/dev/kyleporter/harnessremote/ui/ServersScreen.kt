@@ -21,12 +21,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -161,7 +163,21 @@ fun ServersScreen(hub: Hub) {
                                 Text(s.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                                 Text(s.baseUrl, color = Gray, fontFamily = Mono, fontSize = 12.sp)
                             }
-                            IconButton(onClick = { confirmDelete = s }) { Icon(Icons.Filled.Delete, "Remove", tint = Gray) }
+                            // Box anchors the menu to the button (inside a bare Row it would pop up at the row's start).
+                            Box {
+                                var menuOpen by remember { mutableStateOf(false) }
+                                IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, "Options", tint = Gray) }
+                                DropdownMenu(
+                                    expanded = menuOpen,
+                                    onDismissRequest = { menuOpen = false },
+                                    containerColor = SurfaceHigh,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Remove", color = OffWhite) },
+                                        onClick = { menuOpen = false; confirmDelete = s },
+                                    )
+                                }
+                            }
                         }
                     }
                 }
