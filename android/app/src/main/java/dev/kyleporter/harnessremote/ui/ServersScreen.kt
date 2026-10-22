@@ -1,8 +1,10 @@
 package dev.kyleporter.harnessremote.ui
 
 import android.os.Build
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,8 +13,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -34,6 +39,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,8 +56,13 @@ import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.Server
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+private enum class PcStatus { Checking, Online, Offline }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -59,6 +70,35 @@ fun ServersScreen(hub: Hub) {
     val servers by hub.servers.collectAsState()
     var adding by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Server?>(null) }
+    var status by remember { mutableStateOf<Map<String, PcStatus>>(emptyMap()) }
+    val scope = rememberCoroutineScope()
+    // The shared client has an 8 s connect timeout and no read timeout; cap each status check below the 5 s
+    // refresh so a sleeping PC settles on "offline" instead of hanging or overlapping the next round.
+    val probeHttp = remember(hub) { hub.http.newBuilder().callTimeout(4, TimeUnit.SECONDS).build() }
+
+    fun refreshAll(list: List<Server>) {
+        if (list.isEmpty()) return
+        // Keep the last known state while re-checking ("..." only for PCs not checked yet), so rows don't flicker.
+        status = list.associate { it.id to (status[it.id] ?: PcStatus.Checking) }
+        scope.launch {
+            list.forEach { s ->
+                launch {
+                    val ok = runCatching { BridgeClient.health(probeHttp, s.baseUrl) }.isSuccess
+                    status = status + (s.id to (if (ok) PcStatus.Online else PcStatus.Offline))
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(servers) {
+        refreshAll(servers)
+        while (isActive) {
+            delay(5_000)
+            val current = hub.servers.value
+            if (current != servers) break
+            refreshAll(current)
+        }
+    }
 
     Scaffold(
         containerColor = Black,
@@ -102,6 +142,21 @@ fun ServersScreen(hub: Hub) {
                         colors = CardDefaults.cardColors(containerColor = Surface),
                     ) {
                         Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                            val st = status[s.id] ?: PcStatus.Checking
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 12.dp)) {
+                                Box(Modifier.size(6.dp).background(if (st == PcStatus.Online) Green else Gray, CircleShape))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    when (st) {
+                                        PcStatus.Online -> "online"
+                                        PcStatus.Offline -> "offline"
+                                        PcStatus.Checking -> "..."
+                                    },
+                                    color = if (st == PcStatus.Online) Green else Gray,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
                             Column(Modifier.weight(1f)) {
                                 Text(s.name, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                                 Text(s.baseUrl, color = Gray, fontFamily = Mono, fontSize = 12.sp)
