@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.28';
+const VERSION = '1.5.29';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -494,8 +494,12 @@ async function fetchJson(url, ms = 1500) {
 }
 
 function lmsPath() {
-  const bundled = path.join(os.homedir(), '.lmstudio', 'bin', IS_WIN ? 'lms.exe' : 'lms');
-  return which('lms') || (fs.existsSync(bundled) ? bundled : null);
+  // Candidates in priority order. Bionic 1.1.9 shares the lms CLI installation with LM Studio,
+  // so also accept Bionic's own extracted copy (where 1.1.8 puts it) as a last resort.
+  const name = IS_WIN ? 'lms.exe' : 'lms';
+  const bundled = path.join(os.homedir(), '.lmstudio', 'bin', name);
+  const bionicBundled = path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'bin', name);
+  return which('lms') || (fs.existsSync(bundled) ? bundled : null) || (fs.existsSync(bionicBundled) ? bionicBundled : null);
 }
 
 const visionModels = new Set();
