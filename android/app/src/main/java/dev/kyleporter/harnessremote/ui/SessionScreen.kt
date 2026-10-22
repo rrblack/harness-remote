@@ -265,7 +265,7 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
                 when {
                     e.text.startsWith("Stopped") -> out += Item.Note("n${e.seq}", "Interrupted", false)
                     e.code == -1 -> out += Item.Note("n${e.seq}", e.text, true)
-                    e.code != null && e.code != 0 -> out += Item.Note("n${e.seq}", "Error · exited with code ${e.code}", true)
+                    e.code != null && e.code != 0 -> out += Item.Note("n${e.seq}", "Session ended (code ${e.code})", false)
                     interactive -> out += Item.Note("n${e.seq}", "Session ended", false)
                 }
             }

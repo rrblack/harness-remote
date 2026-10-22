@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.25';
+const VERSION = '1.5.28';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1513,7 +1513,7 @@ function startProcess(s, harness, prompt) {
     if (p.streamFlush) p.streamFlush();
     if (s.activity) { s.activity = null; broadcastActivity(s); }
     if (procs.get(s.id) === p) procs.delete(s.id);
-    const text = failure ? `Failed to start ${h.command}: ${failure}` : p.stopped || signal ? 'Stopped' : `Exited with code ${code}`;
+    const text = failure ? `Failed to start ${h.command}: ${failure}` : p.stopped || signal ? 'Stopped' : `Session ended (code ${code})`;
     // Close a top-level tool call that never got tool_execution_end (process exited mid-call),
     // so the app gets a terminal result instead of showing it as running forever.
     if (p.openTool) {
@@ -2334,7 +2334,7 @@ function transcriptMarkdown(s) {
     } else if (e.kind === 'answer') {
       out.push(`> **Answer:** ${e.text}`, '');
     } else if (e.kind === 'exit') {
-      if (e.code) out.push(`_${e.code === -1 ? e.text : `Exited with code ${e.code}`}_`, '');
+      if (e.code) out.push(`_${e.code === -1 ? e.text : `Session ended (code ${e.code})`}_`, '');
     } else if (e.text) {
       out.push(`_${e.text.trim()}_`, '');
     }
@@ -3483,7 +3483,7 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
         case 'exit': flush();
           if (/^Stopped/.test(e.text || '')) out.push({ type: 'note', text: 'Interrupted' });
           else if (e.code === -1) out.push({ type: 'note', text: e.text, bad: true });
-          else if (e.code != null && e.code !== 0) out.push({ type: 'note', text: 'Error · exited with code ' + e.code, bad: true });
+          else if (e.code != null && e.code !== 0) out.push({ type: 'note', text: 'Session ended (code ' + e.code + ')' });
           break;
         default: flush(); if (e.text) out.push({ type: 'note', text: e.text });
       }
