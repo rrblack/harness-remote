@@ -62,10 +62,10 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts', 'guard'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts', 'guard'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
-const ONE_SHOT = ['list', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -290,6 +290,23 @@ const AGENT = String.raw`(function (ID, BINDING) {
     const res = await nsRpc('sessions', 'getChatEntriesPage', { ...scope, sessionId, ...(entryId ? { entryId } : {}), limit: { type: 'limitEntry', entryCount: count } });
     const clip = (k, v) => (typeof v === 'string' && v.length > 8000 ? v.slice(0, 8000) + '\n… (' + (v.length - 8000) + ' more characters)' : v);
     return JSON.parse(JSON.stringify({ entries: (res && res.entries) || [], hasMoreBefore: !!(res && res.hasMoreBefore) }, clip));
+  };
+
+  // Read-only live API surface, for bionic-compat-check.mjs (same shape as bionic-api-surface.json).
+  A.surface = () => {
+    const fields = (z) => { try { return Object.keys(shapeOf(z) || {}).sort(); } catch (e) { return []; } };
+    const out = {};
+    const map = { sessions: 'multiplexedNGSessions', projects: 'projects', launcher: 'projectLauncher' };
+    for (const key of Object.keys(map)) {
+      const ifc = (A.ns[key] || {}).iface;
+      if (!ifc) continue;
+      const row = { rpc: {}, signals: {}, channels: {} };
+      for (const [name, ep] of ifc.rpcEndpoints || []) row.rpc[name] = fields(ep.parameter) || [];
+      for (const [name, ep] of ifc.signalEndpoints || []) row.signals[name] = fields(ep.creationParameter) || [];
+      for (const [name, ep] of ifc.channelEndpoints || []) row.channels[name] = fields(ep.creationParameter) || [];
+      out[map[key]] = row;
+    }
+    return out;
   };
 
   // Per-chat shell mode through the sessionConfig writable signal (what the desktop composer's dropdown writes).
@@ -3058,6 +3075,9 @@ async function oneShotWork() {
       projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
       effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
     };
+  }
+  if (MODE === 'surface') {
+    return { surface: await agent('surface') };
   }
   if (MODE === 'create-project') {
     const [name, folder] = MARG;
