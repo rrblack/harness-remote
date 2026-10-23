@@ -1,5 +1,5 @@
 {
-  "_note": "Live API surface of Bionic 1.1.8+10 (2026-10-22), dumped read-only over CDP by bionic-compat-check.mjs. rpc/signals/channels = top-level field names (sorted) of each endpoint parameter.",
+  "_note": "Live API surface of Bionic 1.1.9+6 (2026-10-23), dumped read-only over CDP by bionic-compat-check.mjs. rpc/signals/channels = top-level field names (sorted) of each endpoint parameter.",
   "multiplexedNGSessions": {
     "rpc": {
       "addRoomParticipantSubscription": [
@@ -50,9 +50,23 @@
         "projectIdentifier",
         "sessionId"
       ],
+      "readAttachment": [
+        "device",
+        "identifier",
+        "offset",
+        "projectIdentifier",
+        "sessionId"
+      ],
       "getAttachmentImageDataUrl": [
         "device",
         "identifier",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "pushUserDraft": [
+        "device",
+        "draft",
+        "draftId",
         "projectIdentifier",
         "sessionId"
       ],
@@ -168,10 +182,20 @@
       "sendUserDraft": [
         "device",
         "draft",
+        "draftId",
         "projectIdentifier",
         "sendPolicy",
         "sender",
         "sessionId"
+      ],
+      "sendUserMessage": [
+        "attachments",
+        "device",
+        "projectIdentifier",
+        "sendPolicy",
+        "sender",
+        "sessionId",
+        "text"
       ],
       "importImageFromBase64": [
         "base64",
@@ -186,6 +210,12 @@
         "projectIdentifier"
       ],
       "getImageDataUrl": [
+        "clipboardExport",
+        "device",
+        "fileSha256Base64",
+        "projectIdentifier"
+      ],
+      "getFileAttachmentBase64": [
         "device",
         "fileSha256Base64",
         "projectIdentifier"
@@ -200,6 +230,7 @@
       "scheduleUserTurn": [
         "device",
         "draft",
+        "draftId",
         "projectIdentifier",
         "scheduledForTimestamp",
         "sessionId"
@@ -220,6 +251,7 @@
       ],
       "runModuleSlashCommand": [
         "device",
+        "draftId",
         "projectIdentifier",
         "resolvedSlashCommandId",
         "sendPolicy",
@@ -313,6 +345,7 @@
         "device",
         "entryId",
         "projectIdentifier",
+        "restoreToNewComposerIfOccupied",
         "restoredUserDraft",
         "sessionId",
         "userMessageEntryId"
@@ -323,6 +356,7 @@
         "projectIdentifier",
         "sessionId"
       ],
+      "clearSessionNotificationInterest": [],
       "importImageFromPath": [
         "absoluteFilePath",
         "device",
@@ -348,6 +382,26 @@
         "prioritizePinned",
         "projectIdentifier",
         "query"
+      ],
+      "querySessionsMapped": [
+        "ancestorSessionId",
+        "archived",
+        "device",
+        "includeAncestor",
+        "includeTemporary",
+        "includeTransient",
+        "limit",
+        "page",
+        "parentSessionId",
+        "prioritizePinned",
+        "projectIdentifier",
+        "query",
+        "sideChats"
+      ],
+      "sessionListItem": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
       ],
       "sessionsList": [
         "device",
@@ -408,6 +462,11 @@
         "fileSha256Base64",
         "projectIdentifier"
       ],
+      "userDraftIds": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
       "paletteSessionSearch": [
         "query",
         "windowKey"
@@ -417,6 +476,13 @@
       "watchSessionObservationOutbox": [
         "device",
         "recipientDeviceIdentifier"
+      ],
+      "removeUserDraft": [
+        "device",
+        "draft",
+        "draftId",
+        "projectIdentifier",
+        "sessionId"
       ],
       "watchSession": [
         "device",
