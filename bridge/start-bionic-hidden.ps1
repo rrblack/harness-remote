@@ -22,6 +22,7 @@ public class HrHide {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   public static IntPtr FindMain() {
     IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => {
@@ -77,10 +78,20 @@ if ($node -and (Test-Path $warm)) {
 }
 
 # Safety guard: hide (not minimize) the main window while Bionic is still booting (first 45 s),
-# unless the user has it in the foreground. Never touches the window after that.
+# unless the user has it in the foreground or an open is in progress (show-requested flag fresh).
+# v4: same flag contract as bionic-watch.cs / bionic-show.cs; reliable hide call (SWP_HIDEWINDOW).
+$flagFile = Join-Path $env:USERPROFILE '.harness-remote\show-requested'
+function Test-OpenInProgress {
+  try {
+    if (-not (Test-Path $flagFile)) { return $false }
+    $ts = [long]((Get-Content $flagFile -Raw).Trim())
+    return (([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) - $ts) -lt 15000
+  } catch { return $false }
+}
 $hideCalls = 0
 $deadline = (Get-Date).AddSeconds(45)
 while ((Get-Date) -lt $deadline) {
+  if (Test-OpenInProgress) { Log 'open in progress (flag fresh) -> leaving window alone'; break }
   $procs = @(Get-Process Bionic -ErrorAction SilentlyContinue)
   foreach ($p in $procs) {
     if (-not $p.StartTime -or ((Get-Date) - $p.StartTime).TotalSeconds -gt 45) { continue }
@@ -89,7 +100,8 @@ while ((Get-Date) -lt $deadline) {
     if ([HrHide]::IsWindowVisible($h) -and -not [HrHide]::IsIconic($h)) {
       $fg = [HrHide]::GetForegroundWindow()
       if ($fg -eq $h) { break }   # user is using it; leave it alone
-      [void][HrHide]::ShowWindow($h, 0)   # SW_HIDE
+      # SWP_HIDEWINDOW|SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE = 0x80|0x1|0x2|0x4|0x10
+      [void][HrHide]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x8F)
       $hideCalls++
       break
     }
