@@ -137,8 +137,6 @@ class BionicWatch
       Log("watcher v3 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
       DateTime lastMinLog = DateTime.MinValue;
-      DateTime lastFlagSeen = DateTime.MinValue;
-      const double OPEN_GRACE_S = 10;
       while (true)
       {
         try
@@ -148,13 +146,10 @@ class BionicWatch
           {
             IntPtr h = FindMain();
 
-            // Open lock: while the launcher's flag is fresh (or was seen within the
-            // grace window after an open finished), never hide. This kills the race
-            // where the launcher clears the flag a beat before this watcher sees
-            // the just-opened window.
-            bool flagFresh = ShowRequested();
-            if (flagFresh) lastFlagSeen = DateTime.Now;
-            bool openLocked = flagFresh || (lastFlagSeen != DateTime.MinValue && (DateTime.Now - lastFlagSeen).TotalSeconds < OPEN_GRACE_S);
+            // True only while the launcher is actively opening (it keeps the flag fresh
+            // through the whole open + 5s hold). No grace period: once the open is done,
+            // minimize-to-hide works again immediately.
+            bool openActive = ShowRequested();
 
             if (h == IntPtr.Zero)
             {
@@ -170,13 +165,13 @@ class BionicWatch
               if (h != lastHwnd)
               {
                 lastHwnd = h;
-                if (IsWindowVisible(h) && !openLocked)
+                if (IsWindowVisible(h) && !openActive)
                 {
                   HideWindow(h);
                   Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> kept hidden");
                 }
               }
-              if (IsIconic(h) && !openLocked)
+              if (IsIconic(h) && !openActive)
               {
                 HideWindow(h);
                 if ((DateTime.Now - lastMinLog).TotalSeconds > 1)
