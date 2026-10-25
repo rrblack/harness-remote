@@ -1,31 +1,23 @@
-// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.  v4
+// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.  v5
 // Native winexe so an icon click is instant: no PowerShell, no console box.
 //
 // SAFE by design: only standard user32 window calls. NO hooks of any kind.
 //
-// v4 CONTRACT (pairs with bionic-watch.cs v4; fixes the "pops back up /
-// minimizes right after opening" fight):
+// v5 CONTRACT (pairs with bionic-watch.cs v5):
 //   * The launcher is the ONLY process that SHOWS the window.
 //   * While an open is in progress it keeps the flag file fresh (every
 //     second); when it exits (success or failure) it DELETES the flag.
-//     The watcher never hides while the flag is fresh, so the two can no
-//     longer stomp on each other.
-//   * There is NO blind 5 s hold. The show is verified: it succeeds when
-//     the window is visible and not minimized, and the launcher exits
-//     within ~2 s on the fast path. After that the window belongs to the
-//     user: if they minimize it, it stays hidden.
-//   * If the show fails because the window is stuck (SWP_SHOWWINDOW does
-//     not bring it back), the launcher is allowed to nudge the single
-//     instance ONCE to rebuild the window, then show the new one. The
-//     watcher never nudges, so there is exactly one actor rebuilding:
-//     us, with the "Opening Bionic" popup up.
-//
-// Behavior:
-//   1. Window already open -> instant no-op.
-//   2. Window alive but hidden/minimized -> restore + show in ~200 ms.
-//   3. Window dead or stuck -> nudge single-instance, wait patiently
-//      (popup), show the rebuilt window.
-//   4. Bionic not running at all -> start it hidden (debug port 9222) then as in (3).
+//     The watcher never hides while the flag is fresh, so the two cannot
+//     stomp on each other.
+//   * Fast path (window alive): one atomic SetWindowPlacement show, exit in
+//     ~200 ms. No hold. If the user minimizes right after, it sticks.
+//   * Rebuild path (X was pressed, or the window was stuck): Bionic's
+//     single-instance logic minimizes a freshly rebuilt window late (async,
+//     after we show it). A bounded 3 s hold re-asserts the show during that
+//     window only, keeping the flag fresh so the watcher stays out. After
+//     the hold the window belongs to the user again.
+//   * Show and hide are atomic Win32 state changes (SetWindowPlacement) -
+//     no restore-flash, no stuck "hidden but minimized" states.
 //
 // Logs every step to %USERPROFILE%\.harness-remote\bionic-show.log
 // Build:
@@ -45,6 +37,18 @@ class BionicShow
 {
   delegate bool EnumProc(IntPtr h, IntPtr l);
 
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int x; public int y; }
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct WINDOWPLACEMENT {
+    public int length;
+    public int flags;
+    public int showCmd;
+    public int ptMinimized;
+    public int ptMaximized;
+    public POINT ptNormalPosition;
+    public RECT rcNormalSize;
+  }
+
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
@@ -52,8 +56,12 @@ class BionicShow
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, out WINDOWPLACEMENT p);
+  [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
 
-  const int SW_RESTORE = 9;
+  const int SW_HIDE = 0;
+  const int SW_SHOW = 5;
+  const int SW_SHOWNORMAL = 1;
   const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -64,6 +72,7 @@ class BionicShow
   const byte VK_MENU = 0x12;
   const uint KEYEVENTF_KEYUP = 0x0002;
   const int WAIT_TIMEOUT_MS = 120000;
+  const int REBUILD_HOLD_MS = 4000;
 
   static readonly string ExePath  = @"C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe";
   static readonly string AppDir   = @"C:\Users\Kyle\Documents\Claude Projects\Remote Access App";
@@ -145,20 +154,26 @@ class BionicShow
   }
 
   // Show a window in ANY state (visible / iconic / hidden), with verification.
-  // PROVEN order (hide-test): restore FIRST when minimized, then
-  // SWP_SHOWWINDOW. The old code showed first and restored second, which
-  // left stuck states that neither call could then fix.
+  // v5: atomic SetWindowPlacement (showCmd=SW_SHOW / SW_SHOWNORMAL when
+  // minimized) - one state change, no intermediate flash, no stuck states.
   // Returns true only when the window is verified visible and non-minimized.
   static bool ShowReliable(IntPtr h, int attempts, int sleepMs)
   {
     for (int i = 0; i < attempts; i++)
     {
-      if (IsIconic(h))
+      bool didAtomic = false;
+      WINDOWPLACEMENT p;
+      if (GetWindowPlacement(h, out p))
       {
-        ShowWindow(h, SW_RESTORE);
-        Thread.Sleep(80);
+        p.flags = 0;
+        p.showCmd = IsIconic(h) ? SW_SHOWNORMAL : SW_SHOW;
+        p.ptMinimized = 0;
+        didAtomic = SetWindowPlacement(h, ref p);
       }
-      SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      if (!didAtomic)
+      {
+        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      }
       Thread.Sleep(150);
       if (IsWindowVisible(h) && !IsIconic(h))
       {
@@ -167,8 +182,47 @@ class BionicShow
       }
       if (i + 1 < attempts) Thread.Sleep(sleepMs);
     }
-    Log("ShowReliable: FAILED after " + attempts + " attempts (h=" + h.ToInt64().ToString("X") + ")");
-    return false;
+    // Last resort: the old (working, slightly flashier) order.
+    if (IsIconic(h)) { ShowWindow(h, SW_SHOWNORMAL); Thread.Sleep(80); }
+    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    Thread.Sleep(150);
+    bool ok = IsWindowVisible(h) && !IsIconic(h);
+    Log("ShowReliable: fallback order " + (ok ? "succeeded" : "FAILED (h=" + h.ToInt64().ToString("X") + ")"));
+    return ok;
+  }
+
+  // Bounded hold for the REBUILD path only. Proven from the 13:18 logs:
+  // Bionic's single-instance rebuild is two-stage - it creates the window,
+  // DESTROYS it ~300 ms later, and creates the real one. So the hold must
+  // TRACK the replacement window (re-find every pass), keep the flag fresh
+  // (watcher stays out), and re-show whichever incarnation is minimized or
+  // hidden. ~4 s covers the observed replacement window; fast path never
+  // uses this, so a normal minimize sticks.
+  static void RebuildHold(IntPtr initial)
+  {
+    var sw = Stopwatch.StartNew();
+    IntPtr h = initial;
+    int reasserts = 0;
+    while (sw.ElapsedMilliseconds < REBUILD_HOLD_MS)
+    {
+      Thread.Sleep(300);
+      WriteShowFlag();
+      IntPtr cur = FindMain();
+      if (cur == IntPtr.Zero) { h = IntPtr.Zero; continue; } // transitioning, wait
+      if (cur != h)
+      {
+        h = cur;
+        Log("rebuild hold: window replaced, now tracking hwnd=" + h.ToInt64().ToString("X"));
+      }
+      if (IsIconic(h) || !IsWindowVisible(h))
+      {
+        reasserts++;
+        if (reasserts > 8) { Log("rebuild hold: giving up after " + reasserts + " re-asserts"); return; }
+        Log("rebuild hold: window minimized/hidden by app -> re-showing (" + reasserts + ")");
+        ShowReliable(h, 2, 100);
+      }
+    }
+    Log("rebuild hold: done, " + reasserts + " re-assert(s)");
   }
 
   // Bring the window to the foreground (best effort).
@@ -272,7 +326,7 @@ class BionicShow
           if (ShowReliable(h, 5, 250))
           {
             Foreground(h);
-            Log("=== done, exit 0 (fast path, " + T0.ElapsedMilliseconds + "ms) ===");
+            Log("=== done, exit 0 (fast path, no hold, " + T0.ElapsedMilliseconds + "ms) ===");
             return 0;
           }
 
@@ -285,6 +339,7 @@ class BionicShow
           if (w != IntPtr.Zero && ShowReliable(w, 5, 250))
           {
             Foreground(w);
+            RebuildHold(w);
             Log("=== done, exit 0 (rebuild path, " + T0.ElapsedMilliseconds + "ms) ===");
             return 0;
           }
@@ -326,7 +381,8 @@ class BionicShow
           if (ShowReliable(w, 5, 250))
           {
             Foreground(w);
-            Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
+            RebuildHold(w);
+            Log("=== done, exit 0 (waited, " + T0.ElapsedMilliseconds + "ms) ===");
             return 0;
           }
           Log("window appeared but would not show -> exit 1");
