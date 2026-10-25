@@ -55,6 +55,7 @@ class BionicShow
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, out WINDOWPLACEMENT p);
   [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
@@ -62,6 +63,8 @@ class BionicShow
   const int SW_HIDE = 0;
   const int SW_SHOW = 5;
   const int SW_SHOWNORMAL = 1;
+  const int SW_SHOWMAXIMIZED = 3;
+  const int SW_RESTORE = 9;
   const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -81,6 +84,11 @@ class BionicShow
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-show.log");
   static readonly string FlagPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\show-requested");
+  // Written by the watcher at hide time: the window's maximized state. IsZoomed
+  // does not survive a minimize, so this file is the source of truth for
+  // "was the window maximized when it went away".
+  static readonly string MaximizedPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\window-maximized");
 
   // Tells bionic-watch.exe: an open is in progress, do not hide the window.
   static void WriteShowFlag()
@@ -153,9 +161,31 @@ class BionicShow
     return visible != IntPtr.Zero ? visible : any;
   }
 
-  // Show a window in ANY state (visible / iconic / hidden), with verification.
-  // v5: atomic SetWindowPlacement (showCmd=SW_SHOW / SW_SHOWNORMAL when
-  // minimized) - one state change, no intermediate flash, no stuck states.
+  // SW command that brings a window back in the state the user left it in.
+  // PROVEN requirement: Bionic's window is maximized and its normal position
+  // is (-1,-1) (it has never been restored to a normal state). Showing it
+  // with SW_SHOWNORMAL/SW_RESTORE places it at that invalid position (wrong
+  // size, over the taskbar). A maximized window must ALWAYS come back with
+  // SW_SHOWMAXIMIZED so Windows uses the real maximized geometry.
+  // Use IsZoomed (the reliable maximized API) first; Electron's placement
+  // fields report garbage for ptMinimized/ptMaximized, so they are not
+  // trusted. IsZoomed goes false after a minimize, so the recorded state
+  // (written by the watcher at hide time) is the fallback source of truth.
+  static int ShowCmdFor(IntPtr h)
+  {
+    if (IsZoomed(h)) return SW_SHOWMAXIMIZED; // currently maximized
+    try
+    {
+      if (File.Exists(MaximizedPath) && File.ReadAllText(MaximizedPath).Trim() == "1")
+        return SW_SHOWMAXIMIZED;              // was maximized when it went away
+    }
+    catch { }
+    if (IsIconic(h)) return SW_SHOWNORMAL;    // was minimized -> restore to normal
+    return SW_SHOW;                           // hidden/normal -> show as-is
+  }
+
+  // Show a window in ANY state (visible / iconic / hidden), with verification,
+  // preserving its maximized state.
   // Returns true only when the window is verified visible and non-minimized.
   static bool ShowReliable(IntPtr h, int attempts, int sleepMs)
   {
@@ -166,28 +196,28 @@ class BionicShow
       if (GetWindowPlacement(h, out p))
       {
         p.flags = 0;
-        p.showCmd = IsIconic(h) ? SW_SHOWNORMAL : SW_SHOW;
+        p.showCmd = ShowCmdFor(h);
         p.ptMinimized = 0;
         didAtomic = SetWindowPlacement(h, ref p);
       }
       if (!didAtomic)
       {
-        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ShowWindow(h, ShowCmdFor(h));
       }
       Thread.Sleep(150);
       if (IsWindowVisible(h) && !IsIconic(h))
       {
-        Log("ShowReliable: verified visible after attempt " + (i + 1));
+        Log("ShowReliable: verified visible (showCmd=" + ShowCmdFor(h) + ") after attempt " + (i + 1));
         return true;
       }
       if (i + 1 < attempts) Thread.Sleep(sleepMs);
     }
-    // Last resort: the old (working, slightly flashier) order.
-    if (IsIconic(h)) { ShowWindow(h, SW_SHOWNORMAL); Thread.Sleep(80); }
-    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    Thread.Sleep(150);
+    // Last resort: show + maximize if the placement says maximized.
+    ShowWindow(h, ShowCmdFor(h));
+    Thread.Sleep(80);
+    if (IsIconic(h)) { ShowWindow(h, ShowCmdFor(h)); Thread.Sleep(80); }
     bool ok = IsWindowVisible(h) && !IsIconic(h);
-    Log("ShowReliable: fallback order " + (ok ? "succeeded" : "FAILED (h=" + h.ToInt64().ToString("X") + ")"));
+    Log("ShowReliable: fallback " + (ok ? "succeeded" : "FAILED (h=" + h.ToInt64().ToString("X") + ")"));
     return ok;
   }
 

@@ -51,11 +51,14 @@ class BionicWatch
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
   [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, out WINDOWPLACEMENT p);
   [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
 
   const int SW_HIDE = 0;
+  const int SW_RESTORE = 9;
+  const int SW_SHOWMAXIMIZED = 3;
   const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_HIDEWINDOW = 0x0080;
 
   static readonly string FlagPath = Path.Combine(
@@ -63,6 +66,27 @@ class BionicWatch
   // Fresh = an open is in progress (the launcher keeps it fresh every second
   // while active and deletes it on exit). 15 s covers a launcher that died.
   const long FLAG_FRESH_MS = 15000;
+  // Source of truth for the window's maximized state. IsZoomed() does NOT
+  // survive a minimize (it goes false), and Electron's placement fields are
+  // garbage, so the state at hide time is recorded here and the launcher
+  // reads it when bringing the window back.
+  static readonly string MaximizedPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\window-maximized");
+
+  // Records the STICKY maximized observation (captured while the window was
+  // visible, where IsZoomed is accurate) instead of querying IsZoomed at hide
+  // time - proven: a minimize ALONE clears the zoom state, so at hide time
+  // IsZoomed is already false and would always record "0".
+  static void RecordMaximized(bool maximized)
+  {
+    try
+    {
+      var dir = Path.GetDirectoryName(MaximizedPath);
+      if (dir != null && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+      File.WriteAllText(MaximizedPath, maximized ? "1" : "0");
+    }
+    catch { }
+  }
   static readonly string LogPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-watch.log");
   static readonly DateTime T0 = DateTime.Now;
@@ -145,7 +169,9 @@ class BionicWatch
       if (!IsWindowVisible(h)) return true;
     }
     // Last resort: the old (flashing) order. A flash beats a stuck window.
-    if (IsIconic(h)) { ShowWindow(h, 9); Thread.Sleep(80); }
+    // Placement-aware: a maximized window must be restored maximized, or its
+    // (invalid, -1,-1) normal position leaks into the next open.
+    if (IsIconic(h)) { ShowWindow(h, IsZoomed(h) ? SW_SHOWMAXIMIZED : SW_RESTORE); Thread.Sleep(80); }
     SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
     Thread.Sleep(60);
     return !IsWindowVisible(h);
@@ -168,6 +194,16 @@ class BionicWatch
       DateTime hideBackoffUntil = DateTime.MinValue;
       int consecutiveFails = 0;
 
+      // Sticky maximized state: updated on every poll where the window is
+      // visible (the only time IsZoomed is trustworthy). Survives watcher
+      // restarts by seeding from the last recorded value.
+      bool stickyMaximized = false;
+      try
+      {
+        if (File.Exists(MaximizedPath)) stickyMaximized = File.ReadAllText(MaximizedPath).Trim() == "1";
+      }
+      catch { }
+
       while (true)
       {
         try
@@ -175,6 +211,13 @@ class BionicWatch
           IntPtr h = FindMain();
           if (h != IntPtr.Zero)
           {
+            // Refresh the sticky state ONLY while the window is truly open
+            // (visible AND not minimized). A minimized window is "visible" to
+            // IsWindowVisible, and its IsZoomed is already false, so updating
+            // there would corrupt the sticky value. A hidden window (already
+            // processed) must not update it either.
+            if (IsWindowVisible(h) && !IsIconic(h)) stickyMaximized = IsZoomed(h);
+
             bool openInProgress = ShowRequested();
 
             if (h != lastHwnd)
@@ -189,18 +232,23 @@ class BionicWatch
               {
                 // Boot case (or any window that appeared without an open request):
                 // keep it out of the taskbar instead of popping it open in full.
+                RecordMaximized(stickyMaximized);
                 bool ok = HideWindow(h);
                 Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> " + (ok ? "hidden (atomic, no flash)" : "HIDE FAILED"));
               }
             }
-            else if (IsIconic(h) && !openInProgress)
+            else if (IsIconic(h) && IsWindowVisible(h) && !openInProgress)
             {
-              // User minimized it -> hide it so it leaves the taskbar. NO FLASH.
+              // User minimized it (visible + minimized = the moment of the
+              // minimize click). A hidden+iconic window is ALREADY processed
+              // and must be left alone (no re-hide loop). -> hide it so it
+              // leaves the taskbar. NO FLASH.
               // Cooldown + backoff so a stuck state can never be hammered.
               if (DateTime.Now >= hideBackoffUntil &&
                   (DateTime.Now - lastHideAttempt).TotalMilliseconds >= 2000)
               {
                 lastHideAttempt = DateTime.Now;
+                RecordMaximized(stickyMaximized);
                 bool ok = HideWindow(h);
                 if (ok)
                 {
