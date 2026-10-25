@@ -1,17 +1,19 @@
 // bionic-watch.cs: background window manager for Bionic.
 //
-// SAFE by design: plain polling + standard cross-process Win32 window/menu calls.
+// SAFE by design: plain polling + standard cross-process Win32 window calls.
 // NO hooks, NO code injection into Bionic.
 //
 // What it does (runs hidden at boot, single-instance mutex):
-//   1. Disables the X (close) button on Bionic's window by removing SC_CLOSE from its
-//      system menu. This prevents the one thing that destroys the window (and makes
-//      re-open take ~9 s for Bionic to rebuild). If Bionic ever re-adds it, this
-//      re-removes it. (Reversibility: kill this watcher + restart Bionic = normal X.)
+//   1. Close-stays-closed: X still works normally (it destroys the window). When the
+//      rebuilt window reappears, it is immediately hidden (SW_HIDE) so it leaves the
+//      taskbar and does NOT pop open in full. Exception: if the launcher has a fresh
+//      "show requested" sentinel (you clicked the icon), the window is left for it.
 //   2. Minimize-to-hide: the instant the window is minimized, it is SW_HIDE'd so it
 //      leaves the taskbar entirely. Icon click then re-shows it in ~150 ms.
-//   3. Rebuild nudge: if Bionic is running but has NO window (e.g. Alt+F4 destroyed it),
-//      nudge the single instance so the window recreates.
+//   3. Rebuild nudge: if Bionic is running but has NO window, nudge the single
+//      instance so the window recreates (it will then be hidden per rule 1).
+//
+// Coordination file: %USERPROFILE%\.harness-remote\show-requested (written by bionic-show.exe).
 //
 // Logs to %USERPROFILE%\.harness-remote\bionic-watch.log (self-trimming).
 // Build:
@@ -31,14 +33,14 @@ class BionicWatch
   [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] static extern IntPtr GetSystemMenu(IntPtr h, bool rebuild);
-  [DllImport("user32.dll")] static extern bool RemoveMenu(IntPtr m, uint pos, uint flags);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
 
-  const uint SC_CLOSE = 0xF020;
-  const uint MF_BYCOMMAND = 0;
   const int SW_HIDE = 0;
 
   static readonly string ExePath = @"C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe";
+  static readonly string FlagPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\show-requested");
+  const long FLAG_FRESH_MS = 120000;
   static readonly string LogPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-watch.log");
   static readonly DateTime T0 = DateTime.Now;
@@ -91,13 +93,18 @@ class BionicWatch
     return any;
   }
 
-  // Removes SC_CLOSE from the window's system menu -> X button greys out.
-  // Returns true if an item was actually removed (i.e. it had been (re)enabled).
-  static bool DisableClose(IntPtr h)
+  // True when bionic-show.exe is (or was just) waiting to open the window.
+  static bool ShowRequested()
   {
-    IntPtr menu = GetSystemMenu(h, false);
-    if (menu == IntPtr.Zero) return false;
-    return RemoveMenu(menu, SC_CLOSE, MF_BYCOMMAND);
+    try
+    {
+      var fi = new FileInfo(FlagPath);
+      if (!fi.Exists) return false;
+      long ts;
+      if (!long.TryParse(File.ReadAllText(FlagPath).Trim(), out ts)) return false;
+      return (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - ts) < FLAG_FRESH_MS;
+    }
+    catch { return false; }
   }
 
   static int Main()
@@ -106,10 +113,14 @@ class BionicWatch
     using (var mx = new Mutex(true, "harness-bionic-watch-single-instance", out newMutex))
     {
       if (!newMutex) { Log("another watcher is already running; exiting"); return 0; }
-      Log("watcher v2 started (pid=" + Process.GetCurrentProcess().Id + ")");
+
+      // Snapshot the window that ALREADY exists at startup and never treat it as "new"
+      // (so a watcher restart can never hide the user's active window).
+      IntPtr lastHwnd;
+      try { lastHwnd = FindMain(); } catch { lastHwnd = IntPtr.Zero; }
+      Log("watcher v3 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
       DateTime lastNudge = DateTime.MinValue;
-      IntPtr lastHwnd = new IntPtr(-1);
       while (true)
       {
         try
@@ -135,11 +146,11 @@ class BionicWatch
               if (h != lastHwnd)
               {
                 lastHwnd = h;
-                if (DisableClose(h)) Log("new window " + h.ToInt64().ToString("X") + " -> close button disabled");
-              }
-              else
-              {
-                if (DisableClose(h)) Log("close button was re-enabled by Bionic -> disabled again");
+                if (IsWindowVisible(h) && !ShowRequested())
+                {
+                  ShowWindow(h, SW_HIDE);
+                  Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> kept hidden");
+                }
               }
               if (IsIconic(h))
               {
