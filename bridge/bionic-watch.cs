@@ -1,28 +1,24 @@
-// bionic-watch.cs: background window manager for Bionic.  v4
+// bionic-watch.cs: background window manager for Bionic.  v5
 //
 // SAFE by design: plain polling + standard cross-process Win32 window calls.
 // NO hooks, NO code injection into Bionic.
 //
-// v4 CONTRACT (this fixes the launcher-vs-watcher fight that caused
-// "minimize doesn't work / pops right back up / reopens then closes"):
+// v5 CONTRACT (pairs with bionic-show.cs v5):
 //   * The watcher is the ONLY process that HIDES Bionic's window.
 //   * The launcher (bionic-show.exe) is the ONLY process that SHOWS it.
 //   * They coordinate through ONE flag file:
 //       %USERPROFILE%\.harness-remote\show-requested   (unix-ms timestamp)
 //     The launcher writes it while an open is in progress (refreshed every
 //     second) and DELETES it on exit. While the flag is fresh (< 15 s) the
-//     watcher never touches the window, so the two can no longer stomp on
-//     each other.
-//   * Minimize -> hidden: the instant the window is minimized and no open is
-//     in progress, it is hidden with the PROVEN order (restore first, then
-//     SWP_HIDEWINDOW - see hide-test) so it leaves the taskbar entirely.
-//     Icon click re-shows it in ~150 ms.
+//     watcher never touches the window, so the two cannot stomp on each other.
+//   * Minimize -> hidden, NO FLASH: the hide is one atomic Win32 call
+//     (SetWindowPlacement with showCmd=SW_HIDE, minimized cleared). The old
+//     order (SW_RESTORE first) visibly restored the window for a moment
+//     before hiding it - that was the flash.
 //   * X -> stays gone: the watcher NEVER nudges or re-creates the window.
-//     X destroys the window (Bionic keeps running windowless in the
-//     background); the next icon click rebuilds it (the launcher shows the
-//     "Opening Bionic" popup during that wait). No flash, no pop, ever.
-//   * No blind re-showing, no 10 s grace windows: if the user minimized,
-//     the hide sticks immediately.
+//     X destroys the window (Bionic keeps running windowless); the next icon
+//     click rebuilds it (the launcher shows the "Opening Bionic" popup and a
+//     bounded hold covers Bionic's late minimize of rebuilt windows).
 //
 // Logs to %USERPROFILE%\.harness-remote\bionic-watch.log (self-trimming).
 // Build:
@@ -38,14 +34,28 @@ class BionicWatch
 {
   delegate bool EnumProc(IntPtr h, IntPtr l);
 
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int x; public int y; }
+  [StructLayout(LayoutKind.Sequential)] struct RECT { public int left, top, right, bottom; }
+  [StructLayout(LayoutKind.Sequential)] struct WINDOWPLACEMENT {
+    public int length;
+    public int flags;
+    public int showCmd;
+    public int ptMinimized;
+    public int ptMaximized;
+    public POINT ptNormalPosition;
+    public RECT rcNormalSize;
+  }
+
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, out WINDOWPLACEMENT p);
+  [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
 
-  const int SW_RESTORE = 9;
+  const int SW_HIDE = 0;
   const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_HIDEWINDOW = 0x0080;
 
   static readonly string FlagPath = Path.Combine(
@@ -105,24 +115,39 @@ class BionicWatch
     catch { return false; }
   }
 
-  // Reliable hide, PROVEN order (hide-test): when the window is minimized,
-  // RESTORE it first, then SWP_HIDEWINDOW. The old order (hide first, then
-  // restore) left Chromium windows stuck in "hidden but iconic" and made
-  // this watcher hammer them every 300 ms (see the 12:31 log spam).
-  // Verifies the result and retries; returns true when it ended not visible.
+  // Reliable hide, v5: ONE atomic call. SetWindowPlacement with
+  // showCmd=SW_HIDE and ptMinimized cleared takes a minimized window straight
+  // to hidden with no intermediate visible state - no restore flash.
+  // (The old restore-first order worked but visibly flashed the window.)
+  // Verifies the result, retries, and only as a last resort falls back to the
+  // old flashing order so a stuck state can never win.
   static bool HideWindow(IntPtr h)
   {
     for (int attempt = 0; attempt < 3; attempt++)
     {
-      if (IsIconic(h))
+      bool didAtomic = false;
+      WINDOWPLACEMENT p;
+      if (GetWindowPlacement(h, out p))
       {
-        ShowWindow(h, SW_RESTORE);
-        Thread.Sleep(80);
+        p.flags = 0;
+        p.showCmd = SW_HIDE;
+        p.ptMinimized = 0;
+        // ptMaximized is left as-is: a maximized window stays maximized while
+        // hidden and comes back maximized. Forcing it to 0 would un-maximize
+        // (and flash) the window.
+        didAtomic = SetWindowPlacement(h, ref p);
       }
-      SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+      if (!didAtomic)
+      {
+        SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+      }
       Thread.Sleep(60);
       if (!IsWindowVisible(h)) return true;
     }
+    // Last resort: the old (flashing) order. A flash beats a stuck window.
+    if (IsIconic(h)) { ShowWindow(h, 9); Thread.Sleep(80); }
+    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    Thread.Sleep(60);
     return !IsWindowVisible(h);
   }
 
@@ -137,7 +162,7 @@ class BionicWatch
       // (so a watcher restart can never hide the user's active window).
       IntPtr lastHwnd;
       try { lastHwnd = FindMain(); } catch { lastHwnd = IntPtr.Zero; }
-      Log("watcher v4 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
+      Log("watcher v5 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
       DateTime lastHideAttempt = DateTime.MinValue;
       DateTime hideBackoffUntil = DateTime.MinValue;
@@ -165,12 +190,12 @@ class BionicWatch
                 // Boot case (or any window that appeared without an open request):
                 // keep it out of the taskbar instead of popping it open in full.
                 bool ok = HideWindow(h);
-                Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> " + (ok ? "hidden" : "HIDE FAILED"));
+                Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> " + (ok ? "hidden (atomic, no flash)" : "HIDE FAILED"));
               }
             }
             else if (IsIconic(h) && !openInProgress)
             {
-              // User minimized it -> hide it so it leaves the taskbar.
+              // User minimized it -> hide it so it leaves the taskbar. NO FLASH.
               // Cooldown + backoff so a stuck state can never be hammered.
               if (DateTime.Now >= hideBackoffUntil &&
                   (DateTime.Now - lastHideAttempt).TotalMilliseconds >= 2000)
@@ -180,7 +205,7 @@ class BionicWatch
                 if (ok)
                 {
                   consecutiveFails = 0;
-                  Log("window minimized -> hidden (left taskbar)");
+                  Log("window minimized -> hidden (atomic, no flash)");
                 }
                 else
                 {
@@ -204,7 +229,7 @@ class BionicWatch
           else
           {
             // Window destroyed (X) or Bionic not running.
-            // v4: do NOTHING. No nudge, ever. The window stays gone and Bionic
+            // v5: do NOTHING. No nudge, ever. The window stays gone and Bionic
             // keeps running windowless; the launcher rebuilds it on icon click.
             if (lastHwnd != IntPtr.Zero)
             {
@@ -214,7 +239,7 @@ class BionicWatch
           }
         }
         catch (Exception ex) { Log("loop error: " + ex.Message); }
-        Thread.Sleep(300);
+        Thread.Sleep(100);
       }
     }
   }
