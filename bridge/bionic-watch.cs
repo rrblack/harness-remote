@@ -34,8 +34,11 @@ class BionicWatch
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
   const int SW_HIDE = 0;
+  const int SW_RESTORE = 9;
+  const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_HIDEWINDOW = 0x0080;
 
   static readonly string ExePath = @"C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe";
   static readonly string FlagPath = Path.Combine(
@@ -93,6 +96,19 @@ class BionicWatch
     return any;
   }
 
+  // Reliable hide. SW_HIDE alone leaves minimized Chromium windows stuck in a
+  // "hidden but iconic" state (proven in hide-test) that reappears in the taskbar;
+  // SetWindowPos SWP_HIDEWINDOW (with a restore first when stuck) fully cleans it.
+  static void HideWindow(IntPtr h)
+  {
+    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    if (IsIconic(h))
+    {
+      ShowWindow(h, SW_RESTORE);
+      SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+    }
+  }
+
   // True when bionic-show.exe is (or was just) waiting to open the window.
   static bool ShowRequested()
   {
@@ -121,6 +137,9 @@ class BionicWatch
       Log("watcher v3 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
       DateTime lastNudge = DateTime.MinValue;
+      DateTime lastMinLog = DateTime.MinValue;
+      DateTime lastFlagSeen = DateTime.MinValue;
+      const double OPEN_GRACE_S = 10;
       while (true)
       {
         try
@@ -130,6 +149,14 @@ class BionicWatch
           {
             IntPtr h = FindMain();
             bool booting = (DateTime.Now - oldest).TotalSeconds < 45;
+
+            // Open lock: while the launcher's flag is fresh (or was seen within the
+            // grace window after an open finished), never hide. This kills the race
+            // where the launcher clears the flag a beat before this watcher sees
+            // the just-opened window.
+            bool flagFresh = ShowRequested();
+            if (flagFresh) lastFlagSeen = DateTime.Now;
+            bool openLocked = flagFresh || (lastFlagSeen != DateTime.MinValue && (DateTime.Now - lastFlagSeen).TotalSeconds < OPEN_GRACE_S);
 
             if (h == IntPtr.Zero)
             {
@@ -146,16 +173,20 @@ class BionicWatch
               if (h != lastHwnd)
               {
                 lastHwnd = h;
-                if (IsWindowVisible(h) && !ShowRequested())
+                if (IsWindowVisible(h) && !openLocked)
                 {
-                  ShowWindow(h, SW_HIDE);
+                  HideWindow(h);
                   Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> kept hidden");
                 }
               }
-              if (IsIconic(h))
+              if (IsIconic(h) && !openLocked)
               {
-                ShowWindow(h, SW_HIDE);
-                Log("window minimized -> hidden (left taskbar)");
+                HideWindow(h);
+                if ((DateTime.Now - lastMinLog).TotalSeconds > 1)
+                {
+                  lastMinLog = DateTime.Now;
+                  Log("window minimized -> hidden (left taskbar)");
+                }
               }
             }
           }
@@ -165,7 +196,7 @@ class BionicWatch
           }
         }
         catch (Exception ex) { Log("loop error: " + ex.Message); }
-        Thread.Sleep(400);
+        Thread.Sleep(300);
       }
     }
   }
