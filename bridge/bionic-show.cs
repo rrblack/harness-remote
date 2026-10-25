@@ -35,6 +35,10 @@ class BionicShow
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+  const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_SHOWWINDOW = 0x0040;
+  const int HOLD_MS = 5000;
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -127,8 +131,10 @@ class BionicShow
   static bool Show(IntPtr h)
   {
     bool vis = IsWindowVisible(h), iconic = IsIconic(h);
-    bool sw = ShowWindow(h, 9); // SW_RESTORE (also unhides)
-    Log("Show: h=" + h.ToInt64().ToString("X") + " before(vis=" + vis + ",iconic=" + iconic + ") SW_RESTORE=" + sw);
+    // SWP_SHOWWINDOW is the reliable show (works even from a stuck hidden+iconic state).
+    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_SHOWWINDOW);
+    if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE if still minimized
+    Log("Show: h=" + h.ToInt64().ToString("X") + " before(vis=" + vis + ",iconic=" + iconic + ") SWP_SHOWWINDOW done");
     Thread.Sleep(120);
     bool fg = SetForegroundWindow(h);
     if (!fg)
@@ -150,6 +156,24 @@ class BionicShow
     }
     Log("after: vis=" + IsWindowVisible(h) + " fgIsBionic=" + (GetForegroundWindow() == h) + " took=" + T0.ElapsedMilliseconds + "ms");
     return true;
+  }
+
+  // Show, then hold: Bionic sometimes minimizes a window late (async single-instance
+  // logic). Re-assert on every pass, and keep the open-lock flag fresh for the watcher.
+  static void ShowAndHold(IntPtr h)
+  {
+    Show(h);
+    var sw = Stopwatch.StartNew();
+    while (sw.ElapsedMilliseconds < HOLD_MS)
+    {
+      Thread.Sleep(1000);
+      WriteShowFlag();
+      if (IsIconic(h) || !IsWindowVisible(h))
+      {
+        Log("hold: window got minimized/hidden again -> re-shown");
+        Show(h);
+      }
+    }
   }
 
   // Waits for the window with a small floating "Opening Bionic..." popup (no taskbar entry).
@@ -216,9 +240,14 @@ class BionicShow
       IntPtr h = FindMain();
       if (h != IntPtr.Zero)
       {
-        Show(h);
-        Log("=== done, exit 0 (fast path, " + T0.ElapsedMilliseconds + "ms) ===");
-        return 0;
+        WriteShowFlag();
+        try
+        {
+          ShowAndHold(h);
+          Log("=== done, exit 0 (fast path, " + T0.ElapsedMilliseconds + "ms) ===");
+          return 0;
+        }
+        finally { ClearShowFlag(); }
       }
 
       // 2) No window: start Bionic (hidden) if dead, else nudge the single instance.
@@ -247,7 +276,7 @@ class BionicShow
         IntPtr w = WaitWithPopup(WAIT_TIMEOUT_MS, 300, true);
         if (w != IntPtr.Zero)
         {
-          Show(w);
+          ShowAndHold(w);
           Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
           return 0;
         }
