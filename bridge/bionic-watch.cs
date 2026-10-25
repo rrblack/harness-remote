@@ -136,7 +136,6 @@ class BionicWatch
       try { lastHwnd = FindMain(); } catch { lastHwnd = IntPtr.Zero; }
       Log("watcher v3 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
-      DateTime lastNudge = DateTime.MinValue;
       DateTime lastMinLog = DateTime.MinValue;
       DateTime lastFlagSeen = DateTime.MinValue;
       const double OPEN_GRACE_S = 10;
@@ -148,7 +147,6 @@ class BionicWatch
           if (BionicRunning(out oldest))
           {
             IntPtr h = FindMain();
-            bool booting = (DateTime.Now - oldest).TotalSeconds < 45;
 
             // Open lock: while the launcher's flag is fresh (or was seen within the
             // grace window after an open finished), never hide. This kills the race
@@ -160,13 +158,12 @@ class BionicWatch
 
             if (h == IntPtr.Zero)
             {
+              // Window was destroyed (X close). Deliberately DO NOT nudge a rebuild here:
+              // a rebuild pops the window back visible for a moment (the "reopens then
+              // closes" flash). Instead leave Bionic windowless (it runs fine in the
+              // background) and let the LAUNCHER rebuild it on icon click, where the wait
+              // is expected (Opening Bionic... popup).
               lastHwnd = IntPtr.Zero;
-              if (!booting && (DateTime.Now - lastNudge).TotalSeconds > 20)
-              {
-                lastNudge = DateTime.Now;
-                Process.Start(ExePath);
-                Log("window missing while Bionic running -> nudged single-instance");
-              }
             }
             else
             {
