@@ -50,6 +50,23 @@ class BionicShow
   static readonly string Launcher = AppDir + @"\launch-bionic-hidden.vbs";
   static readonly string LogPath  = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-show.log");
+  static readonly string FlagPath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\show-requested");
+
+  // Tells bionic-watch.exe: an open is in progress, do not hide the window.
+  static void WriteShowFlag()
+  {
+    try
+    {
+      File.WriteAllText(FlagPath, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString());
+    }
+    catch { }
+  }
+
+  static void ClearShowFlag()
+  {
+    try { if (File.Exists(FlagPath)) File.Delete(FlagPath); } catch { }
+  }
 
   static readonly Stopwatch T0 = Stopwatch.StartNew();
 
@@ -136,7 +153,7 @@ class BionicShow
   }
 
   // Waits for the window with a small floating "Opening Bionic..." popup (no taskbar entry).
-  static IntPtr WaitWithPopup(int timeoutMs, int tickMs)
+  static IntPtr WaitWithPopup(int timeoutMs, int tickMs, bool keepFlagFresh)
   {
     var f = new Form();
     f.FormBorderStyle = FormBorderStyle.None;
@@ -172,6 +189,7 @@ class BionicShow
         {
           secsShown = s;
           lbl.Text = "Opening Bionic\u2026  (" + s + "s)";
+          if (keepFlagFresh && s % 5 == 0) WriteShowFlag();
         }
         Application.DoEvents();
         Thread.Sleep(tickMs);
@@ -222,19 +240,28 @@ class BionicShow
       }
 
       // 3) Wait patiently for the window; show it the moment it appears.
-      IntPtr w = WaitWithPopup(WAIT_TIMEOUT_MS, 300);
-      if (w != IntPtr.Zero)
+      //    Flag is set so the watcher does not hide the window while we wait.
+      WriteShowFlag();
+      try
       {
-        Show(w);
-        Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
-        return 0;
-      }
+        IntPtr w = WaitWithPopup(WAIT_TIMEOUT_MS, 300, true);
+        if (w != IntPtr.Zero)
+        {
+          Show(w);
+          Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
+          return 0;
+        }
 
-      Log("=== done, exit 1 (window never appeared in " + WAIT_TIMEOUT_MS / 1000 + "s) ===");
-      MessageBox.Show(
-        "Bionic is starting, but its window has not appeared yet.\n\nClick OK and try the icon again in a few seconds.",
-        "Opening Bionic", MessageBoxButtons.OK, MessageBoxIcon.Information);
-      return 1;
+        Log("=== done, exit 1 (window never appeared in " + WAIT_TIMEOUT_MS / 1000 + "s) ===");
+        MessageBox.Show(
+          "Bionic is starting, but its window has not appeared yet.\n\nClick OK and try the icon again in a few seconds.",
+          "Opening Bionic", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        return 1;
+      }
+      finally
+      {
+        ClearShowFlag();
+      }
     }
     catch (Exception ex)
     {
