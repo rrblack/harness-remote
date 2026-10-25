@@ -136,7 +136,10 @@ class BionicWatch
       try { lastHwnd = FindMain(); } catch { lastHwnd = IntPtr.Zero; }
       Log("watcher v3 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
+      DateTime lastNudge = DateTime.MinValue;
       DateTime lastMinLog = DateTime.MinValue;
+      DateTime lastFlagSeen = DateTime.MinValue;
+      const double OPEN_GRACE_S = 10;
       while (true)
       {
         try
@@ -145,33 +148,38 @@ class BionicWatch
           if (BionicRunning(out oldest))
           {
             IntPtr h = FindMain();
+            bool booting = (DateTime.Now - oldest).TotalSeconds < 45;
 
-            // True only while the launcher is actively opening (it keeps the flag fresh
-            // through the whole open + 5s hold). No grace period: once the open is done,
-            // minimize-to-hide works again immediately.
-            bool openActive = ShowRequested();
+            // Open lock: while the launcher's flag is fresh (or was seen within the
+            // grace window after an open finished), never hide. This kills the race
+            // where the launcher clears the flag a beat before this watcher sees
+            // the just-opened window.
+            bool flagFresh = ShowRequested();
+            if (flagFresh) lastFlagSeen = DateTime.Now;
+            bool openLocked = flagFresh || (lastFlagSeen != DateTime.MinValue && (DateTime.Now - lastFlagSeen).TotalSeconds < OPEN_GRACE_S);
 
             if (h == IntPtr.Zero)
             {
-              // Window was destroyed (X close). Deliberately DO NOT nudge a rebuild here:
-              // a rebuild pops the window back visible for a moment (the "reopens then
-              // closes" flash). Instead leave Bionic windowless (it runs fine in the
-              // background) and let the LAUNCHER rebuild it on icon click, where the wait
-              // is expected (Opening Bionic... popup).
               lastHwnd = IntPtr.Zero;
+              if (!booting && (DateTime.Now - lastNudge).TotalSeconds > 20)
+              {
+                lastNudge = DateTime.Now;
+                Process.Start(ExePath);
+                Log("window missing while Bionic running -> nudged single-instance");
+              }
             }
             else
             {
               if (h != lastHwnd)
               {
                 lastHwnd = h;
-                if (IsWindowVisible(h) && !openActive)
+                if (IsWindowVisible(h) && !openLocked)
                 {
                   HideWindow(h);
                   Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> kept hidden");
                 }
               }
-              if (IsIconic(h) && !openActive)
+              if (IsIconic(h) && !openLocked)
               {
                 HideWindow(h);
                 if ((DateTime.Now - lastMinLog).TotalSeconds > 1)
