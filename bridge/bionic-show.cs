@@ -1,15 +1,31 @@
-// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.
+// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.  v4
 // Native winexe so an icon click is instant: no PowerShell, no console box.
 //
-// SAFE by design: only standard user32 window calls (FindWindow/ShowWindow/SetForegroundWindow).
-// NO window hooks of any kind.
+// SAFE by design: only standard user32 window calls. NO hooks of any kind.
+//
+// v4 CONTRACT (pairs with bionic-watch.cs v4; fixes the "pops back up /
+// minimizes right after opening" fight):
+//   * The launcher is the ONLY process that SHOWS the window.
+//   * While an open is in progress it keeps the flag file fresh (every
+//     second); when it exits (success or failure) it DELETES the flag.
+//     The watcher never hides while the flag is fresh, so the two can no
+//     longer stomp on each other.
+//   * There is NO blind 5 s hold. The show is verified: it succeeds when
+//     the window is visible and not minimized, and the launcher exits
+//     within ~2 s on the fast path. After that the window belongs to the
+//     user: if they minimize it, it stays hidden.
+//   * If the show fails because the window is stuck (SWP_SHOWWINDOW does
+//     not bring it back), the launcher is allowed to nudge the single
+//     instance ONCE to rebuild the window, then show the new one. The
+//     watcher never nudges, so there is exactly one actor rebuilding:
+//     us, with the "Opening Bionic" popup up.
 //
 // Behavior:
-//   1. Bionic window exists (visible, hidden, or minimized) -> restore + foreground (~150 ms).
-//   2. Bionic running but its window was destroyed -> nudge the single-instance and wait
-//      patiently (up to 120 s) with a small "Opening Bionic..." popup; the window is shown
-//      the moment it reappears.
-//   3. Bionic not running at all -> start it hidden (with the harness debug port) and wait as in (2).
+//   1. Window already open -> instant no-op.
+//   2. Window alive but hidden/minimized -> restore + show in ~200 ms.
+//   3. Window dead or stuck -> nudge single-instance, wait patiently
+//      (popup), show the rebuilt window.
+//   4. Bionic not running at all -> start it hidden (debug port 9222) then as in (3).
 //
 // Logs every step to %USERPROFILE%\.harness-remote\bionic-show.log
 // Build:
@@ -37,8 +53,8 @@ class BionicShow
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
-  const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_SHOWWINDOW = 0x0040;
-  const int HOLD_MS = 5000;
+  const int SW_RESTORE = 9;
+  const uint SWP_NOSIZE = 0x0001, SWP_NOMOVE = 0x0002, SWP_NOZORDER = 0x0004, SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
@@ -128,14 +144,36 @@ class BionicShow
     return visible != IntPtr.Zero ? visible : any;
   }
 
-  static bool Show(IntPtr h)
+  // Show a window in ANY state (visible / iconic / hidden), with verification.
+  // PROVEN order (hide-test): restore FIRST when minimized, then
+  // SWP_SHOWWINDOW. The old code showed first and restored second, which
+  // left stuck states that neither call could then fix.
+  // Returns true only when the window is verified visible and non-minimized.
+  static bool ShowReliable(IntPtr h, int attempts, int sleepMs)
   {
-    bool vis = IsWindowVisible(h), iconic = IsIconic(h);
-    // SWP_SHOWWINDOW is the reliable show (works even from a stuck hidden+iconic state).
-    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_SHOWWINDOW);
-    if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE if still minimized
-    Log("Show: h=" + h.ToInt64().ToString("X") + " before(vis=" + vis + ",iconic=" + iconic + ") SWP_SHOWWINDOW done");
-    Thread.Sleep(120);
+    for (int i = 0; i < attempts; i++)
+    {
+      if (IsIconic(h))
+      {
+        ShowWindow(h, SW_RESTORE);
+        Thread.Sleep(80);
+      }
+      SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      Thread.Sleep(150);
+      if (IsWindowVisible(h) && !IsIconic(h))
+      {
+        Log("ShowReliable: verified visible after attempt " + (i + 1));
+        return true;
+      }
+      if (i + 1 < attempts) Thread.Sleep(sleepMs);
+    }
+    Log("ShowReliable: FAILED after " + attempts + " attempts (h=" + h.ToInt64().ToString("X") + ")");
+    return false;
+  }
+
+  // Bring the window to the foreground (best effort).
+  static void Foreground(IntPtr h)
+  {
     bool fg = SetForegroundWindow(h);
     if (!fg)
     {
@@ -154,30 +192,12 @@ class BionicShow
         }
       }
     }
-    Log("after: vis=" + IsWindowVisible(h) + " fgIsBionic=" + (GetForegroundWindow() == h) + " took=" + T0.ElapsedMilliseconds + "ms");
-    return true;
-  }
-
-  // Show, then hold: Bionic sometimes minimizes a window late (async single-instance
-  // logic). Re-assert on every pass, and keep the open-lock flag fresh for the watcher.
-  static void ShowAndHold(IntPtr h)
-  {
-    Show(h);
-    var sw = Stopwatch.StartNew();
-    while (sw.ElapsedMilliseconds < HOLD_MS)
-    {
-      Thread.Sleep(1000);
-      WriteShowFlag();
-      if (IsIconic(h) || !IsWindowVisible(h))
-      {
-        Log("hold: window got minimized/hidden again -> re-shown");
-        Show(h);
-      }
-    }
+    Log("Foreground: fgIsBionic=" + (GetForegroundWindow() == h));
   }
 
   // Waits for the window with a small floating "Opening Bionic..." popup (no taskbar entry).
-  static IntPtr WaitWithPopup(int timeoutMs, int tickMs, bool keepFlagFresh)
+  // ignoreHwnd: skip this specific (stuck) window and wait for a rebuilt one.
+  static IntPtr WaitWithPopup(int timeoutMs, int tickMs, bool keepFlagFresh, IntPtr ignoreHwnd)
   {
     var f = new Form();
     f.FormBorderStyle = FormBorderStyle.None;
@@ -203,9 +223,9 @@ class BionicShow
       while (sw.ElapsedMilliseconds < timeoutMs)
       {
         found = FindMain();
-        if (found != IntPtr.Zero)
+        if (found != IntPtr.Zero && found != ignoreHwnd)
         {
-          Log("WaitWithPopup: window appeared after " + (int)sw.ElapsedMilliseconds + "ms");
+          Log("WaitWithPopup: window appeared after " + (int)sw.ElapsedMilliseconds + "ms (hwnd=" + found.ToInt64().ToString("X") + ")");
           break;
         }
         int s = (int)(sw.ElapsedMilliseconds / 1000);
@@ -236,16 +256,43 @@ class BionicShow
 
     try
     {
-      // 1) Fast path: window exists (visible, hidden, or minimized) -> show it.
+      // 1) Fast path: window exists (visible, hidden, or minimized).
       IntPtr h = FindMain();
       if (h != IntPtr.Zero)
       {
+        if (IsWindowVisible(h) && !IsIconic(h))
+        {
+          Log("window already open -> no-op");
+          return 0;
+        }
+
         WriteShowFlag();
         try
         {
-          ShowAndHold(h);
-          Log("=== done, exit 0 (fast path, " + T0.ElapsedMilliseconds + "ms) ===");
-          return 0;
+          if (ShowReliable(h, 5, 250))
+          {
+            Foreground(h);
+            Log("=== done, exit 0 (fast path, " + T0.ElapsedMilliseconds + "ms) ===");
+            return 0;
+          }
+
+          // Stuck window: the show could not be verified. Rebuild it.
+          Log("fast show failed (window stuck) -> nudging single-instance to rebuild");
+          try { Process.Start(ExePath); Log("nudged single-instance (rebuild)"); }
+          catch (Exception ex) { Log("nudge failed: " + ex.Message); }
+
+          IntPtr w = WaitWithPopup(90000, 300, true, h);
+          if (w != IntPtr.Zero && ShowReliable(w, 5, 250))
+          {
+            Foreground(w);
+            Log("=== done, exit 0 (rebuild path, " + T0.ElapsedMilliseconds + "ms) ===");
+            return 0;
+          }
+          Log("=== done, exit 1 (rebuild path failed) ===");
+          MessageBox.Show(
+            "Bionic rebuilt its window but it could not be brought up.\n\nClick the icon again in a few seconds.",
+            "Opening Bionic", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          return 1;
         }
         finally { ClearShowFlag(); }
       }
@@ -273,12 +320,20 @@ class BionicShow
       WriteShowFlag();
       try
       {
-        IntPtr w = WaitWithPopup(WAIT_TIMEOUT_MS, 300, true);
+        IntPtr w = WaitWithPopup(WAIT_TIMEOUT_MS, 300, true, IntPtr.Zero);
         if (w != IntPtr.Zero)
         {
-          ShowAndHold(w);
-          Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
-          return 0;
+          if (ShowReliable(w, 5, 250))
+          {
+            Foreground(w);
+            Log("=== done, exit 0 (waited " + T0.ElapsedMilliseconds + "ms) ===");
+            return 0;
+          }
+          Log("window appeared but would not show -> exit 1");
+          MessageBox.Show(
+            "Bionic is running, but its window would not appear.\n\nClick the icon again in a few seconds.",
+            "Opening Bionic", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          return 1;
         }
 
         Log("=== done, exit 1 (window never appeared in " + WAIT_TIMEOUT_MS / 1000 + "s) ===");
