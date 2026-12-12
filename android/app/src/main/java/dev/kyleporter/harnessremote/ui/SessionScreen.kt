@@ -19,6 +19,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import dev.kyleporter.harnessremote.net.paidLabel
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -348,6 +349,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val snackbar = remember { SnackbarHostState() }
     var bionicCreating by remember { mutableStateOf(false) }
     var bionicError by remember { mutableStateOf<String?>(null) }
+    // The chat's real approval method + effort, read from the bridge when the settings dialog opens.
+    var bionicApprovalNow by remember { mutableStateOf("") }
+    var bionicEffortNow by remember { mutableStateOf("") }
+    LaunchedEffect(showSettings, id) {
+        bionicApprovalNow = ""
+        bionicEffortNow = ""
+        if (showSettings && harness?.id == "bionic") {
+            runCatching { client.bionicChatStatus(id) }.onSuccess { o ->
+                bionicApprovalNow = o.optString("shellMode")
+                bionicEffortNow = o.optString("effort")
+            }
+        }
+    }
     // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
     LaunchedEffect(error) {
         val e = error ?: return@LaunchedEffect
@@ -424,6 +438,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         if (!follow) return@LaunchedEffect
         snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
             if (canScrollForward) listState.scrollBy(100_000f)
+        }
+    }
+    // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
+    // collector on the frame AFTER layout grew the list, so every ~80 ms bridge batch showed one late
+    // frame of un-pinned content (the visible bounce). This loop pins within the frame the growth lands.
+    LaunchedEffect(listState, follow, session?.busy == true) {
+        if (!follow || session?.busy != true) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { }
+            if (listState.canScrollForward) listState.scrollBy(100_000f)
         }
     }
 
@@ -753,6 +777,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onModel = { model, provider -> act { client.setModel(id, model, provider) } },
             onEffort = { level -> act { client.setEffort(id, level) } },
             onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
+            bionicApprovalMode = if (isBionic) bionicApprovalNow else "",
+            bionicCurrentEffort = if (isBionic) bionicEffortNow else "",
             showReviewer = harness.mode == "rpc" && !isBionic,
             reviewOn = session.review,
             reviewModel = session.reviewModel,

@@ -489,6 +489,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         request("bionic-set-shell-mode", timeoutMs = 45_000) { put("id", id); put("mode", mode) }
     }
 
+    /** The chat's current approval method and effort as Bionic reports them ("" = unknown or default). */
+    suspend fun bionicChatStatus(id: String): JSONObject = request("bionic-get-chat-status", timeoutMs = 45_000) { put("id", id) }
+
     suspend fun bionicRenameChat(project: String, session: String, name: String) {
         request("bionic-rename", timeoutMs = 45_000) { put("project", project); put("session", session); put("name", name) }
     }
