@@ -488,7 +488,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(listState, follow) {
         if (!follow) return@LaunchedEffect
         snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
-            if (canScrollForward) listState.scrollBy(100_000f)
+            // Pin in steps until the list truly cannot scroll further: one big scrollBy lands mid-list when
+            // the extent is still growing (lazy items compose below the viewport), and the collector only
+            // wakes on transitions, so a chat opened on a long history used to sit mid-message.
+            if (canScrollForward) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
         }
     }
     // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
