@@ -1,0 +1,19 @@
+DISPLAY:
+None.
+
+SYSTEM:
+None.
+
+AWAYMODE:
+None.
+
+EXECUTION:
+[PROCESS] \Device\HarddiskVolume3\Program Files\WindowsApps\Claude_3.6556.2.0_x64__pzs8sxrjxfjjc\app\claude.exe
+Electron
+
+PERFBOOST:
+None.
+
+ACTIVELOCKSCREEN:
+None.
+

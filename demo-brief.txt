@@ -1,0 +1,82 @@
+# Task: build a polished 1080p demo video of the Harness Remote app
+
+You are on Kyle's Windows PC. Build a complete, stylish, "official product demo" quality
+video of the Harness Remote Android app (a remote-control app for Bionic AI agent sessions
+and direct Claude API sessions, through a local bridge). Output: a final demo.mp4
+(1920x1080, 30fps, H.264, under 40MB, roughly 60-100s) with music, text panels and
+transitions, ready to embed in a GitHub README.
+
+## Tools (present or being installed now)
+- ffmpeg (full build) on PATH.
+- adb (Google.PlatformTools) and scrcpy (Genymobile.scrcpy) are being installed via winget.
+  Check with `adb version` / `scrcpy --version`. If not on PATH, check
+  C:\Users\Kyle\AppData\Local\Microsoft\WinGet\Links\ and use the full path there.
+- Python: use `py -3`. Pillow and numpy are available. `py -3 -m pip install qrcode` is allowed.
+- Phone: connected to this PC via adb. Verify `adb devices` shows exactly 1 device BEFORE recording.
+- Bridge is live on http://127.0.0.1:8787. Bionic desktop is running (1.1.9). The app is installed on the phone.
+
+## Work in this folder (create it, keep everything inside it)
+C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\
+
+## Deliverables
+1. make_assets.py -> assets/
+   - bg_1920x1080.png: dark sleek product background. Near-black vertical gradient
+     (#05060a to #0b0f1a), very subtle dot grid, one soft radial glow (indigo #6366f1,
+     low alpha) positioned behind where the phone will sit, one thin accent line. No text.
+   - panel_sceneN.png (per scene, ~1000x1080, transparent background): left-side text block:
+     small uppercase eyebrow (letter-spaced, indigo #818cf8), big heading (Segoe UI semibold,
+     white, ~64px), two short bullet lines (gray #9aa4b2, ~28px). One PNG per scene.
+   - title.png (1920x1080): "HARNESS REMOTE" centered (Segoe UI bold, ~110px, white, wide
+     letter spacing), tagline below "Your AI agents, in your pocket" (#9aa4b2), a small logo
+     mark (simple rounded square with a lightning bolt, indigo), same dark style as bg.
+   - outro.png (1920x1080): "Get it on GitHub", repo line "github.com/rrblack/harness-remote",
+     plus a QR code (qrcode lib, white modules on dark tile, error correction M) linking to
+     https://github.com/rrblack/harness-remote.
+   - Fonts: C:\Windows\Fonts\segoeui.ttf, segoeui-semibold.ttf, segoeuib.ttf.
+2. make_music.py -> music.wav (44.1k stereo, ~100s): tasteful minimal lo-fi/electronic bed:
+   ~100 BPM, chord loop (e.g. Am - F - C - G) as soft detuned sine+triangle pads with slow
+   attack/release, gentle sub on chord roots, very soft kick on beats 1 and 3, sparse
+   off-beat hat ticks (filtered noise, tiny). Overall calm and premium, NOT cheesy.
+   3s fade in, 6s fade out, peak around -6dB.
+3. record_demo.py -> raw_phone.mp4:
+   - Drive the app on the phone via adb + `uiautomator dump` (parse the XML, find elements
+     by text/content-desc, tap center coords, VERIFY the next screen contains expected text
+     before continuing; retry up to 5x with 1.2s backoff; abort with a clear message if a
+     required step cannot complete).
+   - Start recorder first: scrcpy --no-display --no-audio --record raw_phone.mp4
+     --video-bit-rate 5M --max-fps 30. Wait 2s, then drive. Stop it cleanly at the end.
+   - Scene sequence (adapt to the real app UI; if an element is missing, log it and skip
+     that sub-step, keep the recording going):
+     a. Launch the app (monkey -p dev.kyleporter.harnessremote 1), wait for the home screen.
+     b. HOME: server list, PC row with green online state. Hold 3s.
+     c. Tap the PC row -> chat list (Bionic + Claude API sections). Hold 2.5s.
+     d. Create a NEW Bionic chat (new chat button). Type exactly:
+        Create a file called hello.txt in this folder. Content: Hello from Harness Remote
+        Send. Wait up to 90s for the assistant reply (poll dumps).
+     e. Open the session options (3 dots) -> model/effort picker if visible. Show options.
+        Hold 2s. (Skip if not present.)
+     f. Open the side panel (3-line tab) -> artifacts/files list -> find hello.txt -> tap
+        download. Wait for downloaded state. (Skip if the file is not listed yet.)
+     g. Back to chat list. Start a NEW Claude API (vibe) chat. Model haiku. Type exactly:
+        Reply with exactly: Hello from Claude, vibe harness online
+        Send. Wait up to 60s for the reply.
+     h. Back to home. Hold 2s. Stop recording.
+   - Print a per-step log with timestamps. Save scene markers (start/end seconds per scene)
+     to scenes.json for the editor.
+4. edit_demo.py (or .sh): ffmpeg pipeline. Inputs: raw_phone.mp4, scenes.json, assets/,
+   music.wav. Per scene: 1920x1080 canvas = bg + phone video scaled to ~1000px height
+   placed on the right (thin #2a3142 frame around it is fine) + that scene's panel PNG on
+   the left, crossfading in (0.35s). Subtle zoom 1.00 -> 1.035 on the phone over the scene.
+   0.4s crossfade between scenes. Title card first (2.8s, fade in), outro last (3.5s).
+   Mute all phone audio. Add music.wav at -16dB. Output demo.mp4: h264 yuv420p, 30fps,
+   CRF 21, aac 192k, +faststart. Must be under 40MB.
+5. run_all.sh: assets -> music -> record -> edit -> ffprobe summary + file size. Run it end to end.
+
+## Rules
+- Do not modify anything outside the demo/ folder.
+- Do not touch the bridge, the app, the repos, or git.
+- If `adb devices` shows no device: do NOT start scrcpy. Deliver assets + music + the
+  editor anyway, and report "PHONE NOT CONNECTED" so I can connect it and rerun
+  record + edit myself.
+- When done, print a final summary: files produced, sizes, demo.mp4 duration and size,
+  and anything that was skipped.
