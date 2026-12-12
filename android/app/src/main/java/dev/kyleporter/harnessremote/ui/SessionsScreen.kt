@@ -270,7 +270,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                     colors = CardDefaults.cardColors(containerColor = Surface),
                                 ) {
                                     Column(Modifier.padding(14.dp)) {
-                                        Text(row.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Spacer(Modifier.width(8.dp))
+                                            StateChip(if (row.chat.running) "running" else "idle")
+                                        }
                                         Spacer(Modifier.height(4.dp))
                                         Text(row.subtitle, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         Spacer(Modifier.height(6.dp))

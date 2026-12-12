@@ -365,7 +365,7 @@ fun parseListing(o: JSONObject) = DirListing(
 data class BionicProject(val id: String, val name: String)
 
 /** [effort] is the chat's reasoning level as Bionic reports it; blank means Bionic's default. */
-data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "")
+data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "", val running: Boolean = false)
 
 /**
  * [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown.
@@ -397,7 +397,7 @@ fun parseBionicList(o: JSONObject): BionicCatalog {
     val byProject = o.optJSONObject("sessionsByProject")
     val chats = projects.associate { p ->
         p.id to byProject?.optJSONArray(p.id).mapObjects {
-            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"))
+            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"), it.optBoolean("running"))
         }.sortedByDescending { it.updatedAt }
     }
     return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings())
