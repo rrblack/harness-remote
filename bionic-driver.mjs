@@ -1251,9 +1251,11 @@ const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.te
 
 // ---------------------------------------------------------------- Bionic events -> pi records
 
+let runsCapture = null; // --list fills this Map with the first gRuns emission per project instead of stdout
 function onAgentEvent(o) {
   if (MODE === 'guard') return guardEvent(o);
   if (MODE === 'watch-states') return watchEvent(o);
+  if (runsCapture && o && o.k === 'gRuns') { runsCapture.set(o.p, o.v); return; }
   if (o.sid && o.sid !== bionic.sessionId) return;
   if (o.k === 'ws') return onPacket(o.m);
   if (o.k === 'elic') return onElicitation(o.v);
@@ -3245,6 +3247,19 @@ async function oneShotWork() {
         sessionsByProject[p.projectIdentifier] = []; // e.g. a project whose folder is gone: list it, empty
       }
     }));
+    // One run-state snapshot per project, so the phone can show Running/Idle on chats it never opened.
+    // The sessionRunStates signal pushes the current map on subscribe; 1.2s is plenty for four projects.
+    runsCapture = new Map();
+    for (const p of projects) {
+      try { await agent('guardRuns', { device, projectIdentifier: p.projectIdentifier }); } catch (e) { debug(`guardRuns ${p.projectIdentifier}: ${e.message}`); }
+    }
+    await sleep(1200);
+    const snap = runsCapture; runsCapture = null;
+    const idleRe = /^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i;
+    for (const p of projects) {
+      const running = new Set(runEntries(snap.get(p.projectIdentifier)).filter(([, st]) => !idleRe.test(st)).map(([sid]) => sid));
+      for (const c of sessionsByProject[p.projectIdentifier] || []) c.running = running.has(c.id);
+    }
     const recent = (p) => Math.max(Number(p.lastOpenedAtMs) || 0, Number(p.lastChangedAtMs) || 0, ...(sessionsByProject[p.projectIdentifier] || []).map((s) => s.updatedAt));
     projects.sort((a, b) => recent(b) - recent(a));
     return {
