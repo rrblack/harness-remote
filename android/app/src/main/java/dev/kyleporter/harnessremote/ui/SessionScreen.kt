@@ -550,7 +550,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
-                        onPhoto = { thumb, photo -> zoomPhoto = ZoomTarget(thumb, photo) },
+                        onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
                     )
                 }
@@ -634,7 +634,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     photos.forEachIndexed { i, photo ->
                         Box {
                             val bmp = remember(photo.thumb) { decodeThumb(photo.thumb) }
-                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = ZoomTarget(photo.data) }, contentScale = ContentScale.Crop)
+                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = ZoomTarget(listOf(ZoomItem(photo.data, null)), 0) }, contentScale = ContentScale.Crop)
                             Text(
                                 "✕", color = OffWhite, fontSize = 11.sp,
                                 modifier = Modifier.align(Alignment.TopEnd).background(Black.copy(alpha = 0.7f), CircleShape)
@@ -803,8 +803,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
 
     zoomPhoto?.let { z ->
         // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
-        val load = z.photo?.let { name -> suspend { client.downloadPhoto(id, name, context.cacheDir) } }
-        ZoomableImageDialog(z.base64, loadFull = load) { zoomPhoto = null }
+        // Several photos in one message open as a swipeable pager starting at the tapped one; unsent ones are single.
+        val loader: suspend (ZoomItem) -> java.io.File = { item -> client.downloadPhoto(id, item.photo!!, context.cacheDir) }
+        PhotoPagerDialog(z.items, z.start, onDismiss = { zoomPhoto = null }, fullLoader = if (z.items.all { it.photo != null }) loader else null)
     }
 
     if (confirmDelete) {
@@ -852,7 +853,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
  * A photo open in the zoom viewer: [base64] shows first (the full photo for one not sent yet, the 200 px thumb
  * for a sent one), and [photo] is the bridge name of the sent photo's full-resolution file, fetched on open.
  */
-private data class ZoomTarget(val base64: String, val photo: String? = null)
+private data class ZoomTarget(val items: List<ZoomItem>, val start: Int = 0)
 
 /** Opens a downloaded file with the app of the user's choice (the FileProvider grants read access). */
 private fun shareDownloaded(context: android.content.Context, file: java.io.File) {
@@ -891,14 +892,14 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (thumb: String, photo: String?) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
                     item.thumbs.forEachIndexed { i, t ->
                         val bmp = remember(t) { decodeThumb(t) }
-                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(t, item.photos.getOrNull(i)) }, contentScale = ContentScale.Crop)
+                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(item.thumbs.mapIndexed { j, th -> ZoomItem(th, item.photos.getOrNull(j)) }, i) }, contentScale = ContentScale.Crop)
                     }
                 }
             }
