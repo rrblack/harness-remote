@@ -66,6 +66,16 @@ const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
 const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
+
+// Names of Bionic's enabled external API models (e.g. a local Basalt engine). These are NOT indexed
+// models: createSession/setSessionModel need { type: 'externalApi', model: <name> } for them.
+// Read at request time (Bionic writes this file when its settings change), never cached.
+function externalApiModelNames() {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'external-api-models.json'), 'utf8'));
+    return Object.entries(j.models || {}).filter(([, c]) => c && c.enabled === true).map(([name]) => name);
+  } catch { return []; }
+}
 const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
@@ -344,7 +354,8 @@ const AGENT = String.raw`(function (ID, BINDING) {
     return items.filter((s) => s && !s.subSessionType && !s.isTransient && !s.readOnly).map((s) => ({
       id: s.sessionId,
       name: s.userSessionName || s.sessionName || s.suggestedSessionName || 'Untitled chat',
-      model: (s.modelSpecifier && s.modelSpecifier.indexedModelIdentifier) || '',
+      model: (s.modelSpecifier && s.modelSpecifier.indexedModelIdentifier) || (s.modelSpecifier && s.modelSpecifier.model) || '',
+      modelType: (s.modelSpecifier && s.modelSpecifier.type) || 'indexed',
       effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
       updatedAt: Number(s.updatedTimestamp) || 0,
     })).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -756,7 +767,9 @@ async function openSession() {
     const q = {};
     if (SESSION_NAME) q.sessionName = SESSION_NAME;
     else if (placeholder) q.sessionName = PLACEHOLDER_NAME;
-    if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
+    if (model) q.modelSpecifier = externalApiModelNames().includes(model)
+      ? { type: 'externalApi', model } // e.g. a Basalt engine in Bionic's external API models
+      : { type: 'indexed', indexedModelIdentifier: model };
     if (effort) q.inferenceConfig = { reasoningLevel: effort };
     return q;
   };
@@ -3237,6 +3250,7 @@ async function oneShotWork() {
     return {
       projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
       effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
+      externalModels: externalApiModelNames(), // enabled entries of Bionic's external API model settings (e.g. Basalt)
     };
   }
   if (MODE === 'surface') {
@@ -3312,6 +3326,7 @@ async function oneShotWork() {
       const list = await agent('sessionsList', { device, projectIdentifier }, 10000);
       const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
       if (s && s.model && typeof s.model === 'object') modelSpecifier = s.model;
+      else if (s && s.model && s.modelType && s.modelType !== 'indexed') modelSpecifier = { type: s.modelType, model: s.model };
     } catch { /* no model to preserve */ }
     const params = { device, projectIdentifier, sessionId, reasoningLevel: level };
     if (modelSpecifier !== undefined) params.modelSpecifier = modelSpecifier;

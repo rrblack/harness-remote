@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.38';
+const VERSION = '1.5.39';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2640,9 +2640,10 @@ async function handle(c, raw) {
         const r = await bionicOneShot(['--list']);
         if (!r.ok) throw new Error(r.error);
         if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
+        const externalModels = Array.isArray(r.externalModels) ? r.externalModels.map(String).filter(Boolean) : [];
         applyBionicListNames(r.sessionsByProject); // the list has every chat's current name
         bionicNameSyncAt = Date.now();
-        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels });
+        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels, externalModels });
       }
       // Brings the titles of the bridge's Bionic sessions up to date with Bionic (the main list asks on connect).
       case 'bionic-sync-names': return reply({ t: 'ok', changed: await syncBionicNames(!!msg.force) });
