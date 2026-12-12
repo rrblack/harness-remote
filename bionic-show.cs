@@ -1,5 +1,19 @@
-// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.  v5
+// bionic-show.cs: fast "show (or start, then show) Bionic" helper for the desktop/taskbar icon.  v7
 // Native winexe so an icon click is instant: no PowerShell, no console box.
+//
+// v7 FIX - the "Opening Bionic… (Ns)" popup kept counting while the window
+//   was ALREADY open (2026-12-13 logs, e.g. 02:21: nudge + 9.7 s counter,
+//   same hwnd before and after). Root cause: FindMain matched the title
+//   EXACTLY ("Bionic"), but Bionic's title is dynamic - "Bionic - <chat>"
+//   whenever a chat is open, which is the normal state. The exact match
+//   then failed, the launcher falsely logged "window destroyed", nudged
+//   the single instance (whose handler SHOWS the window), and the popup
+//   counted on while the window sat on screen. v7 identifies the window by
+//   immutable signals only (owning process == Bionic.exe AND class ==
+//   Chrome_WidgetWin_1 - the same structural signal watcher v6 uses;
+//   enumerated 2026-12-13: Bionic has exactly one such top-level window,
+//   the helper windows are Chrome_WidgetWin_0/IME/DDE), and confirms
+//   "no window" with retries before it ever takes the nudge path.
 //
 // SAFE by design: only standard user32 window calls. NO hooks of any kind.
 //
@@ -53,6 +67,7 @@ class BionicShow
 
   [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
@@ -161,22 +176,51 @@ class BionicShow
     catch { return false; }
   }
 
+  // v7: Bionic's main window class, the same immutable structural signal
+  // watcher v6 revalidates handles with. Unlike the title it does not change
+  // with chat state and does not depend on the target UI thread responding.
+  const string ElectronClass = "Chrome_WidgetWin_1";
+
   // Returns the main Bionic window: prefers visible non-minimized, else hidden/minimized.
+  // v7: identified by process + class, NOT by title (the title is dynamic:
+  // "Bionic - <chat/project>" while a chat is open, so exact-title matching
+  // went blind in exactly the state users are in most of the time).
   static IntPtr FindMain()
   {
     IntPtr visible = IntPtr.Zero, any = IntPtr.Zero;
     EnumWindows((h, l) =>
     {
-      var sb = new StringBuilder(256);
-      GetWindowText(h, sb, 256);
-      if (sb.ToString() == "Bionic" && IsBionicProcess(h))
-      {
-        if (IsWindowVisible(h) && !IsIconic(h)) visible = h;
-        else if (any == IntPtr.Zero) any = h;
-      }
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != ElectronClass) return true;
+      if (!IsBionicProcess(h)) return true;
+      if (IsWindowVisible(h) && !IsIconic(h)) visible = h;
+      else if (any == IntPtr.Zero) any = h;
       return true;
     }, IntPtr.Zero);
     return visible != IntPtr.Zero ? visible : any;
+  }
+
+  // Confirm-before-act: a single miss does NOT mean the window is gone.
+  // Enumeration can blip for a moment (shell/desktop transitions), and a
+  // false "no window" must never trigger the nudge path again. Retries
+  // briefly; returns Zero only when every attempt missed.
+  const int CONFIRM_ATTEMPTS = 5;
+  const int CONFIRM_SLEEP_MS = 250;
+  static IntPtr FindMainConfirmed(int attempts)
+  {
+    for (int i = 0; i < attempts; i++)
+    {
+      IntPtr h = FindMain();
+      if (h != IntPtr.Zero)
+      {
+        if (i > 0) Log("FindMainConfirmed: window found on attempt " + (i + 1));
+        return h;
+      }
+      if (i + 1 < attempts) Thread.Sleep(CONFIRM_SLEEP_MS);
+    }
+    Log("FindMainConfirmed: no window after " + attempts + " attempts");
+    return IntPtr.Zero;
   }
 
   // SW command that brings a window back in the state the user left it in.
@@ -359,7 +403,9 @@ class BionicShow
     try
     {
       // 1) Fast path: window exists (visible, hidden, or minimized).
-      IntPtr h = FindMain();
+      //    v7: confirmed with retries. When Bionic is not running at all a
+      //    single probe suffices (no process, no window, nothing to find).
+      IntPtr h = FindMainConfirmed(running ? CONFIRM_ATTEMPTS : 1);
       if (h != IntPtr.Zero)
       {
         if (IsWindowVisible(h) && !IsIconic(h))
@@ -400,10 +446,11 @@ class BionicShow
         finally { ClearShowFlag(); }
       }
 
-      // 2) No window: start Bionic (hidden) if dead, else nudge the single instance.
+      // 2) No window (confirmed with retries, v7): start Bionic (hidden) if
+      //    dead, else nudge the single instance.
       if (running)
       {
-        try { Process.Start(ExePath); Log("window destroyed -> nudged single-instance"); }
+        try { Process.Start(ExePath); Log("window confirmed gone -> nudged single-instance"); }
         catch (Exception ex) { Log("nudge failed: " + ex.Message); }
       }
       else
