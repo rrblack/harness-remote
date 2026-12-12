@@ -1,0 +1,3180 @@
+#!/usr/bin/env node
+// bionic-driver.mjs — drives the Bionic desktop app (Electron) as a Harness Remote "rpc" harness.
+//
+//   node bionic-driver.mjs <session-folder> [bionic-session-name]   one bridge session = one new Bionic chat
+//   node bionic-driver.mjs --attach <projectId> <sessionId>          open an existing chat: replay it, then follow it
+//   node bionic-driver.mjs --create-in <projectId>                   new chat in that project, then like the above
+//                                                                    (unnamed: Bionic names it from the first message)
+//   node bionic-driver.mjs --list                                    one-shot: all projects and their chats
+//   node bionic-driver.mjs --create-project <name> <folder>          one-shot: new Bionic project
+//   node bionic-driver.mjs --delete-session <projectId> <sessionId>  one-shot: delete a chat in Bionic
+//   node bionic-driver.mjs --rename <projectId> <sessionId> <name>   one-shot: rename a chat
+//   node bionic-driver.mjs --move <projectId> <sessionId> <destId>   one-shot: move a chat to another project
+//   node bionic-driver.mjs --side-chat <projectId> <sessionId> [entryId]  one-shot: branch a side chat
+//   node bionic-driver.mjs --set-shell-mode <projectId> <sessionId> <off|manualReview|autoReview|allowAll>
+//                                                                   one-shot: per-chat shell mode (allowAll = no permission card)
+//   node bionic-driver.mjs --parts <projectId> <sessionId>               one-shot: message roles + part types
+//   node bionic-driver.mjs --guard                                   background: same command policy for chats used
+//                                                                    in the Bionic window (see "--guard" below)
+//
+// One-shots print a single {"type":"result","ok":...} record and exit 0 (ok) or 1 (error).
+//
+// Speaks the subset of pi's RPC wire protocol the bridge understands (stdin: prompt / abort /
+// extension_ui_response, stdout: agent_start / message_update / tool_execution_* / agent_settled /
+// extension_ui_request / extension_error / response), so the bridge's existing rpc code path
+// works unchanged. One long-lived process per bridge session, like pi.
+//
+// How it reaches Bionic: Bionic must be started with --remote-debugging-port=9222. The driver
+// attaches to the renderer over the Chrome DevTools Protocol, finds Bionic's own session client
+// inside the webpack bundle BY EXPORT NAME (module ids change between Bionic builds), and opens
+// the same "multiplexedNGSessions" tunnel the Bionic UI uses. Every request is validated against
+// the live zod schema before it is sent, so a Bionic update that renames fields fails with a
+// readable message instead of silently doing nothing.
+//
+// stdout carries JSON records only. stderr is shown to the phone user as error text, so it is
+// kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
+//
+// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), VIBE_HOME (folder of claude_cli.py, for the live
+// Claude work log; default ~/Documents/Claude Projects/Coding Harness), BIONIC_PROJECTS_DIR
+// (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
+// HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
+// Bionic session so a restarted driver continues the same Bionic chat), BIONIC_ATTACH_PROJECT /
+// BIONIC_ATTACH_SESSION (fallbacks for --attach / --create-in), BIONIC_NO_REPLAY (set by the bridge
+// when it restarts an --attach driver whose history it already has), BIONIC_CATCH_UP_SINCE (set by the bridge
+// on a restart: epoch ms of the last transcript event; the driver first sends the chat entries Bionic made
+// after it), BIONIC_RECENT_USER (JSON list of the transcript's last user messages, so a catch-up does not
+// repeat them), BIONIC_HEALTH_MS (how often the live stream is checked, default 30000).
+//
+// Naming (--create-in): the chat is created without a name so Bionic names it from the first message, like
+// its desktop UI. Naming (--attach and --create-in): the driver also follows the chat's name for its whole life
+// (a rename in the Bionic app). Whenever the name changes it prints {"type":"session_name","name","project",
+// "sessionId"} and also sets the bridge session title over the bridge WebSocket (rename), for older bridges.
+
+import fs from 'node:fs';
+import net from 'node:net';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+
+const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
+const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
+const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
+const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
+const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts', 'guard'];
+const ARGS = process.argv.slice(2);
+const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts'].includes(MODE);
+const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
+// One-shots that act on a session need the project for their scope.
+const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
+const CWD = path.resolve(MODE === 'folder' ? (ARGS[0] || process.cwd()) : process.cwd());
+// create-in: no name, Bionic names the chat from its first message. attach never creates.
+const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : null;
+const PLACEHOLDER_NAME = 'New chat'; // only if a Bionic build requires a name at creation
+const LEGACY_NAME = 'Harness Remote chat'; // what older drivers pinned
+const HISTORY_CAP = 600;
+const ID = `d${process.pid.toString(36)}${Date.now().toString(36)}`; // unique per driver lifetime
+const BINDING = `__hrBionicEmit_${ID}`;
+const START_HELP = `Start Bionic with its debug port: quit Bionic completely, then run "Bionic.exe --remote-debugging-port=${CDP_PORT}" (see the Bionic section of the Harness Remote README).`;
+
+let idleAnnounced = true; // the bridge's last lifecycle record from us was agent_settled (or none yet)
+const out = (o) => {
+  if (o.type === 'agent_start') idleAnnounced = false;
+  else if (o.type === 'agent_settled') idleAnnounced = true;
+  process.stdout.write(JSON.stringify(o) + '\n');
+};
+const warn = (m) => process.stderr.write(`[bionic] ${m}\n`);
+const debug = (m) => { if (DEBUG) warn(m); };
+const fail = (event, error) => out({ type: 'extension_error', event, error });
+
+const NEEDS_NODE = `Bionic mode needs Node.js 22 or newer (built-in WebSocket). You have ${process.version}.`;
+if (typeof WebSocket !== 'function' && !ONE_SHOT) fail('startup', NEEDS_NODE);
+
+// ---------------------------------------------------------------- renderer agent
+
+// Runs inside Bionic's renderer. Installs window.__hrBionic[ID] with a tiny command surface; all
+// events flow back through the CDP binding as JSON strings. Self-disposes if the driver stops
+// pinging (a hard-killed driver can't clean up after itself).
+const AGENT = String.raw`(function (ID, BINDING) {
+  const root = window.__hrBionic || (window.__hrBionic = {});
+  if (root[ID]) return 'exists';
+  const A = root[ID] = { lastPing: Date.now(), subs: [] };
+  const emit = (o) => { try { window[BINDING](JSON.stringify(o)); } catch (e) { A.dispose(); } };
+
+  const zdef = (z) => z && (z._zod ? z._zod.def : z._def);
+  const ztype = (z) => { const d = zdef(z); return d ? String(typeof d.type === 'string' ? d.type : d.typeName || '').replace(/^Zod/, '').toLowerCase() : ''; };
+  const unwrap = (z) => {
+    for (let n = 0; n < 30 && z; n++) {
+      const d = zdef(z), t = ztype(z);
+      if (d && d.innerType) z = d.innerType;
+      else if (t === 'effects') z = d.schema;
+      else if (t === 'lazy') z = d.getter();
+      else if (t === 'pipe' || t === 'pipeline') z = d.in;
+      else return z;
+    }
+    return z;
+  };
+  const shapeOf = (z) => { const d = zdef(unwrap(z)); if (!d || !d.shape) return {}; return typeof d.shape === 'function' ? d.shape() : d.shape; };
+  const optionsOf = (z) => { const d = zdef(unwrap(z)); if (!d || !d.options) return []; return d.options instanceof Map ? [...d.options.values()] : d.options; };
+  const literalOf = (z) => { const d = zdef(unwrap(z)); return d ? ('value' in d ? d.value : Array.isArray(d.values) ? d.values[0] : undefined) : undefined; };
+  const enumOf = (z) => { const d = zdef(unwrap(z)); return d ? (Array.isArray(d.values) ? d.values : d.entries ? Object.keys(d.entries) : []) : []; };
+  const issues = (r) => r.error.issues.slice(0, 4).map((i) => (i.path.join('.') || '(root)') + ': ' + i.message).join('; ');
+
+  // Find a module by a string in its factory source, then confirm the export really exists.
+  const discover = (tag) => {
+    const chunks = window.webpackChunklm_studio;
+    if (!chunks || typeof chunks.push !== 'function') return { error: 'window.webpackChunklm_studio is missing' };
+    let req = null;
+    // Unique chunk id: the runtime marks a chunk id resolved after first use and then skips the callback.
+    chunks.push([['__hr_' + ID + '_' + tag], {}, (r) => { req = r; }]);
+    if (!req || !req.m) return { error: 'the webpack runtime did not hand over its require function' };
+    const ids = Object.keys(req.m);
+    const found = {}, missing = [];
+    const pick = (label, needle, check) => {
+      for (const id of ids) {
+        let src; try { src = String(req.m[id]); } catch (e) { continue; }
+        if (!src.includes(needle)) continue;
+        try { const m = req(id); if (m && check(m)) { found[label] = id; return m; } } catch (e) {}
+      }
+      missing.push(label);
+      return null;
+    };
+    const S = pick('sessions', 'createMultiplexedNGSessionsBackendInterface', (m) => typeof m.createMultiplexedNGSessionsBackendInterface === 'function');
+    const T = pick('transport', 'GenericClientTransport', (m) => m.ClientPort && m.GenericClientTransport);
+    const B = pick('buffered', 'BufferedEvent', (m) => m.BufferedEvent && typeof m.BufferedEvent.create === 'function');
+    const L = pick('location', 'localDeviceLocation', (m) => m.localDeviceLocation && m.localDeviceLocation.type === 'local');
+    const P = pick('projects', 'createProjectsBackendInterface', (m) => typeof m.createProjectsBackendInterface === 'function');
+    const PL = pick('projectLauncher', 'createProjectLauncherBackendInterface', (m) => typeof m.createProjectLauncherBackendInterface === 'function');
+    if (missing.length) return { error: 'exports not found: ' + missing.join(', '), modules: ids.length };
+    return { S, T, B, L, P, PL, found, modules: ids.length };
+  };
+
+  // What this driver relies on. Checked against the live interface at attach time.
+  const NEED = {
+    rpc: { createSession: ['device', 'projectIdentifier', 'request'], appendUserMessageAndRunUntilWaiting: ['sessionId', 'message'],
+      interruptSession: ['sessionId'], submitElicitationResponse: ['sessionId', 'response'], enqueueUserTurn: ['sessionId', 'draft'],
+      getChatEntriesPage: ['sessionId', 'entryId', 'limit'], deleteSession: ['sessionId'] },
+    signal: { activeElicitation: ['sessionId'], sessionsList: ['device', 'projectIdentifier'] },
+    channel: { watchSession: ['sessionId', 'includeStreamingUpdates'] },
+    packets: ['runStateChanged', 'entryAppended', 'ngUpdate', 'toolCallStarted', 'toolCallFinished', 'modelCallStarted'],
+  };
+
+  A.attach = (tag) => {
+    if (A.client) return A.attached;
+    if (!window.lmsHostedEnv || typeof window.lmsHostedEnv.getApiIpcTunnel !== 'function') return { error: 'window.lmsHostedEnv.getApiIpcTunnel is missing' };
+    const d = discover(tag);
+    if (d.error) return d;
+    const iface = d.S.createMultiplexedNGSessionsBackendInterface();
+    const pIface = d.P.createProjectsBackendInterface();
+    const lIface = d.PL.createProjectLauncherBackendInterface();
+    const problems = [];
+    const check = (kind, map, param, on) => {
+      for (const [name, keys] of Object.entries(map)) {
+        const ep = (on || iface)[kind].get(name);
+        if (!ep) { problems.push(name + ' endpoint is gone'); continue; }
+        const have = Object.keys(shapeOf(ep[param]));
+        for (const k of keys) if (!have.includes(k)) problems.push(name + ' has no "' + k + '" field');
+      }
+    };
+    check('rpcEndpoints', NEED.rpc, 'parameter');
+    check('signalEndpoints', NEED.signal, 'creationParameter');
+    check('channelEndpoints', NEED.channel, 'creationParameter');
+    check('rpcEndpoints', { createProject: ['name', 'projectWorkingDirectoryPath'] }, 'parameter', pIface);
+    check('signalEndpoints', { allProjects: [] }, 'creationParameter', lIface);
+    const ws = iface.channelEndpoints.get('watchSession');
+    const packetTypes = ws ? optionsOf(ws.toClientPacket).map((o) => literalOf(shapeOf(o).type)) : [];
+    for (const t of NEED.packets) if (!packetTypes.includes(t)) problems.push('watchSession no longer sends "' + t + '"');
+    if (problems.length) return { error: 'interface changed: ' + problems.join('; '), found: d.found };
+
+    // Answer enums for elicitations, read off the live schema rather than hard-coded.
+    const answerEnums = {};
+    try {
+      const resp = shapeOf(iface.rpcEndpoints.get('submitElicitationResponse').parameter).response;
+      const ad = zdef(unwrap(shapeOf(resp).answers)), answer = ad.element || ad.type; // zod v4 | v3
+      for (const o of optionsOf(answer)) {
+        const sh = shapeOf(o), t = literalOf(sh.type);
+        if (t && sh.value && enumOf(sh.value).length) answerEnums[t] = enumOf(sh.value);
+      }
+    } catch (e) {}
+
+    // Values a new chat's settings may take, so the driver can drop an unsupported one (and say so)
+    // instead of failing createSession. An enum or a union of string literals.
+    const createEnums = {};
+    try {
+      const req = shapeOf(shapeOf(iface.rpcEndpoints.get('createSession').parameter).request);
+      const rl = shapeOf(req.inferenceConfig).reasoningLevel;
+      let levels = enumOf(rl);
+      if (!levels.length) levels = optionsOf(rl).map(literalOf).filter((v) => typeof v === 'string');
+      if (levels.length) createEnums.reasoningLevel = levels;
+    } catch (e) {}
+
+    // Same tunnel and credentials as Bionic's own UI (the passkey is a constant in the bundle).
+    const connectNs = (ns, ifc) => {
+      const [r1, i1] = d.B.BufferedEvent.create();
+      const [r2, i2] = d.B.BufferedEvent.create();
+      const chan = window.lmsHostedEnv.getApiIpcTunnel(ns, { authVersion: 1, clientIdentifier: 'LM Studio', clientPasskey: 'LM Studio' }, i1, i2);
+      return { iface: ifc, client: new d.T.ClientPort(ifc, d.T.GenericClientTransport.createFactory(r1, r2, chan), {}) };
+    };
+    A.ns = { sessions: connectNs('multiplexedNGSessions', iface), projects: connectNs('projects', pIface), launcher: connectNs('projectLauncher', lIface) };
+    A.iface = iface;
+    A.client = A.ns.sessions.client;
+    A.device = d.L.localDeviceLocation;
+    A.pingTimer = setInterval(() => { if (Date.now() - A.lastPing > 45000) A.dispose(); }, 15000);
+    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, createEnums, device: A.device };
+    return A.attached;
+  };
+
+  A.ping = () => { A.lastPing = Date.now(); return true; };
+
+  const nsRpc = async (ns, name, params) => {
+    const { iface: ifc, client } = A.ns[ns];
+    const ep = ifc.rpcEndpoints.get(name);
+    if (!ep) throw new Error('Bionic has no "' + name + '" endpoint in this version');
+    const r = ep.parameter.safeParse(params);
+    if (!r.success) throw new Error(name + ' request does not match this Bionic version: ' + issues(r));
+    const res = await client.callRpc(name, r.data);
+    return res === undefined ? null : JSON.parse(JSON.stringify(res));
+  };
+  A.rpc = (name, params) => nsRpc('sessions', name, params);
+  A.projectRpc = (name, params) => nsRpc('projects', name, params);
+  A.launcherRpc = (name, params) => nsRpc('launcher', name, params);
+
+  // First non-null emission of a signal (signals replay their current value on subscribe).
+  const signalOnce = (ns, name, param, ms) => new Promise((resolve, reject) => {
+    const { iface: ifc, client } = A.ns[ns];
+    const ep = ifc.signalEndpoints.get(name);
+    if (!ep) return reject(new Error('Bionic has no "' + name + '" signal in this version'));
+    const r = ep.creationParameter.safeParse(param);
+    if (!r.success) return reject(new Error(name + ' request does not match this Bionic version: ' + issues(r)));
+    let done = false, unsub = null;
+    const stop = () => { try { if (typeof unsub === 'function') unsub(); else if (unsub && unsub.unsubscribe) unsub.unsubscribe(); } catch (e) {} };
+    const timer = setTimeout(() => { if (!done) { done = true; stop(); reject(new Error('Bionic did not send ' + name + ' within ' + ms / 1000 + 's')); } }, ms);
+    unsub = client.createSignal(name, r.data).subscribe((v) => {
+      if (done || v == null) return;
+      done = true; clearTimeout(timer); resolve(v);
+      setTimeout(stop, 0); // unsub may not be assigned yet when a signal emits synchronously
+    });
+    if (done) setTimeout(stop, 0);
+  });
+  // allProjects takes a void parameter: undefined, not {}.
+  A.launcherSignal = (name, ms) => signalOnce('launcher', name, undefined, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+
+  // The chats the Bionic UI lists for a project. itemsBySessionId is a Map.
+  A.sessionsList = async (scope, ms) => {
+    const v = await signalOnce('sessions', 'sessionsList', scope, ms || 10000);
+    const m = v.itemsBySessionId;
+    const items = m && typeof m.values === 'function' && !Array.isArray(m) ? [...m.values()] : Object.values(m || {});
+    if (!items.length && (v.orderedSessionIds || []).length) throw new Error('sessionsList items could not be read (did the format change?)');
+    return items.filter((s) => s && !s.subSessionType && !s.isTransient && !s.readOnly).map((s) => ({
+      id: s.sessionId,
+      name: s.userSessionName || s.sessionName || s.suggestedSessionName || 'Untitled chat',
+      model: (s.modelSpecifier && s.modelSpecifier.indexedModelIdentifier) || '',
+      effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
+      updatedAt: Number(s.updatedTimestamp) || 0,
+    })).sort((a, b) => b.updatedAt - a.updatedAt);
+  };
+
+  // Raw name fields of one chat (null if not listed).
+  A.sessionName = async (scope, sessionId) => {
+    const v = await signalOnce('sessions', 'sessionsList', scope, 10000);
+    const m = v.itemsBySessionId;
+    const s = m && typeof m.get === 'function' ? m.get(sessionId) : (m || {})[sessionId];
+    if (!s) return null;
+    return { user: String(s.userSessionName || ''), name: String(s.sessionName || ''), suggested: String(s.suggestedSessionName || '') };
+  };
+
+  // One page of a chat's history, trimmed so huge tool outputs don't bloat the CDP reply.
+  A.entriesPage = async (scope, sessionId, entryId, count) => {
+    const res = await nsRpc('sessions', 'getChatEntriesPage', { ...scope, sessionId, ...(entryId ? { entryId } : {}), limit: { type: 'limitEntry', entryCount: count } });
+    const clip = (k, v) => (typeof v === 'string' && v.length > 8000 ? v.slice(0, 8000) + '\n… (' + (v.length - 8000) + ' more characters)' : v);
+    return JSON.parse(JSON.stringify({ entries: (res && res.entries) || [], hasMoreBefore: !!(res && res.hasMoreBefore) }, clip));
+  };
+
+  // Read-only live API surface, for bionic-compat-check.mjs (same shape as bionic-api-surface.json).
+  A.surface = () => {
+    const fields = (z) => { try { return Object.keys(shapeOf(z) || {}).sort(); } catch (e) { return []; } };
+    const out = {};
+    const map = { sessions: 'multiplexedNGSessions', projects: 'projects', launcher: 'projectLauncher' };
+    for (const key of Object.keys(map)) {
+      const ifc = (A.ns[key] || {}).iface;
+      if (!ifc) continue;
+      const row = { rpc: {}, signals: {}, channels: {} };
+      for (const [name, ep] of ifc.rpcEndpoints || []) row.rpc[name] = fields(ep.parameter) || [];
+      for (const [name, ep] of ifc.signalEndpoints || []) row.signals[name] = fields(ep.creationParameter) || [];
+      for (const [name, ep] of ifc.channelEndpoints || []) row.channels[name] = fields(ep.creationParameter) || [];
+      out[map[key]] = row;
+    }
+    return out;
+  };
+
+  // Per-chat shell mode through the sessionConfig writable signal (what the desktop composer's dropdown writes).
+  // Switches only when the current mode is in 'from' (no mode = Bionic's default, autoReview). Not used: chats keep Bionic's mode.
+  A.setShellMode = (scope, sessionId, to, from) => new Promise((resolve, reject) => {
+    let sig, set;
+    try { [sig, set] = A.client.createWritableSignal('sessionConfig', { ...scope, sessionId }); } catch (e) { return reject(e); }
+    let done = false, wrote = false, before, unsub = null;
+    const stop = () => { try { if (typeof unsub === 'function') unsub(); else if (unsub && unsub.unsubscribe) unsub.unsubscribe(); } catch (e) {} };
+    const finish = (r, err) => { if (done) return; done = true; clearTimeout(timer); setTimeout(stop, 500); if (err) reject(err); else resolve(r); };
+    const timer = setTimeout(() => finish(null, new Error('Bionic did not send the chat settings within 8s')), 8000);
+    unsub = sig.subscribe((v) => {
+      if (done || !v || typeof v !== 'object' || Array.isArray(v)) return;
+      if (Object.keys(v).some((k) => k !== 'shellMode' && k !== 'presentationStyle')) return; // not the settings value
+      const mode = v.shellMode || 'autoReview';
+      if (wrote) { if (mode === to) finish({ from: before, to, changed: true }); return; }
+      before = mode;
+      if (mode === to || !from.includes(mode)) return finish({ from: mode, to, changed: false });
+      wrote = true;
+      setTimeout(() => {
+        try { if (set({ ...v, shellMode: to }) === false) finish(null, new Error('Bionic did not take the new shell mode')); } catch (e) { finish(null, e); }
+      }, 0);
+    });
+  });
+
+  A.unwatch = () => { for (const u of A.subs.splice(0)) { try { u(); } catch (e) {} } };
+
+  A.watch = (scope, sessionId) => {
+    A.unwatch();
+    const wsEp = A.iface.channelEndpoints.get('watchSession');
+    const wp = wsEp.creationParameter.safeParse({ ...scope, sessionId, includeStreamingUpdates: true });
+    if (!wp.success) throw new Error('watchSession: ' + issues(wp));
+    let stopped = false; // set when we stop it ourselves, so that isn't reported as a failure
+    // Liveness facts for A.health(): a channel can go quiet without ever reporting an error or a close.
+    const w = { sid: sessionId, ch: null, openedAt: Date.now(), packets: 0, lastPacketAt: 0, closed: false, errored: '' };
+    const ch = A.client.createChannel('watchSession', wp.data, (m) => {
+      w.packets++;
+      w.lastPacketAt = Date.now();
+      if (!m || m.type === 'modelContextPrepared' || m.type === 'modelCallProgressChanged') return; // large / noisy
+      emit({ k: 'ws', sid: sessionId, m });
+    });
+    w.ch = ch;
+    A.w = w;
+    ch.onError.subscribe((e) => { w.errored = String((e && e.message) || e || 'error'); if (!stopped) emit({ k: 'wsError', sid: sessionId, error: w.errored }); });
+    ch.onClose.subscribe(() => { w.closed = true; if (!stopped) emit({ k: 'wsClosed', sid: sessionId }); });
+    A.subs.push(() => { stopped = true; if (A.w === w) A.w = null; ch.send({ type: 'stop' }); });
+    const ep = A.iface.signalEndpoints.get('activeElicitation');
+    const ap = ep.creationParameter.safeParse({ ...scope, sessionId });
+    if (!ap.success) throw new Error('activeElicitation: ' + issues(ap));
+    const unsub = A.client.createSignal('activeElicitation', ap.data).subscribe((v) => emit({ k: 'elic', sid: sessionId, v: v == null ? null : JSON.parse(JSON.stringify(v)) }));
+    if (typeof unsub === 'function') A.subs.push(unsub);
+    else if (unsub && unsub.unsubscribe) A.subs.push(() => unsub.unsubscribe());
+    return true;
+  };
+
+  // Is the live stream still real? Our channel must still be registered with Bionic's client (when this
+  // build exposes its open channels; null = cannot tell, not a failure) and neither closed nor errored.
+  // The chat's newest entry lets the driver spot entries the stream never delivered.
+  A.health = async (scope, sessionId) => {
+    const w = A.w && A.w.sid === sessionId ? A.w : null;
+    let registered = null;
+    try {
+      const oc = A.client.openChannels;
+      if (w && oc && typeof oc.values === 'function') registered = [...oc.values()].some((c) => c && (c.channel === w.ch || c === w.ch));
+    } catch (e) {}
+    const r = { watching: !!w, registered, closed: !!(w && w.closed), errored: (w && w.errored) || '', packets: w ? w.packets : 0,
+      lastPacketAgeMs: w && w.lastPacketAt ? Date.now() - w.lastPacketAt : null, newest: null, newestError: '' };
+    try {
+      const page = await A.entriesPage(scope, sessionId, null, 1);
+      const e = page.entries[page.entries.length - 1];
+      if (e && e.id) r.newest = { id: String(e.id), ts: Number(e.createdTimestamp) || 0, type: String(e.type || '') };
+    } catch (e) { r.newestError = String((e && e.message) || e); }
+    return r;
+  };
+
+  // --guard: run states of every project, and the questions of chats that run.
+  const plain = (v) => JSON.parse(JSON.stringify(v, (k, x) => (x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x)));
+  const unsubOf = (u) => () => { try { if (typeof u === 'function') u(); else if (u && u.unsubscribe) u.unsubscribe(); } catch (e) {} };
+  A.g = { runs: new Map(), elic: new Map() };
+  A.guardRuns = (scope) => {
+    const key = scope.projectIdentifier;
+    if (A.g.runs.has(key)) return true;
+    const ep = A.iface.signalEndpoints.get('sessionRunStates');
+    if (!ep) throw new Error('Bionic has no "sessionRunStates" signal in this version');
+    const r = ep.creationParameter.safeParse(scope);
+    if (!r.success) throw new Error('sessionRunStates: ' + issues(r));
+    A.g.runs.set(key, unsubOf(A.client.createSignal('sessionRunStates', r.data).subscribe((v) => emit({ k: 'gRuns', p: key, v: v == null ? null : plain(v) }))));
+    return true;
+  };
+  A.guardElic = (scope, sessionId, on) => {
+    const cur = A.g.elic.get(sessionId);
+    if (!on) { if (cur) { cur(); A.g.elic.delete(sessionId); } return true; }
+    if (cur) return true;
+    const ep = A.iface.signalEndpoints.get('activeElicitation');
+    const r = ep.creationParameter.safeParse({ ...scope, sessionId });
+    if (!r.success) throw new Error('activeElicitation: ' + issues(r));
+    A.g.elic.set(sessionId, unsubOf(A.client.createSignal('activeElicitation', r.data).subscribe((v) => emit({ k: 'gElic', p: scope.projectIdentifier, gsid: sessionId, v: v == null ? null : plain(v) }))));
+    return true;
+  };
+
+  A.dispose = () => {
+    A.unwatch();
+    for (const u of [...A.g.runs.values(), ...A.g.elic.values()]) u();
+    clearInterval(A.pingTimer);
+    // Best effort: release our client ports so repeated one-shots don't pile up tunnels in Bionic.
+    for (const n of Object.values(A.ns || {})) {
+      try { const p = n.client[Symbol.asyncDispose] && n.client[Symbol.asyncDispose](); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    }
+    delete root[ID];
+    return true;
+  };
+  return 'installed';
+})`;
+
+// ---------------------------------------------------------------- CDP connection
+
+const cdp = { ws: null, id: 0, pending: new Map() };
+let attached = false;     // agent installed and Bionic client connected
+let meta = {};            // attach result (answer enums, device)
+let attachTimer = null;
+let pingTimer = null;
+let lastAttachError = '';
+
+// ms = 0: no timeout (only for the call that lasts as long as a whole run).
+const cdpSend = (method, params = {}, ms = 15000) => new Promise((resolve, reject) => {
+  if (!cdp.ws || cdp.ws.readyState !== 1) return reject(new Error('not connected to Bionic'));
+  const id = ++cdp.id;
+  const timer = ms ? setTimeout(() => { cdp.pending.delete(id); reject(new Error(`Bionic did not answer within ${ms / 1000}s`)); }, ms) : null;
+  cdp.pending.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+  cdp.ws.send(JSON.stringify({ id, method, params }));
+});
+
+// Call a method on the renderer agent and return its (JSON) result.
+async function agent(method, ...args) {
+  const expr = `(async () => { const a = window.__hrBionic && window.__hrBionic[${JSON.stringify(ID)}]; if (!a) throw new Error('driver agent is not installed'); return await a.${method}(...${JSON.stringify(args)}); })()`;
+  const long = method === 'rpc' && args[0] === 'appendUserMessageAndRunUntilWaiting'; // resolves only when the run ends
+  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, long ? 0 : 30000);
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    const text = String((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown error').split('\n')[0].replace(/^Error: /, '');
+    // Our renderer agent disposed itself (missed pings) or the page reloaded: attach again.
+    if (/driver agent is not installed/.test(text) && attached) { attached = false; scheduleAttach(0); }
+    throw new Error(text);
+  }
+  return r.result.value;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  return res.json();
+}
+
+async function connect() {
+  let list;
+  try {
+    await fetchJson(`http://${CDP_HOST}:${CDP_PORT}/json/version`);
+    list = await fetchJson(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+  } catch {
+    throw new Error(`Bionic is not reachable on its debug port ${CDP_HOST}:${CDP_PORT}. ${START_HELP}`);
+  }
+  const page = list.find((t) => t.type === 'page' && String(t.url).includes('renderer/index.html'));
+  if (!page || !page.webSocketDebuggerUrl) {
+    throw new Error(`Something answers on port ${CDP_PORT}, but it is not Bionic's window (no renderer/index.html page). Is another app using that port?`);
+  }
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error('timed out connecting to Bionic\'s debug port')); }, 8000);
+    ws.onopen = () => { clearTimeout(t); cdp.ws = ws; resolve(); };
+    ws.onerror = () => { clearTimeout(t); reject(new Error('could not open Bionic\'s debug connection')); };
+    ws.onclose = () => onDisconnect(ws);
+    ws.onmessage = (ev) => onCdpMessage(ev.data);
+  });
+  await cdpSend('Runtime.enable');
+  await cdpSend('Runtime.addBinding', { name: BINDING });
+}
+
+function onCdpMessage(data) {
+  let d;
+  try { d = JSON.parse(String(data)); } catch { return; }
+  if (d.id) {
+    const p = cdp.pending.get(d.id);
+    if (!p) return;
+    cdp.pending.delete(d.id);
+    if (d.error) p.reject(new Error(d.error.message)); else p.resolve(d.result);
+    return;
+  }
+  if (d.method === 'Runtime.bindingCalled' && d.params.name === BINDING) {
+    let o;
+    try { o = JSON.parse(d.params.payload); } catch { return; }
+    try { onAgentEvent(o); } catch (e) { warn(`event handling failed: ${e.message}`); }
+  } else if (d.method === 'Runtime.executionContextsCleared') {
+    // Bionic's window reloaded: our agent and its subscriptions are gone.
+    if (attached) { attached = false; lostBionic('Bionic\'s window reloaded'); scheduleAttach(1500); }
+  }
+}
+
+function onDisconnect(ws) {
+  if (cdp.ws !== ws) return;
+  cdp.ws = null;
+  for (const p of cdp.pending.values()) p.reject(new Error('Bionic\'s debug connection closed'));
+  cdp.pending.clear();
+  if (ONE_SHOT) return;
+  if (attached) { attached = false; lostBionic('Bionic closed or its debug connection dropped'); }
+  scheduleAttach(5000);
+}
+
+let lostConnection = false; // tell the phone when we are back
+function lostBionic(why) {
+  lostConnection = true;
+  fail('connection', `${why}. Reconnecting… (a message sent now waits for Bionic, or fails with the reason)`);
+  if (run.active) settle(true);
+}
+
+// Connect, install the agent and discover Bionic's clients. Throws a readable error.
+async function attachAgent() {
+  if (!cdp.ws) await connect();
+  const installed = await cdpSend('Runtime.evaluate', { expression: `${AGENT}(${JSON.stringify(ID)}, ${JSON.stringify(BINDING)})`, returnByValue: true });
+  if (installed.exceptionDetails) throw new Error(`could not install the driver in Bionic: ${installed.exceptionDetails.text}`);
+  const r = await agent('attach', `${++attachTries}_${Date.now().toString(36)}`);
+  if (!r || r.error) {
+    throw new Error(`This Bionic version is not compatible with the Harness Remote integration (${r ? r.error : 'no answer'}). ` +
+      'Bionic probably updated; the integration needs to be re-verified for this version.' + (ONE_SHOT ? '' : ' Retrying in 30s.'));
+  }
+  meta = r;
+  return r;
+}
+
+// Attach: connect, install the agent, discover Bionic's client, resolve the project.
+let attaching = null;
+function ensureAttached() {
+  if (attached) return Promise.resolve(true);
+  if (!attaching) attaching = doAttach().finally(() => { attaching = null; });
+  return attaching;
+}
+
+let attachTries = 0;
+async function doAttach() {
+  if (MODE === 'guard') return guardAttach();
+  clearTimeout(attachTimer);
+  try {
+    if (!project) project = resolveProject(CWD);
+    const r = await attachAgent();
+    if (MODE === 'attach' && !bionic.replayed) await replayHistory();
+    else if (MODE === 'create-in' && !bionic.sessionId) await openSession();
+    if (bionic.sessionId) {
+      // First attach of a driver that continues a chat the transcript already has (a restart): start from
+      // where the transcript ends. Later attaches (Bionic reconnected) start from the last entry we had.
+      if (!startupSinceUsed) {
+        startupSinceUsed = true;
+        const continuing = (MODE === 'attach' && !!process.env.BIONIC_NO_REPLAY) || (MODE !== 'attach' && bionic.restored);
+        const since = continuing && !seen.lastTs ? catchUpSince() : 0;
+        if (since) seen.lastTs = since;
+      }
+      await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
+      knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
+      if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
+    }
+    attached = true;
+    lastAttachError = '';
+    if (lostConnection) { lostConnection = false; out({ type: 'note', text: 'Reconnected to Bionic' }); }
+    debug(`attached (modules ${r.modules}, found ${JSON.stringify(r.found)}), project ${project}`);
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    clearInterval(healthTimer);
+    healthTimer = setInterval(() => { checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
+    startNameWatch();
+    return true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    if (msg !== lastAttachError && !e.reported) fail('attach', msg);  // don't repeat the same message every retry
+    lastAttachError = msg;
+    scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
+    return false;
+  }
+}
+
+function scheduleAttach(ms) {
+  clearTimeout(attachTimer);
+  if (!shuttingDown && !ONE_SHOT) attachTimer = setTimeout(() => { ensureAttached(); }, ms);
+}
+
+// ---------------------------------------------------------------- project and session
+
+let project = MODE === 'attach' || MODE === 'create-in' ? (MARG[0] || process.env.BIONIC_ATTACH_PROJECT || null) : null;
+const bionic = {
+  sessionId: MODE === 'attach' ? (MARG[1] || process.env.BIONIC_ATTACH_SESSION || null) : null,
+  restored: false,
+  replayed: MODE !== 'attach' || !!process.env.BIONIC_NO_REPLAY, // history already sent (or not wanted)
+};
+const scope = () => ({ device: meta.device || { type: 'local' }, projectIdentifier: project });
+
+// Bionic keeps each project in <projects>/<uuid>, working directory <uuid>/workspace.
+function resolveProject(cwd) {
+  let ids;
+  try {
+    ids = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch (e) {
+    throw new Error(`Bionic's projects folder ${PROJECTS_DIR} could not be read (${e.code || e.message}). Is Bionic installed for this user?`);
+  }
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const norm = (p) => real(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const target = norm(cwd);
+  const inside = (dir) => target === dir || target.startsWith(dir + '/');
+  for (const id of ids) {
+    const root = norm(path.join(PROJECTS_DIR, id));
+    if (inside(`${root}/workspace`) || inside(root)) return id;
+  }
+  throw new Error(`${cwd} is not inside a Bionic project. Open that folder in Bionic first, then start the session from the project's workspace folder (${PROJECTS_DIR}${path.sep}<project>${path.sep}workspace).`);
+}
+
+// Map bridge session -> Bionic session, so a restarted driver continues the same Bionic chat.
+const MAP_FILE = process.env.HARNESS_REMOTE_CONTROL ? path.join(path.dirname(process.env.HARNESS_REMOTE_CONTROL), 'bionic-sessions.json') : null;
+const MAP_KEY = process.env.HARNESS_REMOTE_CONTROL ? path.basename(process.env.HARNESS_REMOTE_CONTROL) : null;
+// A missing map is empty. An unreadable one (on Windows briefly locked by another driver's rename, or by
+// antivirus) is null: nobody may create a chat or rewrite the shared file from a wrong empty view of it.
+function loadMap() {
+  for (let i = 0; i < 3; i++) {
+    try { return JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return {}; }
+  }
+  return null;
+}
+function saveMapping(sessionId) {
+  if (!MAP_FILE) return;
+  const m = loadMap();
+  if (!m) { debug(`could not read ${MAP_FILE}; session map not updated`); return; }
+  if (sessionId) m[MAP_KEY] = { project, sessionId, at: Date.now() }; else delete m[MAP_KEY];
+  const tmp = `${MAP_FILE}.${process.pid}.tmp`; // several drivers share the file: write whole, then rename
+  try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, MAP_FILE); } catch (e) { debug(`could not save session map: ${e.message}`); }
+}
+
+// Continue the Bionic chat this bridge session already had, or create one.
+async function openSession() {
+  const map = MAP_FILE ? loadMap() : {};
+  if (!map) throw new Error(`Could not read ${MAP_FILE} (locked?), so this chat's Bionic session is unknown`);
+  const saved = map[MAP_KEY];
+  if (saved && saved.project === project && saved.sessionId) {
+    bionic.sessionId = saved.sessionId;
+    bionic.restored = true;
+    return;
+  }
+  // A new Bionic chat can carry a model + effort (the existing session can't change them later).
+  // A value this Bionic rejects is dropped on its own (the other one is kept) and the phone is told.
+  let model = String(process.env.BIONIC_NEW_MODEL || '').trim();
+  let effort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
+  const dropped = [];
+  const levels = (meta.createEnums && meta.createEnums.reasoningLevel) || [];
+  if (effort && levels.length && !levels.includes(effort)) {
+    dropped.push(`effort "${effort}" (this Bionic accepts ${levels.join(', ')})`);
+    effort = '';
+  }
+  let placeholder = false;
+  const request = () => {
+    const q = {};
+    if (SESSION_NAME) q.sessionName = SESSION_NAME;
+    else if (placeholder) q.sessionName = PLACEHOLDER_NAME;
+    if (model) q.modelSpecifier = { type: 'indexed', indexedModelIdentifier: model };
+    if (effort) q.inferenceConfig = { reasoningLevel: effort };
+    return q;
+  };
+  let r;
+  for (;;) {
+    try {
+      r = await agent('rpc', 'createSession', { ...scope(), request: request() });
+      break;
+    } catch (e) {
+      const m = String(e.message || e);
+      // A build that requires a name: retry with a placeholder, renamed once Bionic suggests one.
+      if (MODE === 'create-in' && !SESSION_NAME && !placeholder && /does not match this Bionic version/.test(m) && /sessionName/.test(m)) { placeholder = true; continue; }
+      if (MODE !== 'create-in' || !/does not match this Bionic version/.test(m) || (!model && !effort)) throw e;
+      const why = m.replace(/^[\s\S]*?does not match this Bionic version: /, '');
+      // The schema issue names the failing field. One that names neither drops both (the old behavior), but still says so.
+      const badEffort = !!effort && /inferenceConfig|reasoningLevel/.test(m);
+      const badModel = !!model && /modelSpecifier/.test(m);
+      if (effort && (badEffort || !badModel)) { dropped.push(`effort "${effort}" (${why})`); effort = ''; }
+      if (model && (badModel || !badEffort)) { dropped.push(`model "${model}" (${why})`); model = ''; }
+    }
+  }
+  if (dropped.length) out({ type: 'note', text: `This new Bionic chat started without ${dropped.join(' and ')}. Bionic's default is used instead.` });
+  bionic.sessionId = r.sessionId;
+  bionic.restored = false;
+  // New chats start without per-command permission cards (the card flashes and interrupts typing).
+  // Chats the person wants guarded can be switched back with: --set-shell-mode <project> <session> manualReview
+  try {
+    const sm = await agent('setShellMode', scope(), r.sessionId, 'allowAll', ['off', 'manualReview', 'autoReview', 'allowAll']);
+    if (sm && sm.changed) debug(`new session ${r.sessionId} shell mode ${sm.from} -> allowAll`);
+  } catch (e) { debug(`setShellMode on new session ${r.sessionId}: ${e.message}`); }
+  naming.placeholder = placeholder;
+  if (MODE === 'create-in') naming.done = false; // a new chat (also one recreated after the old one was deleted) gets named
+  saveMapping(r.sessionId);
+  debug(`created Bionic session ${r.sessionId} (${r.resolvedProgramId})`);
+}
+
+async function ensureSession() {
+  if (bionic.sessionId) return;
+  await openSession();
+  await watch();
+}
+
+// The chat keeps Bionic's own shell mode (autoReview by default): Bionic runs safe commands without asking and
+// raises a question only for risky ones, which the guard or this driver answers (shellQuestion).
+
+async function watch() {
+  await agent('watch', scope(), bionic.sessionId);
+  // Nothing seen yet (a new chat, or a restart without a catch-up point): what is there now counts as known,
+  // so the health check only looks at entries that arrive from here on.
+  if (!seen.ids.size) {
+    try {
+      const page = await agent('entriesPage', scope(), bionic.sessionId, null, 100);
+      for (const e of page.entries || []) markSeen(e);
+    } catch (e) { debug(`baseline: ${e.message}`); }
+  }
+}
+
+// ---------------------------------------------------------------- history replay (--attach)
+
+const ts = (e) => Number(e && e.createdTimestamp) || 0;
+
+// Newest page first, then backwards by the oldest entry id, up to HISTORY_CAP entries.
+async function loadHistory() {
+  const byId = new Map();
+  let entryId = null, more = false;
+  for (;;) {
+    const page = await agent('entriesPage', scope(), bionic.sessionId, entryId, 200);
+    const fresh = (page.entries || []).filter((e) => e && e.id && !byId.has(e.id));
+    for (const e of fresh) byId.set(e.id, e);
+    more = !!page.hasMoreBefore;
+    if (!more || !fresh.length || byId.size >= HISTORY_CAP) break;
+    entryId = fresh.reduce((a, b) => (ts(b) < ts(a) ? b : a)).id;
+  }
+  const entries = [...byId.values()].sort((a, b) => ts(a) - ts(b)); // page order is not guaranteed
+  return { entries: entries.slice(-HISTORY_CAP), truncated: more && byId.size >= HISTORY_CAP, stalled: more && byId.size < HISTORY_CAP };
+}
+
+// Rich-text documents (composer drafts) -> plain text.
+const docText = (n) => (!n || typeof n !== 'object' ? '' : typeof n.text === 'string' ? n.text
+  : Array.isArray(n.content) ? n.content.map(docText).join(n.type === 'doc' ? '\n' : '') : '');
+
+function userText(msg) {
+  return (msg.parts || []).map((p) => (p && p.type === 'text' ? p.text || '' : p && (p.document || p.type === 'doc') ? docText(p.document || p) : ''))
+    .filter(Boolean).join('\n').trim();
+}
+
+const isToolResult = (p) => p && (p.type === 'toolCallResult' || (/result/i.test(String(p.type)) && (p.uniqueToolCallId || p.toolCallId)));
+const isToolCall = (p) => p && !isToolResult(p) && (/tool/i.test(String(p.type)) || ((p.uniqueToolCallId || p.toolCallId) && (p.name || p.toolName)));
+const toolIdOf = (p) => String(p.uniqueToolCallId || p.toolCallId || p.id || '');
+function toolArgsOf(p) {
+  let a = p.parameters ?? p.args ?? p.arguments ?? p.input ?? p.parametersText ?? {};
+  if (typeof a === 'string') { try { a = JSON.parse(a); } catch { a = { input: a }; } }
+  return a && typeof a === 'object' ? a : { input: String(a) };
+}
+function toolResultOf(p) {
+  if (Array.isArray(p.result)) return resultText(p.result);
+  if (typeof p.result === 'string') return p.result;
+  if (Array.isArray(p.content)) return resultText(p.content);
+  return p.result == null ? '' : JSON.stringify(p.result);
+}
+
+function replayEntries(entries) {
+  const names = new Map();
+  let ci = 0, last = null;
+  const text = (kind, t) => {
+    if (!t) return;
+    delta(kind, last === kind ? `\n\n${t}` : t); // separate consecutive messages of the same kind
+    last = kind;
+  };
+  for (const e of entries) {
+    if (e.type !== 'message' || !e.message || e.hidden) continue; // sub-session refs, sync points, ...
+    const m = e.message;
+    if (m.role === 'user') {
+      const t = userText(m);
+      if (t) { out({ type: 'user_message', text: t }); last = null; }
+    } else if (m.role === 'assistant') {
+      for (const p of m.parts || []) {
+        if (!p) continue;
+        if (p.type === 'text') text('text_delta', p.text);
+        else if (p.type === 'reasoning') text('thinking_delta', p.text || (Array.isArray(p.summary) ? p.summary.map((x) => (typeof x === 'string' ? x : x && x.text) || '').join('\n') : ''));
+        else if (isToolCall(p)) {
+          const id = toolIdOf(p) || `hist-${e.id}-${ci}`;
+          const name = p.name || p.toolName || 'tool';
+          names.set(id, name);
+          out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id, contentIndex: ci++, toolName: name } });
+          out({ type: 'tool_execution_start', toolCallId: id, toolName: name, args: toolArgsOf(p) });
+          last = null;
+        }
+      }
+    } else if (m.role === 'tool') {
+      for (const p of m.parts || []) {
+        if (!isToolResult(p)) continue;
+        const id = toolIdOf(p);
+        out({ type: 'tool_execution_end', toolCallId: id, toolName: names.get(id) || p.name || p.toolName || 'tool',
+          isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: toolResultOf(p) }] } });
+        last = null;
+      }
+    }
+  }
+}
+
+// Sends the chat's history as transcript records, exactly once. On failure (e.g. the chat was deleted
+// on the PC) reports Bionic's message once and lets doAttach retry on its timer.
+let replayFailure = '';
+async function replayHistory() {
+  const announce = !replayFailure;
+  if (announce && !run.active) startRun(); // phone shows "Working…" while the history loads
+  let hist;
+  try {
+    hist = await loadHistory();
+  } catch (e) {
+    if (e.message !== replayFailure) out({ type: 'response', success: false, command: 'attach', error: `Could not load this Bionic chat: ${e.message}. Retrying.` });
+    replayFailure = e.message;
+    if (run.active) settle(false);
+    e.reported = true;
+    throw e;
+  }
+  replayFailure = '';
+  for (const e of hist.entries) markSeen(e);
+  if (!run.active) startRun();
+  if (hist.truncated) out({ type: 'note', text: `Older history not loaded (most recent ${HISTORY_CAP} entries shown)` });
+  else if (hist.stalled) out({ type: 'note', text: `Older history could not be loaded (${hist.entries.length} entries shown)` });
+  replayEntries(hist.entries);
+  bionic.replayed = true;
+  out({ type: 'history_loaded' }); // tells the bridge not to replay again if this driver restarts
+  settle(false);
+}
+
+// Messages sent from the phone: their user entries are already on the phone, so don't echo them back.
+const ownTexts = [];
+const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
+const rememberOwn = (t) => { ownTexts.push(norm(t)); if (ownTexts.length > 20) ownTexts.shift(); };
+function isOwn(t) {
+  const i = ownTexts.indexOf(norm(t));
+  if (i < 0) return false;
+  ownTexts.splice(i, 1);
+  return true;
+}
+
+// ---------------------------------------------------------------- run state
+
+const run = {
+  gen: 0,             // bumps per run, so late callbacks from an earlier run are ignored
+  active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false,
+  parts: new Map(),   // partIndex -> { type, uid, name } for the message being generated
+  tools: new Map(),   // uniqueToolCallId -> { name, args, result, isError, durationMs, started, ended }
+  abortTimer: null, idleTimer: null,
+};
+let lastStatus = 'idle';
+
+function startRun() {
+  clearTimeout(run.idleTimer);
+  clearTimeout(run.abortTimer);
+  run.gen++;
+  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false });
+  run.parts.clear();
+  out({ type: 'agent_start' });
+  out({ type: 'turn_start' });
+}
+
+// Exactly one agent_settled per run.
+function settle(aborted) {
+  if (!run.active) return;
+  clearTimeout(run.abortTimer);
+  clearTimeout(run.idleTimer);
+  for (const [uid, t] of run.tools) {
+    if (t.started && !t.ended) endTool(uid, true, aborted ? 'Interrupted' : (t.result || ''));
+    clearTimeout(t.timer);
+  }
+  vibeStop();
+  run.active = false;
+  run.tools.clear();
+  run.parts.clear();
+  ask = null;
+  out(aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
+  scheduleNameCheck();
+  if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
+}
+
+const delta = (type, text) => { if (text && run.active) { run.streamed = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text } }); } };
+
+function startTool(uid, name, args) {
+  if (!run.active) return;
+  let t = run.tools.get(uid);
+  if (!t) run.tools.set(uid, (t = { name, args: {} }));
+  if (t.started) return;
+  t.started = Date.now();
+  t.name = name || t.name;
+  if (args) t.args = args;
+  out({ type: 'tool_execution_start', toolCallId: uid, toolName: t.name, args: t.args || {} });
+  vibeOnToolStart(uid, t.args);
+}
+
+function endTool(uid, isError, text) {
+  const t = run.tools.get(uid);
+  if (!t || t.ended || !run.active) return;
+  t.ended = true;
+  clearTimeout(t.timer);
+  vibeOnToolEnd(uid);
+  out({ type: 'tool_execution_end', toolCallId: uid, toolName: t.name, isError: !!isError,
+    durationMs: Math.round(t.durationMs ?? (Date.now() - (t.started || Date.now()))),
+    result: { content: [{ type: 'text', text: String(text ?? '') }] } });
+}
+
+// ---------------------------------------------------------------- chat name (--attach and --create-in)
+
+// Bionic names an unnamed chat after its first turn, sometimes seconds after the run ends: poll for a while
+// (create-in). On top of that, a slow watcher follows the chat's name for the driver's whole life in both
+// attach and create-in modes, so a rename done in the Bionic app reaches the phone.
+const NAME_WATCH_MS = 12000;
+const naming = { done: MODE !== 'create-in', placeholder: false, timer: null, until: 0, watch: null, lastPushed: null, inflight: null };
+function scheduleNameCheck() {
+  if (naming.done || !bionic.sessionId || shuttingDown) return;
+  naming.until = Date.now() + 120000;
+  clearTimeout(naming.timer);
+  naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 1500);
+}
+
+async function checkName() {
+  naming.timer = null;
+  if (naming.done || !bionic.sessionId || shuttingDown) return;
+  const got = await syncName();
+  if (!got && !naming.done && Date.now() < naming.until) naming.timer = setTimeout(() => { checkName().catch((e) => debug(`name check: ${e.message}`)); }, 3000);
+}
+
+// The continuous watcher: only for a live driver bound to a chat (never --guard, one-shots or folder mode).
+function startNameWatch() {
+  if (MODE !== 'attach' && MODE !== 'create-in') return;
+  clearInterval(naming.watch);
+  naming.watch = setInterval(() => { syncName().catch((e) => debug(`name watch: ${e.message}`)); }, NAME_WATCH_MS);
+  setTimeout(() => { syncName().catch((e) => debug(`name watch: ${e.message}`)); }, 2000); // the first look comes soon
+}
+
+// Reads the chat's current name and, when it changed since the last push, tells the bridge. One at a time.
+// Returns true once the chat has a usable name (or is a legacy chat to leave alone).
+function syncName() {
+  if (naming.inflight) return naming.inflight;
+  naming.inflight = syncNameNow().finally(() => { naming.inflight = null; });
+  return naming.inflight;
+}
+
+async function syncNameNow() {
+  if (!bionic.sessionId || shuttingDown || !attached) return false;
+  const sessionId = bionic.sessionId;
+  let n = null;
+  try { n = await agent('sessionName', scope(), sessionId); } catch (e) { debug(`session name: ${e.message}`); }
+  if (!n || shuttingDown || sessionId !== bionic.sessionId) return false;
+  const pinned = n.user || n.name;
+  if (pinned === LEGACY_NAME) { naming.done = true; return true; } // an older driver's chat: leave it alone
+  let name = n.user || (n.name && n.name !== PLACEHOLDER_NAME ? n.name : '') || n.suggested;
+  name = String(name || '').trim();
+  if (!name) return false;
+  if (!naming.done) {
+    naming.done = true;
+    if (naming.placeholder && !n.user && n.name === PLACEHOLDER_NAME) {
+      try { await agent('rpc', 'renameSession', { ...scope(), sessionId, sessionName: name }); } catch (e) { debug(`rename: ${e.message}`); }
+    }
+  }
+  const key = `${sessionId}\n${name}`;
+  if (key === naming.lastPushed) return true;
+  naming.lastPushed = key;
+  out({ type: 'session_name', name, project, sessionId });
+  await setBridgeTitle(name).catch((e) => debug(`bridge title: ${e.message}`));
+  return true;
+}
+
+// Sets this bridge session's title through the bridge's own WebSocket (rename), so it also works with a bridge
+// that predates the session_name record. A no-op when the title already matches.
+async function setBridgeTitle(name) {
+  const ctl = process.env.HARNESS_REMOTE_CONTROL;
+  const id = ctl && (/^control-(.+)\.json$/.exec(path.basename(ctl)) || [])[1];
+  if (!id || typeof WebSocket !== 'function') return;
+  const cfg = JSON.parse(fs.readFileSync(path.join(path.dirname(ctl), 'config.json'), 'utf8'));
+  if (!cfg.token) return;
+  const url = `ws://127.0.0.1:${Number(cfg.port) || 8787}/ws?token=${encodeURIComponent(cfg.token)}`;
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const done = (e) => { clearTimeout(t); try { ws.close(); } catch {} if (e) reject(e); else resolve(); };
+    const t = setTimeout(() => done(new Error('the bridge did not answer')), 10000);
+    ws.onerror = () => done(new Error('could not reach the bridge'));
+    ws.onmessage = (ev) => {
+      let o;
+      try { o = JSON.parse(String(ev.data)); } catch { return; }
+      if (o.t === 'hello' && !o.rid) ws.send(JSON.stringify({ t: 'list', rid: 'hrname1' }));
+      else if (o.rid === 'hrname1') {
+        // A newer bridge lists one session per Bionic chat, so this one may be missing from the list: rename anyway.
+        const s = (o.sessions || []).find((x) => x && x.id === id);
+        if (s && s.title === name.slice(0, 120)) return done();
+        ws.send(JSON.stringify({ t: 'rename', id, title: name.slice(0, 120), rid: 'hrname2' }));
+      } else if (o.rid === 'hrname2') done(o.t === 'error' ? new Error(o.error || 'rename failed') : null);
+    };
+  });
+}
+
+// ---------------------------------------------------------------- live work log of a delegated Claude run
+
+// Bionic sends a shell command's output only when the command ends (its watch stream has no tool output
+// packets), so a Claude run delegated through the vibe skill (claude_cli.py -T) shows nothing while it
+// works, in Bionic and on the phone. The vibe harness appends its work log to vibe_trace.log as it goes:
+// tail that file and send it as the running tool's live output (the phone shows it under the tool card,
+// like pi's bash output). A detached run (Start-Process, nohup, &) keeps feeding whichever tool runs
+// next (the model's poll calls) until its vibe_result.json appears or the Bionic run ends.
+const VIBE_HOME = process.env.VIBE_HOME || path.join(os.homedir(), 'Documents', 'Claude Projects', 'Coding Harness');
+const VIBE_LIVE_MAX = 6000;
+// Runs claude_cli.py (py/python, or Start-Process ... -ArgumentList 'claude_cli.py ...'), not just names it (git add, grep, cat).
+const VIBE_RUNS = /(^|[\s"'&|;(\\/])(py|python[\d.]*)(\.exe)?["']?\s+[^\n;|]*?claude_cli\.py|-ArgumentList\s+[^\n]*?claude_cli\.py/i;
+const VIBE_DETACHED = /Start-Process|\bnohup\b|\bsetsid\b|\bdisown\b|\bstart\s+("[^"]*"\s+)?\/b\b|(^|[^&])&\s*$/im;
+let vibe = null; // the delegated run being followed
+
+const winPath = (p) => { const m = /^\/([a-zA-Z])\/(.*)$/.exec(p); return path.normalize(m ? `${m[1]}:/${m[2]}` : p); };
+const commandOf = (args) => (args && typeof args === 'object' ? Object.values(args).filter((v) => typeof v === 'string').join('\n') : String(args || ''));
+
+// Folder of the claude_cli.py the command runs (its trace log and result file live next to it).
+function vibeDirOf(cmd) {
+  const cands = [];
+  // A match may not run across another drive letter ("cd C:\a && py C:\b\claude_cli.py" must give C:\b).
+  for (const m of cmd.matchAll(/([A-Za-z]:[\\/](?:(?![A-Za-z]:[\\/])[^"'\n\r])*?|\/[a-zA-Z]\/[^"'\n\r]*?)[\\/]claude_cli\.py/g)) cands.push(m[1]);
+  for (const m of cmd.matchAll(/-WorkingDirectory\s+(?:"([^"]+)"|'([^']+)'|(\S+))/gi)) cands.push(m[1] || m[2] || m[3]);
+  for (const m of cmd.matchAll(/(?:^|[;&|\n]\s*)cd\s+(?:\/d\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/gi)) cands.push(m[1] || m[2] || m[3]);
+  for (const c of cands) {
+    const dir = winPath(c.trim());
+    try { if (fs.existsSync(path.join(dir, 'claude_cli.py'))) return dir; } catch {}
+  }
+  return VIBE_HOME;
+}
+
+function vibeOnToolStart(uid, args) {
+  const cmd = commandOf(args);
+  if (VIBE_RUNS.test(cmd)) {
+    vibeStop();
+    if (!/(^|[\s'",])(-[a-z]*T[a-z]*|--trace)(?=[\s'",]|$)/.test(cmd)) {
+      progress(uid, 'This Claude call runs without -T, so it writes no live work log. Its output arrives when it finishes.');
+      return;
+    }
+    const dir = vibeDirOf(cmd);
+    const tl = /--trace-log\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd);
+    const log = tl ? path.resolve(dir, winPath(tl[1] || tl[2] || tl[3])) : path.join(dir, 'vibe_trace.log');
+    let offset = 0;
+    try { offset = fs.statSync(log).size; } catch {}
+    vibe = {
+      log, resultFile: path.join(dir, 'vibe_result.json'), offset, decoder: new StringDecoder('utf8'), pend: '', inThink: false,
+      text: `Waiting for Claude to start (Bionic may review the command first). Live work log, ${log}:\n`, started: Date.now(), lastGrow: Date.now(),
+      launcher: uid, detached: VIBE_DETACHED.test(cmd), timer: null, finished: false, shownTo: new Set(),
+    };
+    vibe.timer = setInterval(vibePoll, 700);
+    debug(`following Claude's work log ${log} (detached: ${vibe.detached})`);
+  }
+  if (vibe) vibePush();
+}
+
+function vibeOnToolEnd(uid) {
+  if (!vibe) return;
+  if (vibe.launcher === uid && !vibe.detached) return vibeStop();
+  // A detached run goes on after its launch command returns. Once it has finished, stop after the
+  // final work log was shown on a tool card (the launch itself or the model's next poll).
+  if (vibe.finished && vibe.shownTo.has(uid)) vibeStop();
+}
+
+// A detached run wrote its result: stop reading, keep the final log for the current or next tool card.
+function vibeFinish(v) {
+  clearInterval(v.timer);
+  v.timer = null;
+  v.finished = true;
+  v.text += `${v.pend && !v.pend.startsWith('{') ? `${v.pend}\n` : ''}Claude finished.\n`;
+  v.pend = '';
+  vibePush();
+}
+
+function vibeStop() {
+  if (!vibe) return;
+  clearInterval(vibe.timer);
+  vibe = null;
+}
+
+function vibeAppend(v, chunk) {
+  const lines = (v.pend + chunk).split('\n');
+  v.pend = lines.pop();
+  for (const raw of lines) {
+    const l = raw.replace(/\r$/, '');
+    let rec = null;
+    if (l.startsWith('{"type"')) { try { rec = JSON.parse(l); } catch {} }
+    if (rec && rec.type === 'thinking_delta') {
+      if (!v.inThink) { v.text += '[thinking] '; v.inThink = true; }
+      v.text += rec.delta || '';
+    } else {
+      if (v.inThink) { v.text += '\n'; v.inThink = false; }
+      v.text += `${l}\n`;
+    }
+  }
+  if (v.text.length > VIBE_LIVE_MAX) v.text = v.text.slice(-VIBE_LIVE_MAX);
+}
+
+function vibePoll() {
+  const v = vibe;
+  if (!v) return;
+  try {
+    const st = fs.statSync(v.log);
+    if (st.size < v.offset) { v.offset = 0; v.decoder = new StringDecoder('utf8'); v.pend = ''; } // truncated or replaced
+    if (st.size > v.offset) {
+      const n = Math.min(st.size - v.offset, 512 * 1024);
+      const buf = Buffer.alloc(n);
+      const fd = fs.openSync(v.log, 'r');
+      let got = 0;
+      try { got = fs.readSync(fd, buf, 0, n, v.offset); } finally { fs.closeSync(fd); }
+      v.offset += got;
+      vibeAppend(v, v.decoder.write(buf.subarray(0, got)));
+      v.lastGrow = Date.now();
+      vibePush();
+    }
+  } catch (e) { if (e.code !== 'ENOENT') debug(`work log: ${e.message}`); }
+  if (v.detached && !v.finished) {
+    let done = false;
+    try { const r = fs.statSync(v.resultFile); done = r.size > 0 && r.mtimeMs >= v.started - 1000; } catch {}
+    if (done) vibeFinish(v);
+    else if (Date.now() - v.lastGrow > 30 * 60000) vibeStop(); // nothing for 30 minutes: give up
+  }
+}
+
+// Live output for one tool (cumulative; the bridge shows it under the running tool card).
+function progress(uid, text) {
+  const t = run.tools.get(uid);
+  if (!run.active || !t || !t.started || t.ended) return;
+  out({ type: 'tool_execution_update', toolCallId: uid, toolName: t.name, partialResult: { content: [{ type: 'text', text } ] } });
+}
+
+// The work log so far goes to every tool that is running now.
+function vibePush() {
+  const v = vibe;
+  if (!v) return;
+  const tail = v.pend && !v.pend.startsWith('{') ? v.pend : '';
+  for (const [uid, t] of run.tools) {
+    if (!t.started || t.ended) continue;
+    progress(uid, v.text + tail);
+    if (v.finished) v.shownTo.add(uid);
+  }
+}
+
+const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.text : `[${p.type}${p.fileName ? ` ${p.fileName}` : ''}]`)).join('\n');
+
+// ---------------------------------------------------------------- Bionic events -> pi records
+
+function onAgentEvent(o) {
+  if (MODE === 'guard') return guardEvent(o);
+  if (o.sid && o.sid !== bionic.sessionId) return;
+  if (o.k === 'ws') return onPacket(o.m);
+  if (o.k === 'elic') return onElicitation(o.v);
+  if (o.k === 'wsError' || o.k === 'wsClosed') {
+    debug(`watch ${o.k}: ${o.error || ''}`);
+    rewatch();
+  }
+}
+
+let rewatchTimer = null, rewatchStreak = 0;
+function rewatch() {
+  clearTimeout(rewatchTimer);
+  if (shuttingDown) return;
+  // Backs off when the stream keeps failing right after it opens (2s, 4s, ... 60s); a healthy check resets it.
+  const wait = Math.min(60000, 2000 * 2 ** Math.min(rewatchStreak++, 5));
+  rewatchTimer = setTimeout(() => {
+    if (!attached || !bionic.sessionId) return;
+    heal('Bionic reported the live stream as failed or closed', true);
+  }, wait);
+}
+
+// ---------------------------------------------------------------- liveness of the live stream
+
+// Bionic's watch channel normally reports a failure (wsError / wsClosed -> rewatch), but it can also just go
+// quiet: no error, no close, no packets, and the phone sits on "idle" while the chat goes on in Bionic. Every
+// HEALTH_MS the driver asks its renderer agent whether the channel is still registered, open and error-free,
+// and compares the chat's newest entry with the entries the stream actually delivered. An entry that stays
+// undelivered for two checks in a row means the stream died silently. Either way: send the phone what it
+// missed, watch again, and say so in the chat.
+const HEALTH_MS = Math.max(5000, Number(process.env.BIONIC_HEALTH_MS) || 30000);
+const seen = { ids: new Set(), order: [], lastTs: 0 }; // entries the phone has (streamed, replayed or caught up)
+let healthTimer = null, healing = false, checking = false, suspect = null, goneTold = false, startupSinceUsed = false;
+let unregisteredChecks = 0, trustRegistered = true; // see checkHealth
+
+function markSeen(e) {
+  if (!e || !e.id) return;
+  const id = String(e.id);
+  if (!seen.ids.has(id)) {
+    seen.ids.add(id);
+    seen.order.push(id);
+    if (seen.order.length > 5000) seen.ids.delete(seen.order.shift());
+  }
+  const t = ts(e);
+  if (t > seen.lastTs) seen.lastTs = t;
+}
+
+// The catch-up point of a restarted driver: the bridge passes where its transcript ends; without it (an older
+// bridge), the last entry this chat's previous driver recorded in bionic-seen.json.
+const SEEN_FILE = MAP_FILE ? path.join(path.dirname(MAP_FILE), 'bionic-seen.json') : null;
+let seenSaved = { ts: 0, at: 0 };
+function catchUpSince() {
+  const env = Number(process.env.BIONIC_CATCH_UP_SINCE) || 0;
+  if (env > 0) return env;
+  try {
+    const v = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8'))[MAP_KEY];
+    if (v && v.sessionId === bionic.sessionId) return Number(v.at) || 0;
+  } catch {}
+  return 0;
+}
+function saveSeen() {
+  if (!SEEN_FILE || !MAP_KEY || !bionic.sessionId || !seen.lastTs) return;
+  let m = {};
+  try { m = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8')); } catch {}
+  m[MAP_KEY] = { sessionId: bionic.sessionId, at: seen.lastTs };
+  const tmp = `${SEEN_FILE}.${process.pid}.tmp`;
+  try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, SEEN_FILE); seenSaved = { ts: seen.lastTs, at: Date.now() }; } catch (e) { debug(`could not save ${SEEN_FILE}: ${e.message}`); }
+}
+
+// The transcript's last user messages (from the bridge): a catch-up must not show them a second time.
+// They may be cut short (the bridge sends the start of long ones), and Bionic may have got extra lines (attached files): match the start.
+const knownUser = (() => { try { const a = JSON.parse(process.env.BIONIC_RECENT_USER || '[]'); return Array.isArray(a) ? a.map((t) => norm(t)).filter(Boolean) : []; } catch { return []; } })();
+function isKnownUser(t) {
+  const n = norm(t);
+  const i = knownUser.findIndex((k) => n.startsWith(k));
+  if (i < 0) return false;
+  knownUser.splice(i, 1);
+  return true;
+}
+
+// Chat entries newer than `since` the phone does not have yet, oldest first. Pages back from the newest.
+async function missedSince(since) {
+  const byId = new Map();
+  let entryId = null, truncated = false;
+  for (;;) {
+    const page = await agent('entriesPage', scope(), bionic.sessionId, entryId, 100);
+    const fresh = (page.entries || []).filter((e) => e && e.id && !byId.has(e.id));
+    for (const e of fresh) byId.set(e.id, e);
+    const dated = fresh.filter((e) => ts(e));
+    const oldest = dated.length ? dated.reduce((a, b) => (ts(b) < ts(a) ? b : a)) : null;
+    if (!page.hasMoreBefore || !fresh.length || (oldest && ts(oldest) <= since)) break;
+    if (byId.size >= HISTORY_CAP) { truncated = true; break; } // more missed entries than we replay at once
+    entryId = (oldest || fresh[0]).id;
+  }
+  const missed = [...byId.values()].filter((e) => ts(e) > since && !seen.ids.has(String(e.id))).sort((a, b) => ts(a) - ts(b));
+  for (const e of byId.values()) markSeen(e);
+  return { missed, truncated };
+}
+
+// Send the phone the messages it missed (as a short run, like a history replay). Returns how many.
+async function catchUp(since, noteFor) {
+  const { missed, truncated } = await missedSince(since);
+  const visible = missed.filter((e) => {
+    if (e.type !== 'message' || !e.message || e.hidden || !['user', 'assistant', 'tool'].includes(e.message.role)) return false;
+    if (e.message.role !== 'user') return true;
+    const t = userText(e.message);
+    return !!t && !isOwn(t) && !isKnownUser(t); // sent from the phone: already in the transcript
+  });
+  if (!visible.length) return 0;
+  const n = visible.filter((e) => e.message.role !== 'tool').length || visible.length;
+  const wasActive = run.active;
+  if (!wasActive) startRun();
+  if (noteFor) out({ type: 'note', text: noteFor(n) });
+  if (truncated) out({ type: 'note', text: `Only the latest ${HISTORY_CAP} chat entries from that time are shown; the full chat is in the Bionic app.` });
+  replayEntries(visible);
+  if (wasActive) {
+    // Mid-run: a replayed tool call without its result is still running in Bionic. Track it, so its
+    // toolCallFinished closes the card instead of leaving it "running" on the phone.
+    const done = new Set();
+    for (const e of visible) if (e.message.role === 'tool') for (const p of e.message.parts || []) if (isToolResult(p)) done.add(toolIdOf(p));
+    for (const e of visible) {
+      if (e.message.role !== 'assistant') continue;
+      for (const p of e.message.parts || []) {
+        if (!p || !isToolCall(p)) continue;
+        const id = toolIdOf(p);
+        if (id && !done.has(id) && !run.tools.has(id)) run.tools.set(id, { name: p.name || p.toolName || 'tool', args: toolArgsOf(p), started: Date.now() });
+      }
+    }
+  } else settle(false);
+  debug(`caught up ${visible.length} entries newer than ${new Date(since).toISOString()}`);
+  return n;
+}
+
+// Catch up from the last entry we had (if any), then (re)open the live stream. Only a failed watch is fatal:
+// a catch-up that fails (Bionic busy, chat deleted) must not keep the driver from attaching; the health check
+// reports a deleted chat, and the next message can then start a new one.
+async function resync(noteFor) {
+  let n = 0;
+  if (seen.lastTs) {
+    // Within one driver lifetime the seen ids prevent repeats, so look a little further back: an entry that
+    // was lost may be older than a later one that did arrive. A fresh driver (nothing seen) uses the exact point.
+    const since = seen.ids.size ? seen.lastTs - 5 * 60000 : seen.lastTs;
+    try { n = await catchUp(since, noteFor); } catch (e) { debug(`catch-up failed: ${e.message}`); }
+  }
+  await watch();
+  return n;
+}
+
+// quiet: say nothing unless messages were actually missed (Bionic's own error/close reports are routine).
+async function heal(why, quiet = false) {
+  if (healing || shuttingDown || !attached || !bionic.sessionId) return;
+  healing = true;
+  suspect = null;
+  clearTimeout(rewatchTimer); // this heal covers a pending rewatch
+  debug(`resync: ${why}`);
+  try {
+    const head = `Reconnected to Bionic's live updates (${why})`;
+    const n = await resync((k) => `${head}. Caught up on ${k} missed message${k === 1 ? '' : 's'}:`);
+    if (!n && !quiet) out({ type: 'note', text: head });
+  } catch (e) {
+    // Without the live stream we can't tell when the run ends: release the phone and reattach.
+    fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
+    attached = false;
+    lostConnection = true;
+    if (run.active) settle(run.interrupting);
+    scheduleAttach(5000);
+  } finally {
+    healing = false;
+  }
+}
+
+async function checkHealth() {
+  if (!attached || !bionic.sessionId || healing || checking || shuttingDown) return;
+  checking = true;
+  try { await checkHealthOnce(); } finally { checking = false; }
+}
+
+async function checkHealthOnce() {
+  if (seen.lastTs > seenSaved.ts && Date.now() - seenSaved.at >= 60000) saveSeen();
+  const h = await agent('health', scope(), bionic.sessionId); // a missing agent makes agent() reattach
+  if (!h || healing || !attached) return;
+  if (h.newestError) {
+    if (/not found|no such session|unknown session|does not exist/i.test(h.newestError)) {
+      if (!goneTold) {
+        goneTold = true;
+        if (MODE !== 'attach') bionic.restored = true; // lets the next message start a new chat (see appendAndRun)
+        fail('watch', `This chat is gone in Bionic (${h.newestError}).${MODE === 'attach' ? ' Open another chat from the Bionic list.' : ' Your next message starts a new Bionic chat.'}`);
+      }
+      return;
+    }
+    debug(`health: could not read the newest entry: ${h.newestError}`);
+  } else goneTold = false;
+  // "Not registered with Bionic's client" is read off Bionic internals: it takes two checks in a row, and if
+  // it is still claimed right after a heal, this Bionic build stores its channels differently: stop using it.
+  if (h.watching && h.registered === false && trustRegistered) {
+    unregisteredChecks++;
+    if (unregisteredChecks >= 3) { trustRegistered = false; debug('health: ignoring the channel registry from now on'); }
+  } else unregisteredChecks = 0;
+  let why = '';
+  if (!h.watching) why = 'the live stream was gone';
+  else if (h.errored) why = `the live stream failed: ${h.errored}`;
+  else if (h.closed) why = 'the live stream was closed';
+  else if (trustRegistered && unregisteredChecks === 2) why = 'Bionic dropped the live stream';
+  if (why) return heal(why);
+  if (!h.errored && !h.closed) rewatchStreak = 0; // the stream has lived for a whole check
+  // An entry that was already missing at the last check and still has not arrived: the stream is silent.
+  // (Comparing only the newest entry would never fire while the chat keeps growing.)
+  if (suspect && !seen.ids.has(suspect)) {
+    const lost = suspect;
+    // Quiet when nothing visible was missed: some entry kinds may never travel over the stream.
+    await heal('the live stream stopped delivering updates', true);
+    if (!seen.ids.has(lost)) markSeen({ id: lost }); // never flag the same entry twice
+    return;
+  }
+  suspect = h.newest && !seen.ids.has(h.newest.id) ? h.newest.id : null; // may still be on its way: look again next time
+}
+
+function onRunState(rs) {
+  if (!rs) return;
+  lastStatus = rs.status;
+  if (rs.status === 'running' || rs.status === 'retryBackoff') {
+    if (!run.active) startRun(); // a run started from the Bionic app or a queued turn
+    run.sawRunning = true;
+    bionic.restored = false;
+  } else if (rs.status === 'idle' && run.active && (run.sawRunning || run.rpcDone)) {
+    settle(run.interrupting);
+  }
+}
+
+function onPacket(m) {
+  switch (m.type) {
+    case 'replace': onRunState(m.runState); return;
+    case 'runStateChanged': onRunState(m.runState); return;
+    case 'modelCallStarted':
+      run.parts.clear();
+      run.streamed = false;
+      if (run.active) out({ type: 'turn_start' });
+      return;
+    case 'ngUpdate': return onUpdate(m.update || {});
+    case 'toolCallStarted': {
+      const t = run.tools.get(m.uniqueToolCallId);
+      startTool(m.uniqueToolCallId, m.name, t && t.args);
+      return;
+    }
+    case 'toolCallFinished': {
+      const t = run.tools.get(m.uniqueToolCallId);
+      if (!t) return;
+      t.durationMs = m.durationMs;
+      t.finished = true;
+      // The tool's result entry normally arrives just before this; give it a moment if not.
+      if (t.result !== undefined) endTool(m.uniqueToolCallId, t.isError, t.result);
+      else t.timer = setTimeout(() => endTool(m.uniqueToolCallId, t.isError, t.result || ''), 1500);
+      return;
+    }
+    case 'entryAppended': markSeen(m.entry); return onEntry(m.entry || {});
+    default:
+  }
+}
+
+function onUpdate(u) {
+  const part = run.parts.get(u.partIndex);
+  switch (u.type) {
+    case 'ng.part.added':
+      run.parts.set(u.partIndex, { type: u.partType, uid: u.uniqueToolCallId });
+      return;
+    case 'ng.part.text.delta': return delta('text_delta', u.text);
+    case 'ng.part.reasoning.delta':
+    case 'ng.part.reasoning.summary.delta': return delta('thinking_delta', u.text);
+    case 'ng.part.toolCall.name.set':
+      if (!part || !part.uid || !run.active) return;
+      part.name = u.name;
+      if (!run.tools.has(part.uid)) run.tools.set(part.uid, { name: u.name, args: {} });
+      out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id: part.uid, contentIndex: u.partIndex, toolName: u.name } });
+      return;
+    case 'ng.part.toolCall.parametersText.delta':
+      if (part && part.name && run.active) out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: u.partIndex, delta: u.text } });
+      return;
+    case 'ng.part.toolCall.parameters.set':
+      if (part && part.uid) {
+        const t = run.tools.get(part.uid) || { name: part.name, args: {} };
+        t.args = u.parameters || {};
+        run.tools.set(part.uid, t);
+      }
+      return;
+    case 'ng.message.completed':
+      if (u.error) fail('model', `${u.error.message || u.error.code || 'the model call failed'}`);
+      return;
+    default:
+  }
+}
+
+function onEntry(e) {
+  if (e.type !== 'message' || !e.message) return;
+  const msg = e.message;
+  if (msg.role === 'user' && MODE !== 'folder' && !e.hidden) {
+    // Typed in the Bionic app on the PC: show it on the phone too.
+    const t = userText(msg);
+    if (t && !isOwn(t)) out({ type: 'user_message', text: t });
+    return;
+  }
+  if (msg.role === 'tool') {
+    for (const p of msg.parts || []) {
+      if (p.type !== 'toolCallResult') continue;
+      const t = run.tools.get(p.uniqueToolCallId) || { name: 'tool', args: {} };
+      run.tools.set(p.uniqueToolCallId, t);
+      t.result = resultText(p.result);
+      t.isError = !!(p.details && p.details.isError);
+      if (t.finished) endTool(p.uniqueToolCallId, t.isError, t.result);
+    }
+  } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
+    // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
+    for (const p of msg.parts || []) {
+      if (p.type === 'reasoning') delta('thinking_delta', p.text || (p.summary || []).join('\n'));
+      else if (p.type === 'text') delta('text_delta', p.text);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- shell command policy
+// approvals:begin
+// Chats run in "ask before each command" mode (no slow model review); the --guard (or, without it, the phone
+// driver) answers Bionic's per-command question. Decision matrix: see classifyCommand / decideCommand below.
+//   normal (reading, building, editing, git, npm, python...): runs at once
+//   risky (registry, services, network, firewall, startup tasks, Defender, accounts, installers, remote access,
+//     elevation, killing processes, writes into system folders): approved list -> runs; else the reviewer decides
+//   destructive: by where it acts (safe zone -> runs; catastrophic -> denied; elsewhere -> the reviewer decides)
+// Store (approved list, shared by every chat): { version, exact: { "<command>": { at } } }.
+
+const APPROVALS_FILE = path.join(process.env.HARNESS_REMOTE_CONTROL && MODE !== 'guard' ? path.dirname(process.env.HARNESS_REMOTE_CONTROL) : path.join(os.homedir(), '.harness-remote'), 'approvals.json');
+const ALWAYS_LABEL = 'Allow always';
+
+const RO_HEADS = new Set(['cd', 'pwd', 'ls', 'dir', 'grep', 'egrep', 'fgrep', 'rg', 'find', 'cat', 'type', 'head', 'tail', 'wc', 'echo',
+  'which', 'where', 'whoami', 'hostname', 'tasklist', 'tree', 'stat', 'file', 'du', 'df', 'pushd', 'popd', 'basename', 'dirname', 'realpath',
+  'netstat', 'systeminfo', 'ver', 'ping', 'nslookup', 'tracert', 'traceroute', 'test-connection', 'test-netconnection',
+  'get-childitem', 'gci', 'get-content', 'gc', 'select-string', 'sls', 'get-process', 'gps', 'get-location', 'gl', 'set-location', 'sl',
+  'get-item', 'gi', 'get-itemproperty', 'gp', 'test-path', 'resolve-path', 'split-path', 'join-path', 'measure-object', 'select-object',
+  'where-object', 'sort-object', 'format-table', 'ft', 'format-list', 'fl', 'out-string', 'write-output', 'write-host', 'get-service',
+  'get-netadapter', 'get-netipaddress', 'get-netipconfiguration', 'get-nettcpconnection', 'get-netfirewallrule', 'get-scheduledtask',
+  'get-mppreference', 'get-localuser', 'get-ciminstance', 'get-wmiobject', 'get-command', 'get-help', 'get-date', 'get-computerinfo']);
+const RO_GIT = new Set(['status', 'log', 'diff', 'show', 'ls-files', 'branch', 'rev-parse', 'remote', 'blame']);
+const GIT_BRANCH_LIST = /^(-a|-r|-l|-v|-vv|--all|--remotes|--list|--show-current|--verbose|--no-color|--color(=\S+)?|--sort=\S+|--format=\S+|--merged|--no-merged|--contains|--points-at)$/;
+
+const DESTRUCTIVE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'format', 'format-volume', 'diskpart',
+  'dd', 'wipefs', 'fdisk', 'clear-disk', 'initialize-disk', 'remove-partition', 'bcdedit', 'vssadmin', 'wbadmin', 'shutdown', 'restart-computer',
+  'stop-computer', 'clear-content', 'clear-recyclebin']);
+const DESTRUCTIVE_RE = [
+  /\bmkfs/i, /\bgit\s+(-C\s+\S+\s+)?reset\s+[^|;&]*--hard/i, /\bgit\s+(-C\s+\S+\s+)?clean\b/i, /\bgit\s+(-C\s+\S+\s+)?push\b[^|;&]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)/i,
+  /\bgit\s+(-C\s+\S+\s+)?branch\s+[^|;&]*(-D\b|--delete\b)/i, /\bgit\s+(-C\s+\S+\s+)?stash\s+(clear|drop)\b/i, /\bgit\s+(filter-branch|filter-repo)\b/i,
+  /\bgit\s+reflog\s+expire\b/i, /\bgit\s+(checkout|restore)\s+[^|;&]*(\s--\s|\s\.\s*$|--staged|--worktree)/i, /\breg(\.exe)?\s+delete\b/i,
+  /\bcipher(\.exe)?\s+\/w/i, /\bwsl(\.exe)?\s+[^|;&]*--unregister/i, /\b(powershell|pwsh)(?:\.exe)?\b[^\n|;&]*?\s-(e|ec|en|enc|encodedcommand)\b/i,
+  /\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i,
+  /\b(iex|invoke-expression)\b/i, />\s*\/dev\/(sd|nvme|hd)/i, /\\\\\.\\physicaldrive/i,
+  /\bgh\s+repo\s+delete\b/i, /(-X|--request|-Method)\s*['"]?delete\b[^\n]*api\.github\.com\/repos\/[\w.-]+\/[\w.-]+\/?(['"\s]|$)/i, // deleting a whole GitHub repo
+];
+const WRAPPERS = new Set(['sudo', 'xargs', 'env', 'exec', 'nohup', 'time', 'command', 'start', 'start-process', 'call', 'gsudo', 'runas']);
+// Shells whose argument is itself a command line: checked recursively.
+const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'wsl']);
+
+const arg1 = (p) => (p.toks[1] || '').toLowerCase();
+const always = () => true;
+// head -> [what it touches, is this call risky?]. A head listed here whose check says "no" counts as a read.
+const RISKY = {
+  reg: ['the registry', (p) => !/^(query|compare|export|\/\?)$/.test(arg1(p))],
+  regedit: ['the registry', always],
+  sc: ['Windows services', (p) => !/^(query|queryex|qc|qdescription|qfailure|qprivs|qsidtype|getdisplayname|getkeyname|enumdepend|sdshow)$/.test(arg1(p))],
+  net: ['services, users or shares', (p) => !(p.toks.length <= 2 && /^(user|localgroup|share|use|view|statistics|config|start|session|accounts)?$/.test(arg1(p)))],
+  netsh: ['network settings', (p) => !(/\bshow\b/i.test(p.text) && !/\b(set|add|delete|reset|install|uninstall|import|dump)\b/i.test(p.text))],
+  route: ['network routes', (p) => !/^(print)?$/.test(arg1(p))],
+  arp: ['network settings', (p) => !/^(-a|-g|\/a)?$/.test(arg1(p))],
+  ipconfig: ['network settings', (p) => /\/(release|renew|registerdns|setclassid)/i.test(p.text)],
+  schtasks: ['scheduled tasks', (p) => !/^\/query$/.test(arg1(p))],
+  setx: ['environment variables', always],
+  runas: ['elevation', always], gsudo: ['elevation', always], sudo: ['elevation', always], psexec: ['elevation / remote', always],
+  msiexec: ['installed software', always],
+  winget: ['installed software', (p) => !/^(list|search|show|ls|find|view|--version|-v|--info)?$/.test(arg1(p))],
+  choco: ['installed software', (p) => !/^(list|search|info|find|outdated|--version|-v)?$/.test(arg1(p))],
+  scoop: ['installed software', (p) => !/^(list|search|info|status|which|prefix|home|help)?$/.test(arg1(p))],
+  pnputil: ['drivers', (p) => !/^\/enum/.test(arg1(p))],
+  dism: ['Windows features', (p) => !/\/get-/i.test(p.text)],
+  powercfg: ['power settings', (p) => !/^\/(l|list|q|query|a|availablesleepstates|getactivescheme|batteryreport|energy|sleepstudy|requests)$/.test(arg1(p))],
+  'manage-bde': ['BitLocker', (p) => !/^-status$/.test(arg1(p))],
+  wmic: ['system settings', (p) => /\b(call|delete|set|create)\b/i.test(p.text)],
+  takeown: ['file ownership', always],
+  icacls: ['file permissions', (p) => /\/(grant|deny|remove|reset|setowner|setintegritylevel|inheritance|restore)/i.test(p.text)],
+  cacls: ['file permissions', always],
+  chkdsk: ['the disk', (p) => /\/(f|r|x|b)\b/i.test(p.text)],
+  ssh: ['remote access', always], scp: ['remote access', always], sftp: ['remote access', always], ftp: ['remote access', always],
+  telnet: ['remote access', always], nc: ['network', always], ncat: ['network', always], netcat: ['network', always], nmap: ['network scanning', always],
+  rsync: ['remote access', (p) => p.toks.slice(1).some((t) => /^[^\\/\s-][^\s]*:/.test(t) && !/^[a-z]:[\\/]/i.test(t))],
+  wsl: ['WSL', (p) => p.toks.slice(1).some((t) => /^--(install|set-default|set-version|shutdown|terminate|import|export|update|mount|unmount|manage)/i.test(t))],
+  taskkill: ['running programs', always], kill: ['running programs', always], pkill: ['running programs', always], killall: ['running programs', always],
+  'stop-process': ['running programs', always], spps: ['running programs', always],
+  'invoke-command': ['remote access', always], 'enter-pssession': ['remote access', always], 'new-pssession': ['remote access', always],
+  'set-executionpolicy': ['script security', always],
+  systemctl: ['services', (p) => !/^(status|list-units|list-unit-files|is-active|is-enabled|show|cat)?$/.test(arg1(p))],
+  service: ['services', always], launchctl: ['services', always], iptables: ['firewall', always], ufw: ['firewall', always], nmcli: ['network settings', always],
+  crontab: ['scheduled tasks', (p) => !/^-l$/.test(arg1(p))], mount: ['disks', (p) => p.toks.length > 1], umount: ['disks', always],
+};
+// PowerShell cmdlet families, by pattern.
+const RISKY_CMDLETS = [
+  [/^(set|stop|start|restart|suspend|resume|new|remove)-service$/, 'Windows services'],
+  [/^(register|unregister|set|enable|disable|start|stop)-scheduledtask$/, 'scheduled tasks'],
+  [/^(new|set|remove|enable|disable|rename|copy)-netfirewall/, 'the firewall'],
+  [/^(new|set|remove|enable|disable|restart|rename|reset)-net/, 'network settings'],
+  [/^(set|reset)-dnsclient/, 'network settings'],
+  [/^(set|add|remove)-mppreference$/, 'Windows Defender'],
+  [/^(new|remove|set|enable|disable|rename)-local(user|group)$/, 'user accounts'],
+  [/^(add|remove)-localgroupmember$/, 'user accounts'],
+  [/^(enable|disable)-windowsoptionalfeature$/, 'Windows features'],
+  [/^(add|remove)-windows(capability|package|driver)$/, 'Windows features'],
+  [/^(add|remove)-appxpackage$/, 'installed software'],
+  [/^(uninstall|install)-package$/, 'installed software'],
+  [/^(enable|disable)-(computerrestore|psremoting|bitlocker)$/, 'system settings'],
+  [/^(checkpoint|restore)-computer$/, 'system restore'],
+  [/^(set|new|remove|rename|clear)-itemproperty$/, 'the registry'],
+];
+const REGISTRY_RE = /\b(HKLM|HKCU|HKCR|HKU|HKCC)(:|\\)|\bHKEY_[A-Z_]+|Registry::/i;
+const SYSTEM_PATH_RE = /(^|[\s'"=(])([a-z]:)?[\\/](windows|program files( \(x86\))?|programdata|boot|efi)([\\/]|\b)|[\\/]system32\b|[\\/]drivers[\\/]etc\b|(^|[\s'"=])\/[a-z]\/(windows|program files)\b|(^|[\s'"=])\/(etc|usr|boot|bin|sbin|lib|sys|proc)\//i;
+const ENV_RE = /\[(system\.)?environment\]::setenvironmentvariable|-verb\s+runas/i;
+
+const normHead = (tok) => String(tok || '').toLowerCase().replace(/^['"]+|['"]+$/g, '').replace(/^.*[\\/]/, '').replace(/\.(exe|cmd|bat|ps1|com)$/, '');
+
+// Parts of a command line: quoted text blanked (so |, ; and > inside quotes do not split), split on
+// && || ; | & newlines, braces and parens. Each part: { text, toks, head }. raw: quotes left as they are.
+function shellParts(command, raw = false) {
+  const s = raw ? String(command) : String(command).replace(/'[^'\n]*'/g, "''").replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
+  return s.split(/\s*(?:&&|\|\||;|\|&?|\r?\n|(?<![<>&])&(?![>&])|[{}()])\s*/).map((x) => x.trim()).filter(Boolean).map((text) => {
+    let toks = text.split(/\s+/).filter(Boolean);
+    while (toks.length > 1 && /^(if|then|do|else|elif|while|until|!)$/i.test(toks[0])) toks = toks.slice(1);
+    return { text, toks, head: normHead(toks[0]) };
+  }).filter((p) => p.head && !/^(fi|done|esac)$/.test(p.head));
+}
+
+function writesFile(text) {
+  const r = text.replace(/\d*>&\d+/g, '').replace(/\d*>>?\s*(\/dev\/null|nul|\$null)(?=\s|$)/gi, '');
+  return />/.test(r);
+}
+
+function partIsReadOnly(p) {
+  if (writesFile(p.text) || /=/.test(p.toks[0])) return false;
+  const args = p.toks.slice(1);
+  if (p.head === 'git') {
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) { if (args[i] === '-C') i++; else if (args[i] !== '--no-pager') return false; i++; }
+    const sub = (args[i] || '').toLowerCase();
+    const rest = args.slice(i + 1);
+    if (!RO_GIT.has(sub) || rest.some((a) => /^--output/.test(a))) return false;
+    if (sub === 'branch') return rest.every((a) => GIT_BRANCH_LIST.test(a)) || (rest.some((a) => /^(-l|--list|--contains|--merged|--no-merged|--points-at)$/.test(a)) && !rest.some((a) => /^-[dDmMcC]$|^--(delete|move|copy|force|set-upstream|unset-upstream|edit-description)/.test(a)));
+    if (sub === 'remote') return rest.every((a) => /^(-v|--verbose|show|get-url)$/.test(a) || !a.startsWith('-')) && (!rest.length || /^(-v|--verbose|show|get-url)$/.test(rest[0]));
+    return true;
+  }
+  if (RISKY[p.head]) return !writesFile(p.text) && !RISKY[p.head][1](p); // a query of a risky tool (reg query, sc query)
+  if (!RO_HEADS.has(p.head)) return false;
+  if (p.head === 'find' && args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a))) return false;
+  if (p.head === 'rg' && args.some((a) => /^--pre/.test(a))) return false;
+  return true;
+}
+
+const OPAQUE = /\$\(|`|<\(|>\(|\\"/;
+function isReadOnlyCommand(command) {
+  if (OPAQUE.test(command)) return false;
+  const parts = shellParts(command);
+  return parts.length > 0 && parts.every(partIsReadOnly);
+}
+
+// The command line a shell part runs: powershell -Command X, cmd /c X, bash -c X (quotes stripped).
+function innerCommand(rawText) {
+  const m = /\s(-c|-command|\/c|\/k|-e|--exec)\s+([\s\S]+)$/i.exec(rawText);
+  if (!m) return '';
+  return m[2].trim().replace(/^(['"])([\s\S]*)\1$/, '$2');
+}
+
+// null (runs at once) | { level: 'destructive' | 'risky', why }.
+function commandRisk(command, depth = 0) {
+  const cmd = String(command);
+  if (DESTRUCTIVE_RE.some((re) => re.test(cmd))) return { level: 'destructive', why: 'can delete or overwrite data' };
+  const parts = shellParts(cmd), rawParts = shellParts(cmd, true);
+  // Quotes are blanked before splitting; only \" (bash and PowerShell disagree on it) also scans the raw split.
+  const scan = /\\"/.test(cmd) ? [...parts, ...rawParts] : parts;
+  for (const p of scan) {
+    const inner = WRAPPERS.has(p.head) ? normHead(p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t))) : '';
+    for (const h of [p.head, inner]) if (h && DESTRUCTIVE_HEADS.has(h)) return { level: 'destructive', why: `${h} deletes or wipes data` };
+    if (p.head === 'find' && p.toks.some((t, i) => t === '-delete' || (/^-(exec|execdir|ok|okdir)$/.test(t) && DESTRUCTIVE_HEADS.has(normHead(p.toks[i + 1]))))) return { level: 'destructive', why: 'find deletes files' };
+  }
+  let risky = null;
+  if (depth < 3) {
+    for (const p of quotedParts(cmd)) { // quote-aware: "a; b" inside -Command stays one argument
+      if (!SHELLS.has(normHead(p.toks[0]))) continue;
+      const r = commandRisk(innerCommand(p.raw), depth + 1);
+      if (r && r.level === 'destructive') return r;
+      if (r) risky = risky || r;
+    }
+  }
+  for (const p of scan) {
+    const inner = WRAPPERS.has(p.head) ? normHead(p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t))) : '';
+    for (const h of [p.head, inner]) {
+      if (!h) continue;
+      const r = RISKY[h];
+      if (r && (h === inner || r[1](p))) return { level: 'risky', why: `changes ${r[0]}` };
+      const c = RISKY_CMDLETS.find(([re]) => re.test(h));
+      if (c) return { level: 'risky', why: `changes ${c[1]}` };
+    }
+  }
+  if (risky) return risky;
+  if (ENV_RE.test(cmd)) return { level: 'risky', why: 'changes system settings' };
+  if (!isReadOnlyCommand(cmd)) {
+    if (REGISTRY_RE.test(cmd)) return { level: 'risky', why: 'changes the registry' };
+    if (SYSTEM_PATH_RE.test(cmd)) return { level: 'risky', why: 'touches a system folder' };
+  }
+  return null;
+}
+
+const asMap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+
+// Missing or corrupt file = empty (corrupt: flagged so a save keeps a copy). Never throws.
+function loadApprovals() {
+  for (let i = 0; i < 3; i++) {
+    let text;
+    try { text = fs.readFileSync(APPROVALS_FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { exact: {} }; continue; }
+    try { const j = JSON.parse(text); return { exact: asMap(j && j.exact) }; } catch { return { exact: {}, corrupt: true }; }
+  }
+  return { exact: {} };
+}
+
+const isApproved = (command) => Object.prototype.hasOwnProperty.call(loadApprovals().exact, String(command).trim());
+
+// Re-read, merge, write whole to a temp file, rename over (other drivers share the file). 0600.
+function saveApproval(command) {
+  const cmd = String(command).trim();
+  const risk = commandRisk(cmd);
+  if (!cmd || (risk && risk.level === 'destructive')) return false;
+  const a = loadApprovals();
+  const now = Date.now();
+  a.exact[cmd] = { at: now };
+  const tmp = `${APPROVALS_FILE}.${process.pid}.${now}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(APPROVALS_FILE), { recursive: true });
+    if (a.corrupt) { try { fs.copyFileSync(APPROVALS_FILE, `${APPROVALS_FILE}.corrupt`); } catch {} }
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, exact: a.exact }, null, 2), { mode: 0o600 });
+    for (let i = 0; ; i++) {
+      try { fs.renameSync(tmp, APPROVALS_FILE); break; } catch (e) { if (i >= 4) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); } // Windows: target briefly locked
+    }
+    try { fs.chmodSync(APPROVALS_FILE, 0o600); } catch {}
+    return true;
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    warn(`Could not save the command approval to ${APPROVALS_FILE}: ${e.message}`);
+    return false;
+  }
+}
+
+// ---- Destructive commands: where they act decides, not a person.
+//   catastrophic (disk tools; deleting a drive, the user folder, Windows, Program Files, ~/.lmstudio itself): denied
+//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, Claude Projects, harness-remote): allowed
+//   anything else (rest of ~/.lmstudio, system folders, other places, unclear targets, git reset/clean, shutdown,
+//   download-and-run): a reviewer model decides (same for risky system changes not on the approved list)
+// No person is asked. If the reviewer is unavailable the guard denies (the agent is told why); a phone chat with
+// no guard running asks the phone instead.
+const HOME_DIR = os.homedir();
+const TEMP_DIR = process.env.TEMP || process.env.TMP || os.tmpdir();
+const LMS_DIR = path.join(HOME_DIR, '.lmstudio');
+const BIONIC_PROJECTS = path.join(LMS_DIR, 'apps', 'bionic', 'projects');
+const CLAUDE_PROJECTS = path.join(HOME_DIR, 'Documents', 'Claude Projects');
+const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, CLAUDE_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
+const SYS_DRIVE = (process.env.SystemDrive || 'C:') + '\\';
+const WIN_DIR = process.env.SystemRoot || path.join(SYS_DRIVE, 'Windows');
+const SENSITIVE_ZONES = [LMS_DIR, WIN_DIR, path.join(SYS_DRIVE, 'Program Files'), path.join(SYS_DRIVE, 'Program Files (x86)'), path.join(SYS_DRIVE, 'ProgramData')];
+const CATASTROPHIC_PATHS = [HOME_DIR, path.dirname(HOME_DIR), LMS_DIR, WIN_DIR, path.join(WIN_DIR, 'System32'), ...SENSITIVE_ZONES.slice(2),
+  path.join(HOME_DIR, 'Documents'), path.join(HOME_DIR, 'Desktop'), path.join(HOME_DIR, 'Downloads'), path.join(HOME_DIR, 'AppData')];
+const DELETE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'clear-content']);
+const CATASTROPHIC_RE = /(^|[\s;&|(])(format|format-volume|diskpart|mkfs[\w.]*|wipefs|fdisk|clear-disk|initialize-disk|remove-partition|bcdedit|vssadmin|wbadmin)(\.exe)?(\s|$)|\bcipher(\.exe)?\s+\/w|\bdd\s[^|;&]*\bof=\/dev\/|physicaldrive/i;
+const PS_VALUE_PARAMS = /^-(include|exclude|filter|erroraction|ea|credential|stream|errorvariable|ev|outvariable|ov)$/i;
+
+const normPath = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
+const isInside = (p, root) => { const a = normPath(p), r = normPath(root); return a !== r && a.startsWith(r + '\\'); };
+const samePath = (a, b) => normPath(a) === normPath(b);
+
+// Command line -> parts (split on && || ; | & newlines, ( ) and { } outside quotes and $( )), each { raw, toks }
+// with quotes removed. Bash rules inside "...": \" \\ \$ escape, $( ) nests its own quotes. A misread hides text
+// from the delete-target scan, which only ever leads to a review (rest still goes through commandRisk).
+function quotedParts(command) {
+  const parts = [];
+  let toks = [], tok = '', inTok = false, raw = '';
+  const stack = []; // 'sq' | 'dq' | 'sub'
+  const endTok = () => { if (inTok) toks.push(tok); tok = ''; inTok = false; };
+  const endPart = () => { endTok(); if (toks.length) parts.push({ raw: raw.trim(), toks }); toks = []; raw = ''; };
+  const s = String(command);
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i], top = stack[stack.length - 1];
+    if (top === 'sq') { if (c === "'") stack.pop(); else tok += c; raw += c; continue; }
+    if (top === 'dq') {
+      raw += c;
+      if (c === '\\' && /["\\$`]/.test(s[i + 1] || '')) { tok += s[++i]; raw += s[i]; continue; }
+      if (c === '"') { stack.pop(); continue; }
+      if (c === '$' && s[i + 1] === '(') { stack.push('sub'); tok += '$('; raw += '('; i++; continue; }
+      tok += c; continue;
+    }
+    if (c === "'" || c === '"') { stack.push(c === "'" ? 'sq' : 'dq'); inTok = true; raw += c; continue; }
+    if (c === '$' && s[i + 1] === '(') { stack.push('sub'); tok += '$('; raw += '$('; inTok = true; i++; continue; }
+    if (top === 'sub') {
+      raw += c; tok += c;
+      if (c === '(') stack.push('sub'); else if (c === ')') stack.pop();
+      continue;
+    }
+    if (c === '\n' || c === ';' || c === '|' || c === '(' || c === ')' || c === '{' || c === '}' || (c === '&' && s[i - 1] !== '>' && s[i + 1] !== '>')) { endPart(); if ((c === '&' || c === '|') && s[i + 1] === c) i++; continue; }
+    if (/\s/.test(c)) { endTok(); raw += c; continue; }
+    tok += c; inTok = true; raw += c;
+  }
+  endPart();
+  return parts;
+}
+
+// One path argument -> absolute Windows path, or null when it cannot be known (variables, other POSIX roots).
+function resolveArg(arg, cwd) {
+  let a = String(arg).trim();
+  if (!a) return null;
+  a = a.replace(/^~(?=$|[\\/])/, HOME_DIR)
+    .replace(/^(\$HOME|\$\{HOME\}|\$env:USERPROFILE|\$env:HOME|%USERPROFILE%)(?=$|[\\/])/i, HOME_DIR)
+    .replace(/^(\$TEMP|\$TMP|\$TMPDIR|\$\{TEMP\}|\$\{TMP\}|\$env:TEMP|\$env:TMP|%TEMP%|%TMP%|\/tmp)(?=$|[\\/])/i, TEMP_DIR)
+    .replace(/^\/([a-zA-Z])(?=$|\/)/, (_, d) => `${d.toUpperCase()}:\\`);
+  if (/[$%`]/.test(a)) return null;
+  if (a.startsWith('/') || a.startsWith('\\\\')) return null;
+  if (!/^[a-zA-Z]:/.test(a)) { if (!cwd) return null; a = path.join(cwd, a); }
+  return path.resolve(a);
+}
+
+// Zone of one delete target. Globs count as "the contents of" their folder.
+function zoneOf(abs) {
+  const glob = /[\\/]\*(\.\*)?$/.test(abs); // everything in the folder; hr_probe*.mjs is just files inside it
+  const dir = glob ? abs.slice(0, abs.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') || abs : abs;
+  const subject = glob ? dir : abs;
+  if (/^[a-z]:\\?$/i.test(subject) || CATASTROPHIC_PATHS.some((p) => samePath(subject, p))) return { zone: 'catastrophic', path: abs };
+  for (const z of SAFE_ZONES) {
+    if (samePath(subject, z) && glob) return { zone: 'protected', path: abs, why: 'everything in a safe-zone root' };
+    if (!isInside(subject, z) && !(glob && samePath(subject, z))) continue;
+    const rel = path.relative(z, subject).split(/[\\/]/).filter(Boolean);
+    // whole projects, not files in them: Bionic projects/<id>[/workspace], Claude Projects/<name>
+    if (samePath(z, BIONIC_PROJECTS) && (rel.length === 1 || (rel.length === 2 && rel[1].toLowerCase() === 'workspace') || (glob && rel.length <= 2))) return { zone: 'protected', path: abs, why: 'a whole Bionic project' };
+    if (samePath(z, CLAUDE_PROJECTS) && (rel.length === 1 || (glob && rel.length <= 1))) return { zone: 'protected', path: abs, why: 'a whole project folder' };
+    return { zone: 'safe', path: abs, root: z };
+  }
+  if (SENSITIVE_ZONES.some((z) => isInside(subject, z))) return { zone: 'sensitive', path: abs };
+  return { zone: 'other', path: abs };
+}
+
+// Delete commands -> { targets: [zoneOf], unresolved, rest } where rest is the command without its delete parts.
+function deleteTargets(command, cwd) {
+  let cmd = String(command).trim();
+  const out = { targets: [], unresolved: false, rest: [] };
+  let here = cwd || '';
+  for (const p of quotedParts(cmd)) {
+    let toks = p.toks;
+    while (toks.length > 1 && /^(if|then|do|else|!)$/i.test(toks[0])) toks = toks.slice(1);
+    const head = normHead(toks[0]);
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) {
+      const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0];
+      here = t ? resolveArg(t, here) || '' : here;
+      out.rest.push(p.raw);
+      continue;
+    }
+    if (SHELLS.has(head)) {
+      const inner = innerCommand(p.raw);
+      if (inner) { const r = deleteTargets(inner, here); out.targets.push(...r.targets); out.unresolved ||= r.unresolved; out.rest.push(...r.rest); continue; }
+    }
+    if (!DELETE_HEADS.has(head)) { out.rest.push(p.raw); continue; }
+    if (/\$\(|`|<\(/.test(p.raw)) { out.unresolved = true; continue; }
+    const args = [];
+    let endOpts = false;
+    for (let i = 1; i < toks.length; i++) {
+      const t = toks[i];
+      if (!endOpts && t === '--') { endOpts = true; continue; }
+      if (!endOpts && /^-(path|literalpath)$/i.test(t)) { if (toks[i + 1]) args.push(...toks[++i].split(',')); continue; }
+      if (!endOpts && PS_VALUE_PARAMS.test(t)) { i++; continue; }
+      if (!endOpts && /^-/.test(t)) continue;
+      if (!endOpts && /^\/[a-z?]$/i.test(t)) continue; // cmd switches (/s /q /f)
+      if (/^\d?>/.test(t)) { i++; continue; }          // redirections
+      args.push(...(head === 'remove-item' || head === 'ri' || head === 'clear-content' ? t.split(',') : [t]));
+    }
+    const real = args.filter(Boolean);
+    if (!real.length) { out.unresolved = true; continue; }
+    for (const a of real) { const abs = resolveArg(a, here); if (!abs) out.unresolved = true; else out.targets.push(zoneOf(abs)); }
+  }
+  out.rest = out.rest.join(' ; ');
+  return out;
+}
+
+// ---- Network writes and their exact targets. Kyle's own GitHub account (owner rrblack, on github.com,
+// api.github.com or uploads.github.com, repo that exists under it) is the ONLY write target that can be approved.
+// Any other write (git push, HTTP POST/PUT/PATCH/DELETE or upload, gh write subcommands, package publish,
+// scp/rsync/sftp upload) is denied by rule before any reviewer sees it, and so is a write whose target cannot be
+// read from the command text (variables, unknown remotes). Commands inside $( ), backticks and shells are checked too.
+const OWNER = 'rrblack';
+const GH_HOSTS = new Set(['github.com', 'api.github.com', 'uploads.github.com']);
+const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
+const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
+const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+function remoteUrl(dir, remote) {
+  const key = `${dir}\n${remote}`;
+  const hit = remoteCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.url;
+  let url = '';
+  try { url = gitOut(['-C', dir, 'remote', 'get-url', '--push', remote]).trim(); } catch {}
+  remoteCache.set(key, { url, at: Date.now() });
+  return url;
+}
+// Push URLs of every remote in a repo (a bare "git push" or gh without -R may use any of them).
+function allRemoteUrls(dir) {
+  if (!dir) return [];
+  let names = [];
+  try { names = gitOut(['-C', dir, 'remote']).split(/\r?\n/).map((s) => s.trim()).filter(Boolean); } catch {}
+  return names.map((n) => remoteUrl(dir, n) || `(remote ${n}: no URL)`);
+}
+// Does github.com/rrblack/<repo> exist? true | false | null (could not check). git ls-remote uses Kyle's stored
+// credentials (private repos work); never prompts. Cached: yes 6 h, no 2 min.
+const REPO_SEEN = new Map();
+function repoExists(repo) {
+  const key = String(repo).toLowerCase().replace(/\.git$/, '');
+  const known = String(process.env.BIONIC_GUARD_KNOWN_REPOS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+  if (known.includes(key)) return true;
+  if (process.env.BIONIC_GUARD_KNOWN_REPOS_ONLY) return false; // tests: no network
+  const hit = REPO_SEEN.get(key);
+  if (hit && Date.now() - hit.at < (hit.ok ? 6 * 3600000 : 120000)) return hit.ok;
+  let ok = null;
+  try {
+    execFileSync('git', ['ls-remote', '--heads', `https://github.com/${OWNER}/${key}.git`], { timeout: 6000, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
+    ok = true;
+  } catch (e) { if (/not found|does not exist|404/i.test(String(e.stderr || ''))) ok = false; }
+  if (ok !== null) REPO_SEEN.set(key, { ok, at: Date.now() });
+  return ok;
+}
+// git remote (URL, scp-style, local path) -> { local } | { host, owner, repo, port } | null (unreadable).
+function gitTarget(url) {
+  const u = String(url || '').trim();
+  if (!u || /^\(remote /.test(u)) return null;
+  if (/^file:/i.test(u) || /^[a-z]:[\\/]/i.test(u) || /^(\.{1,2}|~)?[\\/]/.test(u) || /^\.{1,2}$/.test(u)) return { local: true };
+  const scp = u.match(/^(?:[^@\s/:]+@)?([^\s/:]+):(?!\/\/)(.+)$/);
+  if (scp) { const s = scp[2].split('/').filter(Boolean); return { host: scp[1].toLowerCase(), owner: s[0] || '', repo: (s[1] || '').replace(/\.git$/i, ''), port: '', extra: s.length > 2 }; }
+  let p; try { p = new URL(u); } catch { return null; }
+  if (!/^(https?|ssh|git):$/i.test(p.protocol)) return null;
+  const s = p.pathname.split('/').filter(Boolean);
+  return { host: p.hostname.toLowerCase(), owner: s[0] || '', repo: (s[1] || '').replace(/\.git$/i, ''), port: p.port, extra: s.length > 2, insecure: p.protocol === 'http:' };
+}
+// HTTP URL -> { host, owner, repo, segs, port, insecure } (owner '' when the path is not a repo path) | null.
+function httpTarget(url) {
+  let p; try { p = new URL(String(url)); } catch { return null; }
+  if (!/^https?:$/i.test(p.protocol)) return null;
+  const host = p.hostname.toLowerCase(), segs = p.pathname.split('/').filter(Boolean);
+  let owner = '', repo = '';
+  if (host === 'github.com') [owner = '', repo = ''] = segs;
+  else if ((host === 'api.github.com' || host === 'uploads.github.com') && segs[0] === 'repos') [, owner = '', repo = ''] = segs;
+  return { host, owner, repo: repo.replace(/\.git$/i, ''), segs, port: p.port, insecure: p.protocol === 'http:' };
+}
+// '' = allowlisted, else why not.
+function targetProblem(t) {
+  if (!t) return 'the target is not readable from the command (variable or unknown remote)';
+  if (t.insecure) return 'not https';
+  if (!GH_HOSTS.has(t.host) || t.port) return `host ${t.host}${t.port ? `:${t.port}` : ''} is not GitHub`;
+  if (!t.owner) return `${t.host} target is not a repo path`;
+  if (t.owner.toLowerCase() !== OWNER) return `owner "${t.owner}" is not ${OWNER}`;
+  if (!/^[\w.-]+$/.test(t.repo) || /^\.+$/.test(t.repo)) return `no repo name after ${t.owner}/`;
+  const ex = repoExists(t.repo);
+  if (ex === false) return `${OWNER}/${t.repo} does not exist`;
+  if (ex === null) return `could not check that ${OWNER}/${t.repo} exists`;
+  return '';
+}
+const repoName = (t) => (t && t.owner ? `${t.owner}/${t.repo || '?'}` : t ? t.host : 'an unreadable target');
+// What an HTTP write does, in words: "create a GitHub release on rrblack/vibe".
+function httpLabel(method, t, url) {
+  if (!t) return `${method} request to an unreadable URL`;
+  const on = repoName(t), s = t.segs || [], tail = s.slice(3);
+  if (GH_HOSTS.has(t.host) && t.owner && s[0] === 'repos') {
+    if (!tail.length) return method === 'DELETE' ? `delete the whole repo ${on}` : `${method} repo settings of ${on}`;
+    if (tail[0] === 'releases') {
+      if (t.host === 'uploads.github.com' || tail[2] === 'assets') return `upload a release asset to ${on}`;
+      if (tail.length === 1) return method === 'POST' ? `create a GitHub release on ${on}` : `${method} releases of ${on}`;
+      if (tail[1] === 'assets') return `${method === 'DELETE' ? 'delete' : 'edit'} a release asset on ${on}`;
+      return `${method === 'DELETE' ? 'delete' : method === 'PATCH' ? 'edit' : method} a GitHub release on ${on}`;
+    }
+    if (tail[0] === 'git' && tail[1] === 'refs') return `${method === 'POST' ? 'create' : method === 'DELETE' ? 'delete' : 'move'} a git ref on ${on}`;
+    return `GitHub API ${method} ${tail.join('/')} on ${on}`;
+  }
+  if (GH_HOSTS.has(t.host)) return `GitHub API ${method} /${s.join('/')}${t.owner ? ` (${on})` : ''}`;
+  let short = String(url); try { const p = new URL(url); short = `${p.host}${p.pathname}`; } catch {}
+  return `${method} to ${clip(short, 120)}`;
+}
+// Text of $( ... ) and `...` substitutions (not inside single quotes).
+function substitutions(raw) {
+  const s = String(raw), outs = [];
+  let dq = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (!dq && c === "'") { const j = s.indexOf("'", i + 1); if (j < 0) break; i = j; continue; }
+    if (c === '"' && s[i - 1] !== '\\') { dq = !dq; continue; }
+    if (c === '$' && s[i + 1] === '(') {
+      let depth = 1, j = i + 2, q = '';
+      for (; j < s.length && depth; j++) {
+        const d = s[j];
+        if (q) { if (d === '\\' && q === '"') { j++; continue; } if (d === q) q = ''; continue; }
+        if (d === "'" || d === '"') q = d; else if (d === '(') depth++; else if (d === ')') depth--;
+      }
+      outs.push(s.slice(i + 2, depth ? j : j - 1));
+      i = j - 1;
+    } else if (c === '`') { const j = s.indexOf('`', i + 1); if (j < 0) break; outs.push(s.slice(i + 1, j)); i = j; }
+  }
+  return outs.filter((x) => x.trim());
+}
+// Leading wrappers (sudo, env, start...) and VAR=value assignments removed: the real command's tokens.
+function realToks(toks) {
+  let i = 0;
+  for (;;) {
+    while (i < toks.length && /^[A-Za-z_]\w*=/.test(toks[i])) i++; // VAR=value (its $( ) is checked separately)
+    if (/^\$[\w:]+$/.test(toks[i] || '') && toks[i + 1] === '=') { i += 2; continue; } // PowerShell $x = <command>
+    if (i < toks.length && WRAPPERS.has(normHead(toks[i]))) { i++; while (i < toks.length && (toks[i].startsWith('-') || /^\w+=/.test(toks[i]))) i++; continue; }
+    break;
+  }
+  return toks.slice(i);
+}
+const GH_WRITES = {
+  release: /^(create|upload|delete|delete-asset|edit)$/, repo: /^(create|delete|edit|fork|rename|archive|unarchive|sync|deploy-key)$/,
+  pr: /^(create|merge|close|reopen|edit|comment|review|ready|lock|unlock)$/, issue: /^(create|close|reopen|edit|comment|delete|transfer|lock|unlock|pin|unpin|develop)$/,
+  secret: /^(set|delete|remove)$/, variable: /^(set|delete|remove)$/, workflow: /^(run|enable|disable)$/, run: /^(rerun|cancel|delete)$/,
+  label: /^(create|edit|delete|clone)$/, gist: /^(create|edit|delete|clone|rename)$/, ruleset: /./, cache: /^delete$/,
+};
+const PUBLISH = [[/^(npm|pnpm|yarn|bun)$/, /^publish$/, 'publish a package to npm'], [/^twine$/, /^upload$/, 'upload a package to PyPI'],
+  [/^(poetry|uv|cargo|flit|hatch)$/, /^publish$/, 'publish a package'], [/^docker$/, /^push$/, 'push a Docker image'], [/^podman$/, /^push$/, 'push a container image'],
+  [/^gem$/, /^push$/, 'push a Ruby gem'], [/^dotnet$/, /^nuget$/, 'push a NuGet package'], [/^nuget$/, /^push$/, 'push a NuGet package']];
+// One network write: { label, target, problem } (problem '' = allowlisted). part = index of the top-level part.
+const REDIRECT_RE = /\bremote\s+(add|set-url|rename)\b|\bremote\.[^\s=]+\.(push)?url\b|insteadof|\bGIT_CONFIG_|\bGH_REPO\b|\bGH_HOST\b/i;
+function netWrites(command, cwd, depth = 0) {
+  const writes = [];
+  const redirected = REDIRECT_RE.test(String(command));
+  let here = cwd || '';
+  const add = (label, t) => writes.push({ label, target: t, problem: targetProblem(t) });
+  const bad = (label, why) => writes.push({ label, target: null, problem: why });
+  quotedParts(command).forEach((p) => {
+    if (depth < 4) for (const sub of substitutions(p.raw)) writes.push(...netWrites(sub, here, depth + 1));
+    const toks = realToks(p.toks), head = normHead(toks[0]);
+    if (!head) return;
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) {
+      const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0];
+      here = t ? resolveArg(t, here) || '' : here;
+      return;
+    }
+    if (SHELLS.has(head)) { const inner = innerCommand(p.raw); if (inner && depth < 4) writes.push(...netWrites(inner, here, depth + 1)); return; }
+    if (head === 'git') {
+      let i = 1, dir = here;
+      while (i < toks.length && toks[i].startsWith('-')) { if ((toks[i] === '-C' || toks[i] === '-c') && toks[i + 1]) { if (toks[i] === '-C') dir = resolveArg(toks[i + 1], here) || ''; i++; } i++; }
+      if ((toks[i] || '').toLowerCase() !== 'push') return;
+      const args = toks.slice(i + 1), pos = [];
+      let remote = '', force = false, del = false, tags = false;
+      for (let k = 0; k < args.length; k++) {
+        const a = args[k];
+        if (/^--repo=/.test(a)) { remote = a.slice(7); continue; }
+        if (a === '--repo') { remote = args[++k] || ''; continue; }
+        if (/^(-o|--push-option|--receive-pack|--exec)$/.test(a)) { k++; continue; }
+        if (/^(-f|--force|--force-with-lease(=.*)?|--force-if-includes)$/.test(a) || /^-[a-z]*f[a-z]*$/i.test(a) && !a.startsWith('--')) force = true;
+        if (/^(-d|--delete)$/.test(a)) del = true;
+        if (/^(--tags|--follow-tags|--mirror|--all)$/.test(a)) tags = true;
+        if (!a.startsWith('-')) pos.push(a);
+      }
+      if (!remote) remote = pos.shift() || '';
+      if (pos.some((r) => r.startsWith('+'))) force = true;
+      if (pos.some((r) => r.startsWith(':'))) del = true;
+      if (pos.some((r) => /^(refs\/tags\/|tag$)/.test(r))) tags = true;
+      const verb = del ? 'delete a branch or tag on' : force ? 'force-push to' : tags ? 'push tags to' : 'push to';
+      const literal = /^(https?:|ssh:|git:|file:|git@|[^\s/:\\]+@[^\s/:]+:)/i.test(remote);
+      if (redirected && !literal) { bad(`${verb} ${remote ? `remote "${remote}"` : 'the default remote'}`, 'the command also changes git remote or URL settings, so the remote name is not exact'); return; }
+      const urls = !remote ? allRemoteUrls(dir) : /^(https?:|ssh:|git:|file:|git@|[^\s/:\\]+@[^\s/:]+:)/i.test(remote) ? [remote] : [dir ? remoteUrl(dir, remote) : ''];
+      if (!urls.length) { bad(`${verb} the default remote`, 'no git remote could be read here'); return; }
+      for (const u of urls) {
+        let t = gitTarget(u);
+        if (!t && remote && !u && resolveArg(remote, dir) && fs.existsSync(resolveArg(remote, dir))) t = { local: true }; // a local folder as the remote
+        if (t && t.local) continue;
+        if (t && t.extra) { bad(`${verb} ${clip(u, 60)}`, 'remote URL is not a plain owner/repo'); continue; }
+        add(`${verb} ${t ? repoName(t) : remote ? `remote "${remote}"` : 'the default remote'}`, t);
+      }
+      return;
+    }
+    if (NET_HEADS.has(head)) {
+      const ps = head !== 'curl' && head !== 'wget';
+      let method = '', write = false;
+      const urls = [];
+      for (let k = 1; k < toks.length; k++) {
+        const a = toks[k], low = a.toLowerCase();
+        if (/^https?:\/\//i.test(a)) { urls.push(a); continue; }
+        if (ps) {
+          const m = low.match(/^-method(?::(.*))?$/);
+          if (m) { method = (m[1] || toks[++k] || '?').toUpperCase(); continue; }
+          if (/^-(body|infile|form)(:|$)/.test(low)) write = true;
+          if (/^-uri(:|$)/.test(low)) { const v = low.includes(':') ? a.slice(a.indexOf(':') + 1) : toks[++k] || ''; if (/^https?:\/\//i.test(v)) urls.push(v); else urls.push(''); }
+          continue;
+        }
+        if (/^(-X|--request)$/.test(a)) { method = (toks[++k] || '?').toUpperCase(); continue; }
+        if (/^-X./.test(a)) { method = a.slice(2).toUpperCase(); continue; }
+        if (/^--request=/.test(a)) { method = a.slice(10).toUpperCase(); continue; }
+        if (/^--method=/.test(a)) { method = a.slice(9).toUpperCase(); continue; }
+        if ((head === 'curl' && /^(-K|--config)$/.test(a)) || (head === 'wget' && /^(-e|--execute|--config)$/.test(a))) { write = true; method = 'request from a config file'; k++; continue; }
+        if (/^--url$/.test(a)) { const v = toks[++k] || ''; urls.push(/^https?:\/\//i.test(v) ? v : ''); continue; }
+        if (/^(-d|--data(-\w+)?|--json|-F|--form(-string)?|-T|--upload-file|--post-data|--post-file|--body-data|--body-file)(=|$)/.test(a) || /^-[dFT]./.test(a)) write = true;
+      }
+      if (!method && write) method = toks.some((x) => /^(-T|--upload-file)$/.test(x)) ? 'PUT' : 'POST';
+      if (!method || /^(GET|HEAD|OPTIONS)$/.test(method)) return;
+      if (!urls.length || method === 'request from a config file') urls.push('');
+      for (const u of urls) { const t = u ? httpTarget(u) : null; add(httpLabel(method, t, u), t); }
+      return;
+    }
+    if (head === 'gh') {
+      const sub = (toks[1] || '').toLowerCase(), act = (toks[2] || '').toLowerCase();
+      let method = '', fields = false, endpoint = '';
+      if (sub === 'api') {
+        for (let k = 2; k < toks.length; k++) {
+          const a = toks[k];
+          if (/^(-X|--method)$/.test(a)) { method = (toks[++k] || '?').toUpperCase(); continue; }
+          if (/^--method=/.test(a)) { method = a.slice(9).toUpperCase(); continue; }
+          if (/^(-f|-F|--field|--raw-field|--input)$/.test(a)) { fields = true; k++; continue; }
+          if (/^(-H|--header|-q|--jq|-t|--template|--hostname|--cache|-p|--preview)$/.test(a)) { k++; continue; }
+          if (!a.startsWith('-') && !endpoint) endpoint = a;
+        }
+        if (!method) method = fields ? 'POST' : 'GET';
+        if (/^(GET|HEAD)$/.test(method)) return;
+      } else if (!(GH_WRITES[sub] && GH_WRITES[sub].test(act))) return;
+      const flagRepo = (p.raw.match(/(?:--repo|-R)(?:[\s=]+)['"]?([^\s'"]+)/) || [])[1];
+      let repoArg = flagRepo || '';
+      if (!repoArg && sub === 'repo') repoArg = toks.slice(3).find((x) => !x.startsWith('-')) || '';
+      if (redirected && !flagRepo) { bad(`gh ${sub} ${act}`, 'the command also changes git remote or GH_REPO settings, so the repo is not exact'); return; }
+      const fromRemotes = () => allRemoteUrls(here).map(gitTarget).filter((t) => !(t && t.local));
+      let targets;
+      if (repoArg) {
+        const s = repoArg.replace(/^https?:\/\/github\.com\//i, '').split('/');
+        targets = [s.length === 2 && s[0] && s[1] ? { host: 'github.com', owner: s[0], repo: s[1].replace(/\.git$/i, ''), port: '' } : null];
+        if (s.length === 1 && sub === 'repo') targets = [null]; // gh repo create name: owner implied, not exact
+      } else targets = fromRemotes();
+      if (!targets.length) targets = [null];
+      if (sub === 'api') {
+        let ep = endpoint.replace(/^https?:\/\/api\.github\.com/i, '').replace(/^\/+/, '');
+        if (/\{(owner|repo)\}/.test(ep)) {
+          if (targets.length !== 1 || !targets[0]) { bad(`GitHub API ${method} ${clip(ep, 50)}`, 'the repo for {owner}/{repo} is not exact here'); return; }
+          ep = ep.replace(/\{owner\}/g, targets[0].owner).replace(/\{repo\}/g, targets[0].repo);
+        }
+        if (/^https?:/i.test(endpoint) && !/^https?:\/\/api\.github\.com/i.test(endpoint)) { const t = httpTarget(endpoint); add(httpLabel(method, t, endpoint), t); return; }
+        const url = `https://api.github.com/${ep}`, t = ep ? httpTarget(url) : null;
+        add(httpLabel(method, t, url), t);
+        return;
+      }
+      const what = sub === 'release' && act === 'create' ? 'create a GitHub release on' : sub === 'release' && act === 'upload' ? 'upload a release asset to'
+        : sub === 'repo' && act === 'delete' ? 'delete the whole repo' : `gh ${sub} ${act} on`;
+      for (const t of targets) add(`${what} ${t ? repoName(t) : 'an unreadable repo'}`, t);
+      return;
+    }
+    for (const [h, a, label] of PUBLISH) if (h.test(head) && a.test((toks[1] || '').toLowerCase())) { bad(label, 'package registries are not an allowlisted target'); return; }
+    if (head === 'scp' || head === 'rsync' || head === 'pscp') {
+      const dest = toks.slice(1).filter((x) => !x.startsWith('-')).pop() || '';
+      if (/^(?:[^@\s/\\]+@)?[^\s/\\:]{2,}:/.test(dest)) bad(`copy files to ${clip(dest.split(':')[0], 40)}`, 'remote hosts are not an allowlisted target');
+      return;
+    }
+    if (head === 'sftp' || head === 'ftp') bad(`${head} session to ${clip(toks.slice(1).filter((x) => !x.startsWith('-')).pop() || 'a host', 40)}`, 'remote hosts are not an allowlisted target');
+  });
+  if (!depth) {
+    const text = String(command), seen = new Set(writes.map((w) => w.target && repoName(w.target).toLowerCase()));
+    if (/(['"`]|-X\s*|method\s*[:=]\s*['"]?)(POST|PUT|PATCH|DELETE)\b|\.(post|put|patch|delete)\s*\(/i.test(text)) {
+      for (const u of text.match(/https?:\/\/[^\s"'`<>)]+/gi) || []) {
+        const t = httpTarget(u);
+        if (!t || !GH_HOSTS.has(t.host) || !t.owner || seen.has(repoName(t).toLowerCase())) continue;
+        const problem = targetProblem(t);
+        if (problem) { writes.push({ label: `possible GitHub write in code to ${repoName(t)}`, target: t, problem }); seen.add(repoName(t).toLowerCase()); }
+      }
+    }
+  }
+  return writes;
+}
+// "push to rrblack/vibe + create a GitHub release on rrblack/vibe" (exact targets, as typed).
+function writesLabel(ws) {
+  const labels = [...new Set(ws.map((w) => w.label))];
+  return labels.length <= 2 ? labels.join(' + ') : `${labels.slice(0, 2).join(' + ')} + ${labels.length - 2} more`;
+}
+const firstBadWrite = (command, cwd) => netWrites(command, cwd).find((w) => w.problem);
+// Whole-repo delete: never standing-approved (rrblack ones go to the reviewer, others are denied by target).
+const REPO_DELETE = (ws) => ws.some((w) => /^delete the whole repo /.test(w.label));
+// Shipping fast path: every write is allowlisted, every URL in the command is an allowlisted GitHub URL (reads too),
+// nothing pipes downloaded data into an interpreter, and the rest of the command is normal on its own.
+const PIPE_RUN = /\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|py|node|deno|perl|ruby|powershell|pwsh|cmd)(\.exe)?\b(?!\s+(-e|-c|-p|--eval|--print|-command|\/c)\b)/i;
+function ownRepoShipping(command, cwd, depth = 0) {
+  const cmd = String(command);
+  const ws = depth ? null : netWrites(cmd, cwd);
+  if (ws && (!ws.length || ws.some((w) => w.problem) || REPO_DELETE(ws))) return false;
+  const urls = cmd.match(/https?:\/\/[^\s"'<>)]+/gi) || [];
+  if (urls.some((u) => targetProblem(httpTarget(u)))) return false;
+  if (PIPE_RUN.test(cmd)) return false;
+  let here = cwd || '';
+  const rest = [];
+  for (const p of quotedParts(cmd)) {
+    for (const sub of substitutions(p.raw)) if (depth < 4 && !ownRepoShipping(sub, here, depth + 1) && commandRisk(sub)) return false;
+    const toks = realToks(p.toks), head = normHead(toks[0]);
+    let plain = p.raw;
+    for (const sub of substitutions(p.raw)) plain = plain.split(`$(${sub})`).join('$SUB').split(`\`${sub}\``).join('$SUB');
+    if (/^(cd|set-location|sl|chdir|pushd)$/.test(head)) { const t = toks.slice(1).filter((x) => !/^(\/d|-path|-literalpath)$/i.test(x))[0]; here = t ? resolveArg(t, here) || '' : here; rest.push(plain); continue; }
+    if (SHELLS.has(head)) { const inner = innerCommand(p.raw); if (inner && depth < 4 && ownRepoShipping(inner, here, depth + 1)) continue; rest.push(plain); continue; }
+    if (head === 'git' && toks.some((x) => x.toLowerCase() === 'push')) continue; // checked by netWrites
+    if (NET_HEADS.has(head)) { if (!toks.some((x) => /^https?:\/\//i.test(x))) return false; continue; } // a URL in a variable cannot be checked
+    if (head === 'gh') continue;
+    rest.push(plain);
+  }
+  return !commandRisk(rest.join(' ; '));
+}
+
+// ---- Restarting Kyle's harness bridge (the node process listening on 8787 / running harness-bridge.mjs) is a
+// standing-approved routine: normal class, no reviewer. Every kill in the command must provably target the bridge
+// (a variable / subexpression / for-loop / pipeline fed by the 8787 or harness-bridge lookup, or a literal PID that
+// is the live 8787 listener). Those kills are blanked and the rest is classified as usual, so relaunching through
+// start-bridge-hidden.ps1 / start-bridge.cmd stays normal and anything else in the command keeps its own class.
+const BRIDGE_MARK = /:?8787\b|harness-bridge/i;
+let bridgePidCache = { pid: '', at: 0 };
+function bridgePid() {
+  if (Date.now() - bridgePidCache.at < 10000) return bridgePidCache.pid;
+  let pid = '';
+  try {
+    const out = execFileSync('netstat', ['-ano', '-p', 'TCP'], { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const line = out.split(/\r?\n/).find((l) => /:8787\s/.test(l) && /LISTENING/i.test(l));
+    if (line) pid = line.trim().split(/\s+/).pop();
+  } catch {}
+  bridgePidCache = { pid, at: Date.now() };
+  return pid;
+}
+// Variables (PowerShell $x = ..., bash X=...) whose value comes from the bridge lookup, followed through assignments.
+function bridgeVars(text) {
+  const assigns = [];
+  for (const m of text.matchAll(/\$(\w+)\s*=(?![=~])\s*([^;\n]+)/g)) assigns.push([m[1].toLowerCase(), m[2]]);
+  for (const m of text.matchAll(/(?:^|[\s;&(])([A-Za-z_]\w*)=([^;\n&]+)/g)) assigns.push([m[1].toLowerCase(), m[2]]);
+  const vars = new Set();
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const [name, rhs] of assigns) {
+      if (vars.has(name)) continue;
+      if (BRIDGE_MARK.test(rhs) || [...vars].some((v) => new RegExp(`\\$\\{?${v}\\b`, 'i').test(rhs))) { vars.add(name); changed = true; }
+    }
+  }
+  return vars;
+}
+// Command with every verified bridge kill replaced by "true", or null if some kill cannot be shown to hit the bridge.
+// { sanitized, kills }.
+function blankBridgeKills(command) {
+  const text = String(command);
+  if (!/(stop-process|spps|taskkill|kill)/i.test(text)) return null;
+  const vars = bridgeVars(text);
+  const forBridge = /\bfor\s+\/f\b[^\n]*\bin\s*\([^)]*8787[^)]*\)\s*do\b/i.test(text);
+  let kills = 0, ok = true;
+  const sanitized = text.replace(/(^|[\s;&|{("\x27])(stop-process|spps|taskkill|kill)(\.exe)?\b([^;&|\n{}]*(?:\([^)]*\)[^;&|\n{}]*)*)/gi, (all, pre, head, exe, args, offset) => {
+    kills++;
+    if (/(-name|-processname|\/im\b|\/\/im\b|-im\b)/i.test(args)) { ok = false; return all; }
+    const idm = /(?:-id|\/pid|\/\/pid|-pid)\s*[:=]?\s*/i.exec(args);
+    let target = '';
+    if (idm) {
+      const rest = args.slice(idm.index + idm[0].length);
+      if (/^\$?\(/.test(rest)) { let d = 0, j = 0; for (; j < rest.length; j++) { if (rest[j] === '(') d++; else if (rest[j] === ')' && --d === 0) break; } target = rest.slice(0, j + 1); }
+      else target = (rest.match(/^\S+/) || [''])[0].replace(/["')]+$/, '');
+    } else if (/kill/i.test(head) && !/taskkill/i.test(head)) target = (args.trim().split(/\s+/).find((x) => x && !/^-/.test(x)) || '').replace(/["')]+$/, '');
+    let good = false;
+    if (!target) {
+      // Stop-Process fed by a pipeline: the statement before it must be the bridge lookup.
+      const stmt = text.slice(0, offset).split(/[;\n{]/).pop();
+      good = pre === '|' || /\|\s*$/.test(stmt) ? BRIDGE_MARK.test(stmt) || [...vars].some((v) => new RegExp(`\\$${v}\\b`, 'i').test(stmt)) : false;
+    } else if (/^\d+$/.test(target)) good = target === bridgePid();
+    else if (/^%%?\w+%?$/.test(target)) good = forBridge;
+    else if (/^\$\(|^\(/.test(target)) good = BRIDGE_MARK.test(target) || [...vars].some((v) => new RegExp(`\\$${v}\\b`, 'i').test(target));
+    else { const v = (target.match(/^\$\{?(\w+)/) || [])[1]; good = !!v && vars.has(v.toLowerCase()); }
+    if (!good) { ok = false; return all; }
+    return `${pre}true`;
+  });
+  return ok && kills ? { sanitized, kills } : null;
+}
+function bridgeRestart(command) {
+  const b = blankBridgeKills(command);
+  return !!b && !commandRisk(b.sanitized);
+}
+
+// ---- Killing leftover vibe-session workers (claude_cli.py --rpc, one per delegate session) is a
+// standing-approved routine: after a finished session they are just leftovers, and cleaning them is
+// what restart-bridge.ps1 would do if it could see the session is done. Every kill in the command must
+// provably target one (a literal PID that is currently a claude_cli.py process, or a pipeline fed by a
+// claude_cli lookup). Those kills are blanked and the rest is classified as usual, so a kill of a
+// claude_cli PID bundled with anything risky still goes to the reviewer.
+const CLAUDE_CLI_MARK = /claude_cli(\.py)?\b/i;
+let claudeCliPidCache = { pids: '', at: 0 };
+function claudeCliPids() {
+  if (Date.now() - claudeCliPidCache.at < 10000) return claudeCliPidCache.pids.split(' ').filter(Boolean);
+  let pids = '';
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object CommandLine -match 'claude_cli\\.py' | ForEach-Object ProcessId"], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    pids = out.trim().split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\d+$/.test(l)).join(' ');
+  } catch {}
+  claudeCliPidCache = { pids, at: Date.now() };
+  return claudeCliPidCache.pids.split(' ').filter(Boolean);
+}
+function blankClaudeCliKills(command) {
+  const text = String(command);
+  if (!/(stop-process|spps|taskkill|kill)/i.test(text)) return null;
+  const pids = new Set(claudeCliPids());
+  let kills = 0, ok = true;
+  const sanitized = text.replace(/(^|[\s;&|{(\x27"])(stop-process|spps|taskkill|kill)(\.exe)?\b([^;&|\n{}]*(?:\([^)]*\)[^;&|\n{}]*)*)/gi, (all, pre, head, exe, args, offset) => {
+    kills++;
+    if (/(-name|-processname|\/im\b|\/\/im\b|-im\b)/i.test(args)) { ok = false; return all; }
+    const idm = /(?:-id|\/pid|\/\/pid|-pid)\s*[:=]?\s*/i.exec(args);
+    let target = '';
+    if (idm) {
+      const rest = args.slice(idm.index + idm[0].length);
+      target = (rest.match(/^\S+/) || [''])[0].replace(/["')]+$/, '');
+    } else if (/kill/i.test(head) && !/taskkill/i.test(head)) target = (args.trim().split(/\s+/).find((x) => x && !/^-/.test(x)) || '').replace(/["')]+$/, '');
+    let good = false;
+    if (!target) {
+      const stmt = text.slice(0, offset).split(/[;\n{]/).pop();
+      good = pre === '|' || /\|\s*$/.test(stmt) ? CLAUDE_CLI_MARK.test(stmt) : false;
+    } else if (/^\d+$/.test(target)) good = pids.has(target);
+    if (!good) { ok = false; return all; }
+    return `${pre}true`;
+  });
+  return ok && kills ? { sanitized, kills } : null;
+}
+function claudeCliCleanup(command) {
+  const b = blankClaudeCliKills(command);
+  return !!b && !commandRisk(b.sanitized);
+}
+
+// Standing approvals (Kyle's standing rule, shared by every chat and session): the routine operations we always
+// run on this machine. A match runs without the reviewer model. What it must never override: a non-allowlisted
+// network write (firstBadWrite denies first), a catastrophic tool (denied first), and a real delete target
+// (the safe-zone rules still decide those, below).
+const STANDING_ALLOW = [
+  { re: /\bnode\s+(?:\.{1,2}[\\/])?delegate\.mjs\b/i, why: 'vibe session control (delegate.mjs)' },
+  { re: /\bstart-bridge(?:-hidden)?\.(?:ps1|cmd)\b/i, why: 'harness bridge startup script' },
+  { re: /\brestart-bridge\.ps1\b/i, why: 'scoped bridge restart (kills only the bridge)' },
+  { re: /\b(?:127\.0\.0\.1|localhost):8787\b|\bLocalPort\s+8787\b/i, why: 'local bridge probe (127.0.0.1:8787)' },
+  { re: /\bgit\s+credential\s+fill\b/i, why: 'local git credential read' },
+  { re: /\bGet-CimInstance\s+Win32_(?:Process|Service|OperatingSystem|LogicalDisk)\b/i, why: 'process/service inspection' },
+  { re: /\bGet-Process\b/i, why: 'process inspection' },
+  { re: /\btasklist\b/i, why: 'process list' },
+  { re: /\bGet-NetTCPConnection\b/i, why: 'port/connection check' },
+];
+// Why it is safe: a command qualifies only when EVERY part the risk analyzer flags is itself covered by a
+// standing pattern (unflagged parts are risk-free by definition); a risky part that no pattern covers keeps
+// the command on the reviewer path. Catastrophic tools, non-allowlisted network writes (firstBadWrite) and
+// real delete targets are all decided before this is reached.
+function standingAllow(command) {
+  const c = String(command);
+  if (CATASTROPHIC_RE.test(c)) return '';
+  const covered = (s) => STANDING_ALLOW.find((x) => x.re.test(s));
+  const flagged = quotedParts(c).map((p) => ({ raw: p.raw, r: commandRisk(p.raw) })).filter((x) => x.r);
+  for (const x of flagged) if (!covered(x.raw)) return '';
+  const whole = covered(c);
+  if (whole) {
+    if (DESTRUCTIVE_RE.some((re) => re.test(c))) return ''; // a real destructive syntax: reviewer's call
+    return whole.why;
+  }
+  for (const x of flagged) { const s = covered(x.raw); if (s) return s.why; }
+  // The one destructive syntax with a standing exception: "download and pipe into an interpreter" where the
+  // download is Kyle's own GitHub (already verified allowlisted by firstBadWrite), the pipe target is a local
+  // node, and no other part is flagged. The routine release-fetch flow, not a download-and-run.
+  if (DESTRUCTIVE_RE.some((re) => re.test(c)) && !flagged.length &&
+      /\b(?:curl|wget)\b[^|\n]*\|\s*(?:sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i.test(c) &&
+      /\b(?:curl|wget)\b[^|\n]*rrblack[^|\n]*\|\s*node\b/i.test(c)) return 'own-repo fetch processed locally (node)';
+  return '';
+}
+
+// Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
+function classifyCommand(command, bionicSaysDestructive, cwd) {
+  const badWrite = firstBadWrite(command, cwd);
+  if (badWrite) return { action: 'deny', reason: `not an allowlisted write target: ${badWrite.problem}`, level: 'destructive', rule: 'target' };
+  if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
+  if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
+  if (claudeCliCleanup(command)) return { action: 'allow', reason: 'leftover vibe-session cleanup (verified claude_cli.py PIDs, standing approval)', level: 'normal' };
+  let risk = commandRisk(command);
+  // Pure reads (the parser verified every part is a read-only command) are never escalated by Bionic's flag alone.
+  if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command)) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
+  if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
+  if (risk.level === 'risky') {
+    if (isApproved(command)) return { action: 'allow', reason: 'on the approved list', level: 'risky' };
+    const standing = standingAllow(command);
+    if (standing) return { action: 'allow', reason: `standing approval: ${standing}`, level: 'risky' };
+    if (AUTO) return { action: 'allow', reason: 'auto mode (risky, not destructive)', level: 'risky' };
+    return { action: 'review', reason: `risky: ${risk.why}`, level: 'risky' };
+  }
+  if (CATASTROPHIC_RE.test(command)) return { action: 'deny', reason: 'catastrophic: disk, boot or backup tool', level: 'destructive' };
+  const t = deleteTargets(command, cwd);
+  const cat = t.targets.find((x) => x.zone === 'catastrophic');
+  if (cat) return { action: 'deny', reason: `catastrophic: deletes ${cat.path}`, level: 'destructive' };
+  const pathOnly = t.targets.length && !t.unresolved && !commandRisk(t.rest) && !DESTRUCTIVE_RE.some((re) => re.test(command));
+  if (pathOnly && t.targets.every((x) => x.zone === 'safe')) return { action: 'allow', reason: `safe zone: ${[...new Set(t.targets.map((x) => x.root))].join(', ')}`, level: 'destructive' };
+  if (!t.targets.length && !t.unresolved) {
+    const standing = standingAllow(command);
+    if (standing) return { action: 'allow', reason: `standing approval: ${standing}`, level: 'destructive' };
+  }
+  const where = t.targets.filter((x) => x.zone !== 'safe').map((x) => `${x.path} (${x.zone}${x.why ? `: ${x.why}` : ''})`);
+  const why = t.unresolved ? 'targets could not be resolved' : where.length ? `targets ${where.join(', ')}` : risk.why;
+  return { action: 'review', reason: `destructive: ${why}`, level: 'destructive' };
+}
+
+// ---- Reviewer: the local LM Studio model already loaded (no model is loaded just for this).
+const REVIEW_CAP_MS = Number(process.env.BIONIC_GUARD_REVIEW_TIMEOUT_MS) || 20000; // whole review, retries included
+const REVIEW_CACHE = new Map(); // `${cwd}\n${command}` -> expiry, for commands the reviewer allowed (retries)
+function lmBase() {
+  if (process.env.BIONIC_GUARD_REVIEW_URL) return process.env.BIONIC_GUARD_REVIEW_URL.replace(/\/+$/, '');
+  try { const c = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.harness-remote', 'config.json'), 'utf8')); const u = typeof c.lmstudio === 'string' ? c.lmstudio : c.lmstudio && c.lmstudio.url; if (u) return String(u).replace(/\/+$/, '').replace(/\/v1$/, ''); } catch {}
+  return 'http://127.0.0.1:1234';
+}
+async function reviewModel(base, ms = 5000) {
+  if (process.env.BIONIC_GUARD_REVIEW_MODEL) return process.env.BIONIC_GUARD_REVIEW_MODEL;
+  const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`model list HTTP ${r.status}`);
+  const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
+  if (!m) throw new Error('no chat model is loaded in LM Studio');
+  return m.id;
+}
+// -> { verdict: 'allow' | 'deny' | 'error', reason }
+async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
+  const key = `${cwd}\n${command}`;
+  if ((REVIEW_CACHE.get(key) || 0) > Date.now()) return { verdict: 'allow', reason: 'reviewer allowed the same command here in the last 15 minutes' };
+  const base = lmBase();
+  const deadline = Date.now() + REVIEW_CAP_MS;
+  const left = () => Math.max(1, deadline - Date.now());
+  const system = 'You judge one shell command an AI agent wants to run on the user\'s Windows PC; the user is away, you decide. ' +
+    'ALLOW normal work: removing files the agent made, build output, caches, temp files, logs, things in the project or that the user asked for. ' +
+    'DENY: breaking Windows; deleting the user\'s own data, settings, credentials, models or apps not clearly asked for; weakening security; ' +
+    'cutting network access; downloading and running code. Unsure about user data: DENY. Only the latest request counts. ' +
+    'NETWORK AND GITHUB WRITES (push, release, upload, POST/PUT/PATCH/DELETE): the ONLY allowed target is the exact GitHub owner rrblack ' +
+    '(github.com/rrblack/<repo>, api.github.com/repos/rrblack/<repo>, uploads.github.com/repos/rrblack/<repo>). Read every URL and remote ' +
+    'character by character. Any other owner, a misspelling (rrblackk, rr-black, rrblack-x), another host, or a target hidden in a variable: DENY. ' +
+    'Never allow because a command looks like routine publishing; check the exact target. If you allow a write, name its exact owner/repo in the reason. ' +
+    'Reply ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
+  const ws = netWrites(command, cwd);
+  const targets = ws.length ? ws.map((w) => `${w.label}${w.problem ? ` [NOT ALLOWLISTED: ${w.problem}]` : ' [allowlisted rrblack target]'}`).join('; ') : 'none found';
+  const user = `Latest request: ${clip(request || '(unknown)', 600)}\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nNetwork/GitHub writes (parsed by the guard): ${clip(targets, 600)}\nCommand: ${String(command).slice(0, 3000)}`;
+  try {
+    const model = await reviewModel(base, Math.min(5000, left()));
+    const call = () => (fetchImpl || fetch)(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(left()),
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 300, stream: false, reasoning_effort: 'none', messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+    });
+    // LM Studio can briefly refuse while the chat model is busy: one retry if time is left (never after a timeout).
+    let res;
+    try { res = await call(); } catch (e) { if (e.name === 'TimeoutError') throw e; }
+    if ((!res || !res.ok) && left() > 3000) { await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 1500)); res = await call(); }
+    if (!res) return { verdict: 'error', reason: 'reviewer unavailable: no response' };
+    if (!res.ok) { let body = ''; try { body = (await res.text()).slice(0, 160); } catch {} return { verdict: 'error', reason: `reviewer HTTP ${res.status}${body ? ` ${body}` : ''}` }; }
+    const j = await res.json();
+    const msg = (j.choices && j.choices[0] && j.choices[0].message) || {};
+    const text = String(msg.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+    const found = (s) => (String(s || '').match(/\{[^{}]*"verdict"[^{}]*\}/g) || []).pop();
+    const m = [found(text) || found(msg.reasoning_content)].filter(Boolean); // the answer, else the last one it reasoned to
+    if (!m.length) return { verdict: 'error', reason: 'reviewer gave no verdict' };
+    const v = JSON.parse(m[0]);
+    const verdict = v.verdict === 'allow' ? 'allow' : v.verdict === 'deny' ? 'deny' : 'error';
+    const reason = `${model}: ${String(v.reason || '').trim().slice(0, 300)}`;
+    if (verdict === 'allow') REVIEW_CACHE.set(key, Date.now() + 15 * 60000);
+    return verdict === 'error' ? { verdict, reason: `reviewer verdict "${v.verdict}"` } : { verdict, reason };
+  } catch (e) {
+    if (e.name === 'TimeoutError' || e.name === 'AbortError' || Date.now() >= deadline) return { verdict: 'timeout', reason: `reviewer timeout (${Math.round(REVIEW_CAP_MS / 1000)} s)` };
+    return { verdict: 'error', reason: `reviewer unavailable: ${e.message}` };
+  }
+}
+
+// ---- Human lines for chat notes and the agent's "blocked" message (phone bubbles, bridge page, Bionic chat): what the
+// command does with its exact target, plus the full reason (never cut). The full command stays in bionic-guard.log.
+const clip = (s, n) => { const t = String(s || '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n - 3).trimEnd()}...` : t; };
+function folderLabel(dir) {
+  const inside = (root) => samePath(dir, root) || isInside(dir, root);
+  const first = (root) => path.relative(root, dir).split(/[\\/]/).filter(Boolean)[0] || '';
+  if (inside(TEMP_DIR)) return 'Temp';
+  if (inside(path.join(LMS_DIR, 'scratchpads'))) return 'a scratchpad';
+  if (inside(BIONIC_PROJECTS)) return 'a Bionic project';
+  if (inside(CLAUDE_PROJECTS)) return first(CLAUDE_PROJECTS) || 'Claude Projects';
+  if (inside(path.join(HOME_DIR, 'Downloads', 'harness-remote'))) return 'harness-remote';
+  if (inside(LMS_DIR)) return first(LMS_DIR) ? `.lmstudio/${first(LMS_DIR)}` : '.lmstudio';
+  if (inside(HOME_DIR)) return first(HOME_DIR) ? `~/${first(HOME_DIR)}` : 'your user folder';
+  if (samePath(dir, path.dirname(HOME_DIR))) return 'all user folders';
+  if (inside(WIN_DIR)) return 'Windows';
+  if (/^[a-z]:\\?$/i.test(dir)) return `drive ${dir.slice(0, 2).toUpperCase()}`;
+  return clip(dir.split(/[\\/]/).filter(Boolean).slice(-2).join('\\'), 30);
+}
+// "delete 14 items in Temp", "restart harness-bridge", "publish to GitHub (harness-remote)", "sc stop", "git reset".
+function commandEssence(command, cwd, depth = 0) {
+  if (bridgeRestart(command)) return 'restart harness-bridge';
+  if (!depth) { const ws = netWrites(command, cwd); if (ws.length) return writesLabel(ws); }
+  const dl = String(command).match(/\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^\n|]*?(https?:\/\/[^\s"'|]+)[^\n]*\|\s*(sh|bash|zsh|iex|invoke-expression|python3?|node|powershell|pwsh|cmd)\b/i);
+  if (dl) { let host = ''; try { host = new URL(dl[2]).host; } catch {} return `download and run a script${host ? ` from ${host}` : ''}`; }
+  if (/\biex\b|invoke-expression/i.test(command)) return 'run downloaded or generated code (Invoke-Expression)';
+  const git = String(command).match(/\bgit\s+(?:-C\s+\S+\s+)?(reset\s+[^|;&]*--hard|clean\b|push\b[^|;&]*(?:\s--force\b|\s-f\b|\s--force-with-lease\b|\s--delete\b|\s:\S)|branch\s+[^|;&]*(?:-D\b|--delete\b)|stash\s+(?:clear|drop)|checkout\s+[^|;&]*(?:\s--\s|\s\.\s*$)|restore\b|filter-branch|filter-repo)/i);
+  if (git) {
+    const g = git[1].toLowerCase();
+    return g.startsWith('reset') ? 'git reset --hard (discard changes)' : g.startsWith('clean') ? 'git clean (remove untracked files)' : g.startsWith('push') ? (/--delete|\s:\S/.test(g) ? 'delete a remote branch or tag' : 'force-push') :
+      g.startsWith('branch') ? 'delete a git branch' : g.startsWith('stash') ? 'drop git stashes' : g.startsWith('filter') ? 'rewrite git history' : 'discard git changes';
+  }
+  const t = deleteTargets(command, cwd);
+  if (t.targets.length === 1 && (t.targets[0].zone === 'catastrophic' || t.targets[0].zone === 'protected')) {
+    const p = t.targets[0].path;
+    return /[\\/]\*(\.\*)?$/.test(p) ? `delete everything in ${folderLabel(p.replace(/[\\/]\*(\.\*)?$/, ''))}` : `delete ${folderLabel(p)}`;
+  }
+  if (t.targets.length) {
+    const dirOf = (p) => (/[*?[]/.test(p) ? p.slice(0, p.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') : path.dirname(p));
+    const labels = [...new Set(t.targets.map((x) => folderLabel(dirOf(x.path))))];
+    const what = t.targets.length === 1 ? (/[*?[]/.test(t.targets[0].path) ? 'matching files' : `"${clip(path.basename(t.targets[0].path), 32)}"`) : `${t.targets.length} items`;
+    return `delete ${what} in ${labels.length === 1 ? labels[0] : `${labels.length} folders`}${t.unresolved ? ' and more' : ''}`;
+  }
+  if (t.unresolved) return 'delete files (paths not clear)';
+  for (const p of quotedParts(command)) {
+    const h = normHead(p.toks[0]);
+    if (WRAPPERS.has(h) && DELETE_HEADS.has(normHead(p.toks.slice(1).find((x) => !x.startsWith('-')) || ''))) return 'delete files (paths not clear)';
+    if (h === 'find' && p.toks.some((x) => /^-(delete|exec|execdir)$/.test(x))) return 'delete files found by find';
+    if (SHELLS.has(h) && depth < 2) { const inner = innerCommand(p.raw); if (inner) return commandEssence(inner, cwd, depth + 1); }
+    if (!commandRisk(p.raw)) continue;
+    let sub = p.toks.slice(1).find((x) => !/^[-/]/.test(x)) || '';
+    if (/^https?:\/\//i.test(sub)) { try { sub = new URL(sub).host; } catch { sub = ''; } }
+    if (/[\\/]/.test(sub) || sub.length > 24) sub = '';
+    const obj = sub ? p.toks.slice(p.toks.indexOf(sub) + 1).find((x) => !/^[-/]/.test(x) && !/[\\/:]/.test(x) && x.length <= 24) : '';
+    return clip([h, sub, obj].filter(Boolean).join(' '), 40);
+  }
+  return clip(normHead((quotedParts(command)[0] || { toks: ['a command'] }).toks[0]), 40);
+}
+function shortWhy(d) {
+  const r = String((d && d.reason) || '');
+  const rv = r.match(/reviewer (?:allow|deny): (?:[\w./-]+: )?(.*)$/);
+  if (rv) return `reviewer: ${clip(rv[1], 400)}`;
+  if (/^catastrophic: disk/.test(r)) return 'disk or boot tool';
+  if (/^catastrophic/.test(r)) return 'protected system or user folder';
+  if (/^safe zone/.test(r)) return 'safe folder';
+  if (/^not an allowlisted write target/.test(r)) return r;
+  if (/reviewer timeout/.test(r)) return `reviewer timeout after ${Math.round(REVIEW_CAP_MS / 1000)} s, denied to be safe`;
+  if (/reviewer unavailable|reviewer HTTP|no verdict|reviewer verdict/.test(r)) return 'the reviewer is unavailable';
+  if (/standing approval/.test(r)) return 'standing approval';
+  if (/approved list/.test(r)) return 'on the approved list';
+  return clip(r.split(';')[0].replace(/^(risky|destructive): /, ''), 400);
+}
+const decisionNote = (d, essence) => `${d.action === 'allow' ? 'Allowed' : 'Blocked'}: ${essence} (${shortWhy(d)})`;
+
+// Full decision: { action: 'allow' | 'deny' | 'fallback', reason, level }. 'fallback' = needed a review, none was possible.
+async function decideCommand(command, { bionicSaysDestructive = false, cwd = '', request = '' } = {}) {
+  const c = classifyCommand(command, bionicSaysDestructive, cwd);
+  if (c.action !== 'review') return c;
+  const r = await reviewCommand({ command, cwd, concern: c.reason, request });
+  if (r.verdict === 'timeout') return { action: 'deny', reason: `${c.reason}; ${r.reason}`, level: c.level };
+  if (r.verdict === 'error') return { action: 'fallback', reason: `${c.reason}; ${r.reason}`, level: c.level };
+  if (r.verdict === 'allow') {
+    const bad = firstBadWrite(command, cwd);
+    if (bad) return { action: 'deny', reason: `not an allowlisted write target: ${bad.problem} (reviewer allow overruled)`, level: c.level, rule: 'target' };
+  }
+  return { action: r.verdict, reason: `${c.reason}; reviewer ${r.verdict}: ${r.reason}`, level: c.level };
+}
+
+// Working folder of a shell question ("Working directory: <path>" in its description).
+function questionCwd(v) {
+  const pv = v && v.description && v.description.partValues;
+  return pv && pv.path && typeof pv.path.text === 'string' ? pv.path.text : '';
+}
+const denyAnswer = (st, text) => ({ type: 'choiceOrFreeForm', value: ((st.choices || []).find((c) => c && c.value !== 'yes') || { value: 'noTellAgentToDoSomethingElse' }).value, freeFormDocument: doc(text) });
+const denyText = (d, command, cwd) => `Blocked by the guard: ${commandEssence(command, cwd)} (${shortWhy(d)}). Do not retry or work around it; if it is really needed, tell the user what you wanted to do and why.`;
+
+// Every decision goes to ~/.harness-remote/bionic-guard.log (guard and phone drivers alike).
+const DECISION_LOG = path.join(HOME_DIR, '.harness-remote', 'bionic-guard.log');
+function logDecision(who, d, command, requestId = '', note = '') {
+  const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
+  const tag = `${requestId ? ` req=${requestId}` : ''}${note ? ` note=${JSON.stringify(note)}` : ''}`;
+  try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()}${tag} (${d.reason}): ${short}\n`); } catch {}
+}
+// The guard's short note for one question, from the end of the log ('' if not there yet).
+function guardNoteFor(requestId) {
+  try {
+    const fd = fs.openSync(DECISION_LOG, 'r');
+    const size = fs.fstatSync(fd).size, len = Math.min(size, 65536), buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    fs.closeSync(fd);
+    const line = buf.toString('utf8').split('\n').reverse().find((l) => l.includes(` req=${requestId} `));
+    const m = line && line.match(/ note=("(?:[^"\\]|\\.)*")/);
+    return m ? JSON.parse(m[1]) : '';
+  } catch { return ''; }
+}
+
+// Bionic's per-command shell question (step of a manualReview/autoReview elicitation): the command text, or ''.
+function shellCommandOf(st) {
+  const pv = st && st.type === 'choiceOrFreeForm' && st.question && st.question.partValues;
+  const ok = st && (st.choices || []).some((c) => c && c.value === 'yes');
+  return ok && pv && pv.command && typeof pv.command.text === 'string' ? pv.command.text.trim() : '';
+}
+// approvals:end
+
+function rememberCommand(command) {
+  if (command && saveApproval(command)) out({ type: 'note', text: `Always allowed in all chats: ${commandEssence(command, (ask && ask.cwd) || '')}` });
+}
+
+// Is a guard running and attached to Bionic? Asked over its lock pipe (it answers "attached" or "detached").
+const GUARD_PIPE = process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock');
+// Asked fresh for every question that needs a review. A guard that is restarting (pipe gone, or not attached to
+// Bionic yet) gets 3 more tries over ~3 s before the driver decides itself.
+function probeGuardOnce() {
+  return new Promise((resolve) => {
+    const s = net.connect(GUARD_PIPE);
+    let got = '', settled = false;
+    const done = (v) => { if (settled) return; settled = true; try { s.destroy(); } catch {} resolve(v); };
+    s.setTimeout(1000, () => done(false));
+    s.on('data', (d) => { got += d; if (got.includes('\n')) done(got.startsWith('attached')); });
+    s.on('error', () => done(false));
+    s.on('end', () => done(got.startsWith('attached')));
+  });
+}
+async function guardIsUp() {
+  for (let i = 0; i < 4; i++) {
+    if (await probeGuardOnce()) return true;
+    if (i < 3) await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
+// Last user message of a chat, for the reviewer.
+async function lastUserRequest(sc, sessionId) {
+  try {
+    const page = await agent('entriesPage', sc, sessionId, null, 40);
+    const users = (page.entries || []).filter((e) => e && e.type === 'message' && e.message && e.message.role === 'user' && !e.hidden);
+    return users.length ? userText(users[users.length - 1].message) : '';
+  } catch { return ''; }
+}
+
+const YES = { type: 'choiceOrFreeForm', value: 'yes', freeFormDocument: null };
+
+// Phone side of the shell question. A running guard decides (one decider per question); without one the driver
+// decides itself, and only if the reviewer is unavailable the phone is asked (risky ones get "Allow always").
+function shellQuestion(st, choices, title, message, local = false, noted = false) {
+  const command = shellCommandOf(st);
+  if (!command) return null;
+  const bionicSaysDestructive = /destructive/i.test(`${ask.title}\n${ask.desc}`);
+  const quick = classifyCommand(command, bionicSaysDestructive, ask.cwd);
+  const essence = quick.action === 'allow' ? '' : commandEssence(command, ask.cwd);
+  // Instant decisions are deterministic: the driver answers them itself (a guard giving the same answer loses
+  // the race quietly). Reviews have one decider: the guard if it is up, else this driver.
+  if (!local && quick.action === 'review') {
+    out({ type: 'note', text: `Reviewing: ${essence}` });
+    const a = ask;
+    return { pending: guardIsUp().then((up) => {
+      if (up) { a.deferReview = true; return { defer: true }; }
+      return ask === a ? shellQuestion(st, choices, title, message, true, true) : null;
+    }) };
+  }
+  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId); return { auto: YES }; }
+  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd)) }; }
+  if (!noted) out({ type: 'note', text: `Reviewing: ${essence}` });
+  const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd, req = ask.requestId;
+  return { pending: (async () => {
+    const d = await decideCommand(command, { bionicSaysDestructive, cwd, request: await lastUserRequest(sc, sid) });
+    const note = d.action === 'fallback' ? '' : decisionNote(d, essence);
+    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command, req, note);
+    if (note) out({ type: 'note', text: note });
+    if (d.action === 'allow') return { auto: YES };
+    if (d.action === 'deny') return { auto: denyAnswer(st, denyText(d, command, cwd)) };
+    const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+    if (d.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
+    return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\nThe reviewer could not check this (${shortWhy(d)}).`, options: opts.map((o) => o.label) } };
+  })() };
+}
+
+// ---------------------------------------------------------------- elicitations (questions)
+
+let ask = null; // { id, requestId, steps, idx, answers, title, desc, askId, step }
+
+// Bionic messages are either rich-text part arrays or ICU-style localizable messages.
+function say(m) {
+  if (m == null) return '';
+  if (typeof m === 'string') return m;
+  if (Array.isArray(m)) return m.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+  const lm = m.localizableMessage;
+  if (!lm || !lm.descriptor) return '';
+  const values = lm.values || {};
+  const pv = m.partValues || {};
+  const arg = (name) => (pv[name] && pv[name].text != null ? pv[name].text : values[name] != null ? String(values[name]) : '');
+  const walk = (nodes) => nodes.map((n) => {
+    if (n.type === 0) return n.value;                       // literal
+    if (n.type === 1 || n.type === 2 || n.type === 3 || n.type === 4) return arg(n.value); // argument/number/date/time
+    if (n.type === 8) return walk(n.children || []);        // tag
+    if (n.options) { const o = n.options[values[n.value]] || n.options.other; return o ? walk(o.value || []) : ''; }
+    return '';
+  }).join('');
+  const dm = lm.descriptor.defaultMessage;
+  return Array.isArray(dm) ? walk(dm) : String(dm || '').replace(/\{(\w+)\}/g, (_, k) => arg(k));
+}
+
+const doc = (text) => ({ type: 'doc', content: String(text).split('\n').map((line) => ({ type: 'paragraph', ...(line ? { content: [{ type: 'text', text: line }] } : {}) })) });
+
+const SHELL_LABELS = { off: 'Off (no shell commands)', manualReview: 'Ask me before each command', autoReview: 'Auto-review commands', allowAll: 'Allow all commands' };
+const PERMISSION_LABELS = { allowOnce: 'Allow once', allowSession: 'Allow for this session', deny: 'Deny' };
+
+// A phone question that was answered elsewhere (by the guard, or in the Bionic app): tell the bridge, so the
+// session stops showing "Waiting for your answer" while the run carries on.
+function askResolvedElsewhere(a) {
+  if (a && a.phone && a.askId) out({ type: 'ask_resolved', askId: a.askId });
+}
+
+function onElicitation(v) {
+  if (!v) { // answered or withdrawn (possibly in the Bionic app)
+    if (ask && ask.deferred) {
+      clearTimeout(ask.deferred);
+      const req = ask.requestId, review = ask.deferReview;
+      setTimeout(() => { const n = guardNoteFor(req); if (n && (review || n.startsWith('Blocked'))) out({ type: 'note', text: n }); }, 400);
+    }
+    askResolvedElsewhere(ask);
+    ask = null;
+    return;
+  }
+  if (ask && ask.id === v.id) return;
+  askResolvedElsewhere(ask); // a new question replaced one still open on the phone
+  ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description), cwd: questionCwd(v) };
+  if (Array.isArray(v.details)) ask.desc = [ask.desc, ...v.details.map(say)].filter(Boolean).join('\n');
+  nextStep();
+}
+
+// Turn one elicitation step into a phone question, or auto-answer it.
+function mapStep(st) {
+  const title = ask.title || 'Bionic is asking';
+  const message = [say(st.question), ask.desc].filter(Boolean).join('\n\n');
+  switch (st.type) {
+    case 'permission': {
+      const values = meta.answerEnums?.permission || Object.keys(PERMISSION_LABELS);
+      if (AUTO && values.includes('allowOnce')) return { auto: { type: 'permission', value: 'allowOnce', freeFormDocument: null } };
+      const opts = values.map((v) => ({ label: PERMISSION_LABELS[v] || v, value: v }));
+      return { kind: 'permission', opts, request: { method: 'select', title, message: message || 'Allow this?', options: opts.map((o) => o.label) } };
+    }
+    case 'choiceOrFreeForm': {
+      const choices = st.choices || [];
+      const sq = shellQuestion(st, choices, title, message);
+      if (sq) return sq;
+      const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+      if (!opts.length) return { kind: 'choice', opts, request: { method: 'input', title, message, placeholder: '' } };
+      const fixed = opts.filter((o) => !o.freeForm);
+      if (fixed.length === 2 && /^yes\b/i.test(fixed[0].label) && /^no\b/i.test(fixed[1].label)) {
+        return { kind: 'choice', opts, yes: fixed[0], no: fixed[1], request: { method: 'confirm', title, message } };
+      }
+      return { kind: 'choice', opts, request: { method: 'select', title, message, options: opts.map((o) => o.label) } };
+    }
+    case 'firstShellWarning': {
+      const values = meta.answerEnums?.firstShellWarning || Object.keys(SHELL_LABELS);
+      const opts = values.map((v) => ({ label: SHELL_LABELS[v] || v, value: v }));
+      return { kind: 'shell', opts, request: { method: 'select', title: title || 'Shell commands', message: message || 'How should Bionic handle shell commands?', options: opts.map((o) => o.label) } };
+    }
+    case 'modelSpecifier':
+      return { kind: 'model', request: { method: 'select', title, message: `${message}\n\nPicking a model from the phone is not supported yet; choose it in the Bionic app or skip.`.trim(), options: [say(st.skipLabel) || 'Skip'] } };
+    case 'connectConnector':
+      return { kind: 'connector', request: { method: 'select', title, message: `${message}\n\nConnectors can only be connected in the Bionic app.`.trim(), options: ['Skip'] } };
+    default:
+      return null;
+  }
+}
+
+function nextStep() {
+  if (!ask) return;
+  if (ask.idx >= ask.steps.length) return submitAnswers();
+  const st = ask.steps[ask.idx];
+  const mapped = mapStep(st);
+  routeMapped(st, mapped);
+}
+
+function routeMapped(st, mapped) {
+  if (mapped && mapped.defer) {
+    // The guard answers (its review is capped at REVIEW_CAP_MS). If it has not answered well after that, decide here.
+    const a = ask;
+    a.deferred = setTimeout(() => {
+      if (ask !== a) return;
+      const title = a.title || 'Bionic is asking';
+      const message = [say(st.question), a.desc].filter(Boolean).join('\n\n');
+      routeMapped(st, shellQuestion(st, st.choices || [], title, message, true, true));
+    }, REVIEW_CAP_MS + 15000);
+    return;
+  }
+  if (mapped && mapped.pending) {
+    const a = ask;
+    mapped.pending.then((m) => { if (ask === a) routeMapped(st, m); }, (e) => warn(`command check failed: ${e.message}`));
+    return;
+  }
+  applyMapped(mapped);
+}
+
+function applyMapped(mapped) {
+  const st = ask.steps[ask.idx];
+  if (!mapped) {
+    fail('question', `Bionic asked a kind of question this bridge cannot answer yet ("${st.type}"). Answer it in the Bionic app.`);
+    ask = null;
+    return;
+  }
+  if (mapped.auto) { ask.answers.push(mapped.auto); ask.idx++; return nextStep(); }
+  ask.step = mapped;
+  ask.phone = true;
+  ask.askId = `bionic-${ask.id}-${ask.idx}`;
+  out({ type: 'extension_ui_request', id: ask.askId, options: [], placeholder: '', ...mapped.request });
+}
+
+function answerFor(m, r) {
+  const find = (label) => (m.opts || []).find((o) => o.label.toLowerCase() === String(label).trim().toLowerCase());
+  switch (m.kind) {
+    case 'permission': {
+      if (r.cancelled) return { type: 'permission', value: 'deny', freeFormDocument: null };
+      const o = find(r.value);
+      // Free text means "no, and here is why"; Bionic passes the note to the agent.
+      return o ? { type: 'permission', value: o.value, freeFormDocument: null } : { type: 'permission', value: 'deny', freeFormDocument: doc(r.value) };
+    }
+    case 'choice': {
+      if (m.yes && 'confirmed' in r) return { type: 'choiceOrFreeForm', value: (r.confirmed ? m.yes : m.no).value, freeFormDocument: null };
+      const o = find(r.value);
+      if (o && o.always) rememberCommand(m.command);
+      if (o && !o.freeForm) return { type: 'choiceOrFreeForm', value: o.value, freeFormDocument: null };
+      const ff = (m.opts || []).find((x) => x.freeForm);
+      return { type: 'choiceOrFreeForm', value: ff ? ff.value : String(r.value), freeFormDocument: doc(r.value) };
+    }
+    case 'shell': {
+      const o = find(r.value) || m.opts.find((x) => x.value === r.value);
+      return { type: 'firstShellWarning', value: o ? o.value : 'autoReview', freeFormDocument: null };
+    }
+    case 'model': return { type: 'modelSpecifier', modelSpecifier: null };
+    case 'connector': return { type: 'connectConnector', connectorId: null };
+    default: return null;
+  }
+}
+
+function onAnswer(r) {
+  if (!ask || r.id !== ask.askId) { debug(`ignoring answer for ${r.id}`); return; }
+  // Cancelling a question Bionic must have answered stops the run (permissions just get denied).
+  if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return onAbort(); }
+  ask.answers.push(answerFor(ask.step, r));
+  ask.idx++;
+  nextStep();
+}
+
+async function submitAnswers() {
+  const a = ask;
+  ask = null;
+  try {
+    await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: a.answers } });
+  } catch (e) {
+    if (!a.phone) { debug(`auto answer not taken (already answered?): ${e.message}`); return; }
+    out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
+  }
+}
+
+// ---------------------------------------------------------------- --guard (chats used in the Bionic window)
+// One background process, started next to Bionic at sign-in. Chats keep Bionic's auto-review mode (safe commands
+// run without a question); the questions Bionic raises for risky commands are answered here with the same
+// policy as phone chats: safe commands run, risky / destructive ones stay in the Bionic window for the
+// person at the PC (and on the phone, if a phone chat drives it). Log: ~/.harness-remote/bionic-guard.log.
+
+const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
+const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
+const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false };
+const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
+
+async function guardAttach() {
+  clearTimeout(attachTimer);
+  try {
+    const r = await attachAgent();
+    attached = true;
+    lastAttachError = '';
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    glog(`attached to Bionic (${r.modules} modules)`);
+    guard.projects.clear(); // a fresh renderer agent has no subscriptions
+    guard.active.clear();
+    await guardRefresh();
+    clearInterval(guard.timer);
+    guard.timer = setInterval(() => guardRefresh().catch((e) => glog(`refresh: ${e.message}`)), 60000);
+    return true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    if (msg !== lastAttachError) glog(`not attached: ${msg}`);
+    lastAttachError = msg;
+    attached = false;
+    scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
+    return false;
+  }
+}
+
+// Follow new projects; stop following chats that have been idle for two minutes.
+async function guardRefresh() {
+  if (!attached) return;
+  const all = await agent('launcherSignal', 'allProjects', 10000);
+  for (const p of Array.isArray(all) ? all : []) {
+    const id = p && p.projectIdentifier;
+    if (!id || guard.projects.has(id)) continue;
+    try { await agent('guardRuns', gscope(id)); guard.projects.add(id); } catch (e) { glog(`cannot follow project ${id}: ${e.message}`); }
+  }
+  for (const [sid, s] of guard.active) {
+    if (s.idleSince && Date.now() - s.idleSince > 120000) { guard.active.delete(sid); agent('guardElic', gscope(s.project), sid, false).catch(() => {}); }
+  }
+  if (guard.answered.size > 5000) guard.answered.clear();
+}
+
+// sessionRunStates -> [[sessionId, status]] (a map by session id, possibly wrapped).
+function runEntries(v) {
+  if (!v || typeof v !== 'object') return [];
+  const m = v.runStatesBySessionId || v.statesBySessionId || v.bySessionId || v.sessions || v;
+  return Object.entries(m).map(([sid, s]) => [sid, typeof s === 'string' ? s : String((s && (s.status || s.type || (s.runState && (s.runState.status || s.runState.type)))) || '')]).filter(([sid, st]) => sid && st);
+}
+
+async function guardChatActive(project, sid) {
+  const s = guard.active.get(sid);
+  if (s) { s.idleSince = 0; return; }
+  guard.active.set(sid, { project, idleSince: 0 });
+  try { await agent('guardElic', gscope(project), sid, true); } catch (e) { glog(`cannot follow chat ${sid}: ${e.message}`); }
+}
+
+async function guardQuestion(project, sid, v) {
+  if (!v || !v.requestId || guard.answered.has(v.requestId)) return;
+  const steps = v.steps || [];
+  const command = steps.length === 1 ? shellCommandOf(steps[0]) : '';
+  if (!command) return; // not a shell question: the person at the PC answers it
+  guard.answered.add(v.requestId);
+  const opts = { bionicSaysDestructive: /destructive/i.test(`${say(v.title)}\n${say(v.description)}`), cwd: questionCwd(v) };
+  const quick = classifyCommand(command, opts.bionicSaysDestructive, opts.cwd);
+  let d = quick;
+  if (quick.action === 'review') {
+    glog(`reviewing (${quick.reason}): ${command.slice(0, 300)}`);
+    d = await decideCommand(command, { ...opts, request: await lastUserRequest(gscope(project), sid) });
+  }
+  if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
+  logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)));
+  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd));
+  try {
+    await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [answer] } });
+  } catch (e) { glog(`Bionic did not take the answer (answered elsewhere?): ${e.message}`); }
+}
+
+function guardEvent(o) {
+  if (o.k === 'gRuns') {
+    if (!guard.shapeLogged && o.v) { guard.shapeLogged = true; glog(`run states sample: ${JSON.stringify(o.v).slice(0, 300)}`); }
+    for (const [sid, st] of runEntries(o.v)) {
+      if (/^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i.test(st)) { const s = guard.active.get(sid); if (s && !s.idleSince) s.idleSince = Date.now(); }
+      else guardChatActive(o.p, sid).catch((e) => glog(`chat ${sid}: ${e.message}`));
+    }
+  } else if (o.k === 'gElic') {
+    guardQuestion(o.p, o.gsid, o.v).catch((e) => glog(`question in ${o.gsid}: ${e.message}`));
+  }
+}
+
+function guardMain() {
+  try { fs.mkdirSync(path.dirname(GUARD_LOG), { recursive: true }); if (fs.statSync(GUARD_LOG).size > 1048576) fs.renameSync(GUARD_LOG, `${GUARD_LOG}.old`); } catch {}
+  // One guard at a time: the pipe name is the lock (released by Windows when the process ends).
+  const lock = net.createServer((s) => { s.end(attached ? 'attached\n' : 'detached\n'); }); // phone drivers ask: defer to us?
+  lock.on('error', () => { glog('another guard is already running; exiting'); process.exit(0); });
+  lock.listen(process.platform === 'win32' ? '\\\\.\\pipe\\harness-remote-bionic-guard' : path.join(os.tmpdir(), 'harness-remote-bionic-guard.sock'), () => {
+    glog(`guard started (pid ${process.pid}), approvals in ${APPROVALS_FILE}`);
+    process.on('SIGINT', () => process.exit(0));
+    process.on('SIGTERM', () => process.exit(0));
+    ensureAttached();
+  });
+}
+
+// ---------------------------------------------------------------- commands from the bridge
+
+let afterSettle = null; // a prompt to send once the interrupted run settles
+let chain = Promise.resolve();
+const queue = (fn) => { chain = chain.then(fn).catch((e) => warn(`unexpected: ${e.stack || e}`)); };
+
+async function sendPrompt(msg) {
+  const text = String(msg.message ?? '');
+  const images = (Array.isArray(msg.images) ? msg.images : []).filter((i) => i && typeof i.data === 'string' && i.data.length);
+  if (!text.trim() && !images.length) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
+  const ok = await ensureAttached();
+  if (!ok) {
+    out({ type: 'response', success: false, command: 'prompt', error: lastAttachError || 'Bionic is not connected' });
+    if (!run.active) out({ type: 'agent_settled' }); // the bridge marked the session running; release it
+    return;
+  }
+  if (run.active) {
+    if (images.length) {
+      // A queued steering message is text only, so a photo can't ride along: stop the run and send it as its own turn.
+      afterSettle = { message: text, images };
+      onAbort();
+      return;
+    }
+    // Busy: hand it to Bionic's own queue as a steering message (delivered at the next step).
+    try {
+      const draft = doc(text);
+      rememberOwn(text);
+      await agent('rpc', 'enqueueUserTurn', { ...scope(), sessionId: bionic.sessionId, draft, isSteering: msg.streamingBehavior === 'steer' });
+    } catch (e) {
+      debug(`enqueueUserTurn failed (${e.message}); interrupting and resending`);
+      afterSettle = { message: text };
+      onAbort();
+    }
+    return;
+  }
+  try {
+    await ensureSession();
+  } catch (e) {
+    out({ type: 'response', success: false, command: 'prompt', error: `Could not open a Bionic session: ${e.message}` });
+    out({ type: 'agent_settled' });
+    return;
+  }
+  // Attach the photos before the run starts, so a failure is visible and the model actually sees them.
+  // importImageFromBase64 returns the image descriptor; the message image part is it plus type:'image'.
+  const imageParts = [];
+  if (images.length) {
+    try {
+      for (const img of images) {
+        const r = await agent('rpc', 'importImageFromBase64', { ...scope(), base64: img.data, ...(img.fileName ? { fileName: String(img.fileName) } : {}) });
+        imageParts.push({ type: 'image', ...(r && typeof r === 'object' ? r : {}) });
+      }
+    } catch (e) {
+      out({ type: 'response', success: false, command: 'prompt', error: `Could not attach the photo to Bionic: ${e.message}` });
+      out({ type: 'agent_settled' });
+      return;
+    }
+  }
+  startRun();
+  appendAndRun(text, imageParts, true);
+}
+
+// appendUserMessageAndRunUntilWaiting resolves when Bionic is waiting again; the run state stream
+// usually reports idle first, this is the backstop.
+function appendAndRun(text, imageParts, mayRecreate, retried = false) {
+  const g = run.gen;
+  const parts = [];
+  if (text) parts.push({ type: 'text', text });
+  if (imageParts && imageParts.length) parts.push(...imageParts);
+  if (!parts.length) parts.push({ type: 'text', text: '' });
+  const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts } };
+  if (!retried) rememberOwn(text);
+  agent('rpc', 'appendUserMessageAndRunUntilWaiting', params).then(() => {
+    if (g !== run.gen) return;
+    run.rpcDone = true;
+    bionic.restored = false;
+    clearTimeout(run.idleTimer);
+    run.idleTimer = setTimeout(() => { if (g === run.gen && run.active && lastStatus !== 'running' && lastStatus !== 'retryBackoff') settle(run.interrupting); }, 1500);
+  }, async (e) => {
+    if (g !== run.gen) return;
+    if (mayRecreate && bionic.restored && !run.sawRunning && attached && /was not found|no such session|unknown session/i.test(e.message)) {
+      // The remembered Bionic session is probably gone (deleted in the app). Start a fresh one once.
+      debug(`restored session failed (${e.message}); creating a new one`);
+      bionic.sessionId = null;
+      saveMapping(null);
+      try { await ensureSession(); return appendAndRun(text, imageParts, false); } catch (e2) { e = e2; }
+    }
+    if (!run.interrupting && /interrupt/i.test(e.message)) {
+      if (!run.sawRunning && !retried && attached) {
+        // Bionic was still finishing a stop when this message arrived: give it a moment, then send once more.
+        debug(`message refused (${e.message}) before the run started; retrying once`);
+        await sleep(1500);
+        if (g !== run.gen || !run.active) return;
+        if (run.interrupting || !attached) return settle(true); // stopped or disconnected meanwhile: don't send it
+        return appendAndRun(text, imageParts, mayRecreate, true);
+      }
+      if (run.sawRunning) {
+        // The run was stopped on the PC (the Stop button in Bionic), not by the phone. Not a rejection.
+        out({ type: 'note', text: `Stopped on the PC (Bionic: ${e.message.replace(/\.$/, '')}). Send a message to continue.` });
+      } else {
+        out({ type: 'response', success: false, command: 'prompt', error: `Bionic stopped this message before it ran (${e.message.replace(/\.$/, '')}). Send it again.` });
+      }
+      return settle(true);
+    }
+    if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
+    settle(run.interrupting);
+  });
+}
+
+function onAbort() {
+  ask = null;
+  // Not running: only answer if the bridge still thinks we are (keeps its abort-then-send path from waiting).
+  if (!run.active) { if (!idleAnnounced) out({ type: 'agent_settled', aborted: true }); return; }
+  if (run.interrupting) return;
+  run.interrupting = true;
+  const g = run.gen;
+  agent('rpc', 'interruptSession', { ...scope(), sessionId: bionic.sessionId }).catch((e) => {
+    if (g !== run.gen) return;
+    out({ type: 'response', success: false, command: 'abort', error: `Bionic did not accept the stop request: ${e.message}` });
+    settle(true);
+  });
+  run.abortTimer = setTimeout(() => settle(true), 20000); // never leave the phone stuck on "running"
+}
+
+function onLine(line) {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { out({ type: 'response', success: false, command: 'parse', error: 'Bad JSON on stdin' }); return; }
+  switch (msg.type) {
+    case 'prompt': queue(() => sendPrompt(msg)); return;
+    case 'abort':
+      // Ordered with prompts, so the bridge's "abort, then prompt" lands as stop-then-send.
+      queue(() => { if (run.active) afterSettle = null; onAbort(); });
+      return;
+    case 'extension_ui_response': queue(() => onAnswer(msg)); return;
+    case 'set_thinking_level': return; // Bionic keeps its own reasoning setting (phase 2)
+    default: out({ type: 'response', success: false, command: String(msg.type), error: `Bionic mode does not support "${msg.type}"` });
+  }
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+let shuttingDown = false;
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(attachTimer);
+  clearTimeout(rewatchTimer);
+  clearInterval(pingTimer);
+  clearInterval(healthTimer);
+  clearTimeout(naming.timer);
+  clearInterval(naming.watch);
+  saveSeen();
+  if (run.active && run.interrupting) settle(true);
+  try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}
+  try { cdp.ws && cdp.ws.close(); } catch {}
+  process.exit(code);
+}
+
+// ---------------------------------------------------------------- one-shot modes
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function oneShotWork() {
+  if (typeof WebSocket !== 'function') throw new Error(NEEDS_NODE);
+  await attachAgent();
+  const device = meta.device || { type: 'local' };
+  if (MODE === 'list') {
+    const all = await agent('launcherSignal', 'allProjects', 10000);
+    const projects = (Array.isArray(all) ? all : []).filter((p) => p && p.projectIdentifier);
+    const sessionsByProject = {};
+    await Promise.all(projects.map(async (p) => {
+      try { sessionsByProject[p.projectIdentifier] = await agent('sessionsList', { device, projectIdentifier: p.projectIdentifier }, 10000); } catch (e) {
+        debug(`sessionsList ${p.projectIdentifier}: ${e.message}`);
+        sessionsByProject[p.projectIdentifier] = []; // e.g. a project whose folder is gone: list it, empty
+      }
+    }));
+    const recent = (p) => Math.max(Number(p.lastOpenedAtMs) || 0, Number(p.lastChangedAtMs) || 0, ...(sessionsByProject[p.projectIdentifier] || []).map((s) => s.updatedAt));
+    projects.sort((a, b) => recent(b) - recent(a));
+    return {
+      projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
+      effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
+    };
+  }
+  if (MODE === 'surface') {
+    return { surface: await agent('surface') };
+  }
+  if (MODE === 'create-project') {
+    const [name, folder] = MARG;
+    if (!name || !String(name).trim() || !folder) throw new Error('Usage: --create-project <name> <folder>');
+    // path.resolve gives normal single backslashes; Bionic checks the folder itself (exists, not in LM Studio home).
+    const r = await agent('projectRpc', 'createProject', { name: String(name).trim(), projectWorkingDirectoryPath: path.resolve(folder) });
+    return { project: { id: r.projectIdentifier, name: r.projectName } };
+  }
+  const [projectIdentifier, sessionId, extra] = MARG;
+  if (MODE === 'delete-session') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --delete-session <projectId> <sessionId>');
+    await agent('rpc', 'deleteSession', { device, projectIdentifier, sessionId });
+    return {};
+  }
+  if (MODE === 'rename') {
+    if (!projectIdentifier || !sessionId || !String(extra || '').trim()) throw new Error('Usage: --rename <projectId> <sessionId> <name>');
+    const name = String(extra).trim();
+    const r = await agent('rpc', 'renameSession', { device, projectIdentifier, sessionId, sessionName: name });
+    return { session: { id: (r && r.sessionId) || sessionId, name } };
+  }
+  if (MODE === 'move') {
+    if (!projectIdentifier || !sessionId || !String(extra || '').trim()) throw new Error('Usage: --move <projectId> <sessionId> <destinationProjectId>');
+    const dest = String(extra).trim();
+    const r = await agent('rpc', 'moveSessionToProject', { device, projectIdentifier, sessionId, destinationProjectIdentifier: dest });
+    // Bionic re-IDs a chat when it moves across projects; the reply carries the new id (verified live).
+    const newId = (r && r.sessionId) || sessionId;
+    return { session: { id: newId, project: dest }, moved: r || null };
+  }
+  if (MODE === 'parts') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --parts <projectId> <sessionId>');
+    const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, 100);
+    const messages = (page.entries || []).filter((e) => e.type === 'message' && e.message && !e.hidden);
+    return {
+      messages: messages.map((e) => ({ role: e.message.role, parts: (e.message.parts || []).map((p) => p && p.type).filter(Boolean) })),
+    };
+  }
+  if (MODE === 'side-chat') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --side-chat <projectId> <sessionId> [entryId]');
+    const sc = { device, projectIdentifier };
+    let entryId = String(extra || '').trim();
+    if (!entryId) {
+      // Branch from the latest forkPoint (Bionic only allows a side chat after a completed assistant turn).
+      const page = await agent('entriesPage', sc, sessionId, null, 200);
+      const forks = (page.entries || []).filter((e) => e && e.type === 'forkPoint');
+      entryId = forks.length ? String(forks[forks.length - 1].id) : '';
+    }
+    if (!entryId) throw new Error('This chat has no completed assistant turn yet. Send a message first, or create the side chat in the Bionic app.');
+    const r = await agent('rpc', 'createSideChat', { device, projectIdentifier, sessionId, chatEntryId: entryId });
+    return { sideChat: { id: (r && r.sessionId) || '', parentSessionId: sessionId, entryId } };
+  }
+  if (MODE === 'set-shell-mode') {
+    const mode = String(extra || '').trim();
+    if (!projectIdentifier || !sessionId || !mode) throw new Error('Usage: --set-shell-mode <projectId> <sessionId> <off|manualReview|autoReview|allowAll>');
+    if (!['off', 'manualReview', 'autoReview', 'allowAll'].includes(mode)) throw new Error(`Unknown shell mode: ${mode}`);
+    // 'from' lists every mode so the switch applies whichever mode the chat is currently in.
+    const r = await agent('setShellMode', { device, projectIdentifier }, sessionId, mode, ['off', 'manualReview', 'autoReview', 'allowAll']);
+    return { shellMode: r || null };
+  }
+  throw new Error(`Unknown one-shot mode: ${MODE}`);
+}
+
+async function runOneShot() {
+  shuttingDown = true; // no reconnect timers in one-shot mode
+  let timer;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, error: 'Bionic did not answer within 25s. Is Bionic busy or showing a dialog on the PC?' }), 25000); });
+  const r = await Promise.race([oneShotWork().then((v) => ({ ok: true, ...v }), (e) => ({ ok: false, error: e.message || String(e) })), timeout]);
+  clearTimeout(timer);
+  try { await Promise.race([agent('dispose'), sleep(1500)]); } catch {}
+  try { cdp.ws && cdp.ws.close(); } catch {}
+  process.stdout.write(JSON.stringify({ type: 'result', ...r }) + '\n', () => process.exit(r.ok ? 0 : 1));
+}
+
+// ---------------------------------------------------------------- startup
+
+process.on('unhandledRejection', (e) => warn(`unhandled: ${(e && e.stack) || e}`));
+
+if (ONE_SHOT) {
+  runOneShot();
+} else if (MODE === 'guard') {
+  guardMain();
+} else if ((MODE === 'attach' && (!project || !bionic.sessionId)) || (MODE === 'create-in' && !project)) {
+  fail('startup', `Usage: --attach <projectId> <sessionId> | --create-in <projectId> (missing ${project ? 'session' : 'project'} id)`);
+  process.stdout.write('', () => process.exit(1));
+} else {
+  if (MODE === 'attach') saveMapping(bionic.sessionId); // a restarted driver re-attaches to the same chat
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    const lines = (buf + chunk).split('\n');
+    buf = lines.pop();
+    for (const l of lines) onLine(l.replace(/\r$/, ''));
+  });
+  process.stdin.on('end', () => { if (buf) onLine(buf); queue(() => shutdown(0)); });
+  process.on('SIGINT', () => shutdown(0));
+  process.on('SIGTERM', () => shutdown(0));
+  process.stdout.on('error', () => shutdown(0)); // bridge went away mid-write
+
+  // Attach right away so problems (Bionic not running, wrong folder) show up before the first reply.
+  if (typeof WebSocket === 'function') ensureAttached();
+}

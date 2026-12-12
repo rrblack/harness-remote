@@ -1,0 +1,43 @@
+# MEMORY
+
+Kyle's persistent context. Keep this file compact (under 80 lines); details go in MEMORY-DEEP.md. Prune stale entries when adding new ones.
+
+## Who
+- American, born June 3. Native English speaker, JLPT N1 (score 109, B2 CEFR).
+- In Japan 3 years total: 1 year JET ALT in Muroto, then Tokyo; now lives in Machida with wife Yukina (near her family).
+- One cat: Uriel, rescued from Okinawa. (Yukina is his wife, not a cat.)
+- University of Tennessee Knoxville, summa cum laude (3.87 GPA), International Business.
+
+## Work
+- Backend web developer at コネクト株式会社 (受託開発, contract development), fully in-office at 城山トラストタワー, Toranomon.
+- Started July 1, 2026. Six-month 有期雇用契約 at 35万/month (420万/year). 正社員 conversion expected after trial (historical ~90% rate).
+- 研修: PHP-focused (OFF-JT then OJT), 設計書 writing, daily Scrum standups. HR contact: 内潟明日香.
+- Previously: Freewill (SES), dispatched to DASAN Network Solutions on Rakuten network operations. Left after winning a 有給 dispute; documented labor violations.
+- Commute: 町田/玉川学園前 → 小田急 → 代々木上原 → 千代田線 → 霞ケ関 → 日比谷線 → 神谷町. About 65 min one-way; targets 8:00 start.
+
+## Top of mind
+- Settling into コネクト; learning PHP and Rails in 研修.
+- AI video generation: MiniMax H3 (SageAttention, LoRA pipelines, ComfyUI debugging), LTX, Wan.
+- Nintendo Switch emulation (Ryujinx/Eden; Tears of the Kingdom, Luigi's Mansion 3) on RTX 5090.
+- Home network fixed: NURO NSD-G1000TS was overheating; replaced with ASUS RT-BE92U (double NAT).
+
+## Stack and projects
+- AI PC: RTX 5090 + 9950X3D. ComfyUI, LoRA training, Fish Audio S2 Pro voice cloning.
+- Homelab: TerraMaster NAS "KyleNAS" with Docker media stack (Jellyfin, Radarr, Sonarr, Prowlarr, qBittorrent via gluetun/Surfshark, Immich, Stash, Bazarr, Tailscale).
+- Blog: kylesjapan.life (Next.js, TypeScript, Supabase).
+- Certs: AWS Developer Associate, AWS AI Practitioner, AWS Cloud Practitioner, AZ-900.
+- Wrote TokyoDev article about working at a Japanese black company (Freewill experience).
+
+## Plans
+- Leaving Japan before the 10-year residency threshold (inheritance tax). Australia likely destination.
+
+## Standing instructions (always follow)
+- Japanese business emails: start with recipient company name and 担当者. Format: 株式会社〇〇　採用担当　〇〇様. Never skip.
+- Email signature and self-introduction: "Porter Kyle Daniel" (family name first, Japanese order).
+- Never use em dashes in any writing for Kyle; no hyphens as em dash substitutes. Use semicolons or new sentences. Compound hyphens in real words (five-year, long-term) are fine.
+- Job search: B4A and しくみ製作所 are closed options; never present as active.
+- Deep history and project details (Freewill exit, job search, AI/homelab build logs): read MEMORY-DEEP.md when relevant.
+
+## Decisions
+- 2026-09-20: Set up persistent memory in Bionic (MEMORY.md + persistent-memory skill).
+- 2026-09-20: Migrated full memory from Claude, including standing instructions and history.

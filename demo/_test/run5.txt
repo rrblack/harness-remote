@@ -1,0 +1,129 @@
+== 1/4 assets
+== 2/4 music
+music.wav: 100.0s, 44100 Hz stereo, peak -6.00 dBFS, RMS -17.6 dBFS, 17.6 MB
+== 3/4 record
+[13:03:31 +   0.01s] adb: C:\Users\Kyle\AppData\Local\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.exe
+[13:03:31 +   0.20s] device: 56251FDCR00733  model: Pixel 10
+[13:03:31 +   0.45s] screen: 1080x2424
+[13:03:33 +   1.74s] IME: original default is com.touchtype.swiftkey/com.touchtype.KeyboardService
+[13:03:34 +   2.86s] IME: switched to org.fossify.keyboard/.services.SimpleKeyboardIME for typing
+[13:03:34 +   2.86s] PREFLIGHT: open the app and check the bridge is reachable from the phone
+[13:03:43 +  11.61s]   ok: PC online (2.5s)
+[13:03:44 +  12.86s] recorder: scrcpy.exe --no-window --no-playback --no-audio --stay-awake --record C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\raw_phone.mkv --record-format mkv --video-bit-rate 5M --max-fps 30
+[13:03:46 +  14.86s] recorder running
+[13:03:46 +  14.86s] SCENE launch start
+[13:03:46 +  14.86s] STEP a. launch app
+[13:03:49 +  17.93s]   ok: app in foreground (2.7s)
+[13:03:52 +  20.66s] SCENE launch end (5.8s)
+[13:03:52 +  20.66s] SCENE home start
+[13:03:52 +  20.66s] STEP b. home screen, wait for the PC to show online
+[13:03:54 +  23.12s]   ok: PC row online (2.5s)
+[13:03:57 +  26.12s] SCENE home end (5.5s)
+[13:03:57 +  26.12s] SCENE chats start
+[13:03:57 +  26.12s] STEP c. open the PC
+[13:04:00 +  28.55s]   tap 'online' @(158,488) (attempt 1)
+[13:04:02 +  31.30s]   ok: c. open the PC verified (2.5s)
+[13:04:05 +  33.81s]   ok: connected (2.5s)
+[13:04:07 +  36.32s] SCENE chats end (10.2s)
+[13:04:07 +  36.32s] SCENE bionic start
+[13:04:07 +  36.32s] STEP d1. open Bionic
+[13:04:07 +  36.32s]   tap 'Bionic · desktop app chats' @(345,430) (attempt 1)
+[13:04:10 +  39.12s]   ok: d1. open Bionic verified (2.5s)
+[13:04:13 +  41.74s]   ok: Bionic projects loaded (2.6s)
+[13:04:13 +  41.74s] STEP d2. new chat in 'Orchestration'
+[13:04:13 +  41.74s]   tap 'New chat' @(929,457) (attempt 1)
+[13:04:15 +  44.36s]   ok: d2. new chat in 'Orchestration' verified (2.4s)
+[13:04:19 +  47.91s]   ok: message box (2.5s)
+[13:04:19 +  47.91s]   tap '' @(603,2266) (focus message box)
+[13:04:28 +  56.89s]   typed text verified
+[13:04:30 +  59.41s]   tap 'Send' @(996,1461) (send, attempt 1)
+[13:04:33 +  61.98s]   sent
+[13:04:34 +  62.60s]   hide keyboard
+[13:04:45 +  73.66s]   reply complete (10.4s)
+[13:04:47 +  76.16s] SCENE bionic end (39.8s)
+[13:04:47 +  76.16s] SCENE settings start
+[13:04:47 +  76.16s] STEP e1. open session settings
+[13:04:47 +  76.16s]   tap 'Bionic  ▾' @(346,284) (attempt 1)
+[13:04:50 +  78.76s]   ok: e1. open session settings verified (2.3s)
+[13:04:52 +  81.26s] STEP e2. close settings
+[13:04:52 +  81.26s]   tap 'Done' @(821,1991) (attempt 1)
+[13:04:55 +  83.99s]   ok: e2. close settings verified (2.5s)
+[13:04:56 +  84.59s] SCENE settings end (8.4s)
+[13:04:56 +  84.59s] SCENE files start
+[13:04:56 +  84.59s] STEP f1. open side panel
+[13:04:56 +  84.59s]   tap 'Chat options' @(1006,257) (attempt 1)
+[13:04:58 +  87.31s]   ok: f1. open side panel verified (2.4s)
+[13:05:01 +  89.91s]   ok: hello.txt listed (2.6s)
+[13:05:04 +  92.51s]   artifacts panel: folder C:\Users\Kyle\.lmstudio\apps\bionic\projects\635e2fda-18a1-5f72-b988-792a1a749cac\workspace; listed: ['hello.txt']
+[13:05:06 +  95.12s]   hello.txt is already saved on the phone (earlier take): opening it
+[13:05:06 +  95.12s] STEP f1b. open hello.txt
+[13:05:06 +  95.12s]   tap 'hello.txt' @(510,689) (attempt 1)
+[13:05:09 +  97.79s]   ok: f1b. open hello.txt verified (2.5s)
+[13:05:11 + 100.30s] STEP f1c. close the viewer
+[13:05:11 + 100.30s]   tap 'Close' @(995,257) (attempt 1)
+[13:05:14 + 103.12s]   ok: f1c. close the viewer verified (2.5s)
+[13:05:15 + 104.13s] STEP f2. close side panel
+[13:05:15 + 104.13s]   tap 'Close' @(1006,247) (attempt 1)
+[13:05:18 + 106.81s]   ok: f2. close side panel verified (2.4s)
+[13:05:18 + 106.81s] SCENE files end (22.2s)
+[13:05:18 + 106.81s] SCENE vibe start
+[13:05:20 + 109.39s] STEP g0. back to chat list
+[13:05:20 + 109.39s]   tap 'Back' @(74,257) (attempt 1)
+[13:05:23 + 112.23s]   ok: g0. back to chat list verified (2.6s)
+[13:05:23 + 112.23s] STEP g1. new session
+[13:05:23 + 112.23s]   tap '' @(838,2245) (attempt 1)
+[13:05:26 + 114.77s]   ok: g1. new session verified (2.3s)
+[13:05:30 + 118.71s]   tap 'Vibe (Claude API)' @(452,1489) (pick the Claude API harness)
+[13:05:37 + 126.49s]   tap 'Type a folder name or a path, e.g. C:\\Prog…' @(435,1398) (folder field)
+[13:05:43 + 132.03s]   tap 'Open this path' @(975,1399) (open the typed folder)
+[13:05:44 + 133.37s]   hide keyboard
+[13:05:48 + 136.68s]   ok: folder set to demo (2.5s)
+[13:05:54 + 143.23s]   ok: Start button enabled (2.4s)
+[13:05:54 + 143.23s] STEP g2. start the Claude API chat
+[13:05:54 + 143.23s]   tap 'Start in demo' @(540,2104) (attempt 1)
+[13:05:57 + 145.94s]   ok: g2. start the Claude API chat verified (2.5s)
+[13:05:58 + 146.94s] STEP g3. open model picker
+[13:05:58 + 146.94s]   tap 'Claude opus · effort high · spends credits  ▾' @(585,284) (attempt 1)
+[13:06:01 + 149.63s]   ok: g3. open model picker verified (2.5s)
+[13:06:04 + 153.14s]   tap 'haiku' @(264,777) (model haiku)
+[13:06:06 + 154.82s] STEP g4. close model picker
+[13:06:08 + 157.37s]   tap 'Done' @(821,1956) (attempt 1)
+[13:06:11 + 160.18s]   ok: g4. close model picker verified (2.5s)
+[13:06:14 + 162.74s]   model line: Claude haiku · effort high · spends credits  ▾
+[13:06:16 + 165.30s]   ok: message box (2.6s)
+[13:06:16 + 165.30s]   tap '' @(603,2266) (focus message box)
+[13:06:24 + 172.81s]   typed text verified
+[13:06:26 + 175.31s]   tap 'Send' @(996,1461) (send, attempt 1)
+[13:06:29 + 177.92s]   sent
+[13:06:30 + 178.58s]   hide keyboard
+[13:06:33 + 181.92s]   reply complete (2.6s)
+[13:06:35 + 184.42s] SCENE vibe end (77.6s)
+[13:06:35 + 184.42s] SCENE end start
+[13:06:38 + 187.02s] STEP h1. back to chat list
+[13:06:38 + 187.02s]   tap 'Back' @(74,257) (attempt 1)
+[13:06:41 + 189.78s]   ok: h1. back to chat list verified (2.5s)
+[13:06:42 + 190.98s] STEP h2. back to computers
+[13:06:42 + 190.98s]   tap 'Disconnect' @(74,257) (attempt 1)
+[13:06:45 + 193.74s]   ok: h2. back to computers verified (2.5s)
+[13:06:47 + 195.74s] SCENE end end (11.3s)
+[13:06:50 + 199.24s] recorder: stopping (ending the device-side stream so scrcpy finalizes the file)
+[13:06:51 + 199.70s] recorder: exited (2)
+[13:06:51 + 199.77s] recorder: raw_phone.mp4 8.3 MB
+[13:06:51 + 199.83s] sync: start-aligned; end of file is -5.17s short of the stop request
+[13:06:51 + 199.83s] scenes.json written (8 scenes, 9 blur windows, video 180.0s)
+[13:06:51 + 199.83s] done. skipped: nothing
+[13:06:52 + 200.68s] IME: restored com.touchtype.swiftkey/com.touchtype.KeyboardService
+== 4/4 edit
+raw: 1080x2424 180.0s; scenes.json: 8 scenes, 9 blur windows
+static stretches found: 35 (compressed inside scenes)
+  ffmpeg: card title.png
+  ffmpeg: scene 1 'home' 5.5s -> 2.6s (5.5s@3.0x freeze; 0 blur windows)
+  ffmpeg: scene 2 'chats' 10.2s -> 4.5s (2.8s@3.5x freeze, 0.3s@1.7x, 1.7s@2.5x fast, 0.8s@1.7x, 1.7s@2.4x fast, 2.8s@1.7x; 2 blur windows)
+  ffmpeg: scene 3 'bionic' 39.8s -> 18.0s (0.8s@1.2x, 1.7s@1.7x fast, 0.8s@1.2x, 1.8s@1.8x fast, 4.4s@1.2x, 1.7s@1.8x fast, 1.6s@1.2x, 2.1s@2.1x freeze, 0.4s@1.2x, 1.5s@1.7x freeze, 0.4s@1.2x, 6.4s@4.3x freeze, 1.3s@1.2x, 12.0s@10.1x fast, 3.0s@1.2x; 3 blur windows)
+  ffmpeg: scene 4 'settings' 8.4s -> 4.5s (1.1s@1.0x, 4.5s@2.6x freeze, 0.5s@1.0x, 2.4s@1.9x freeze; 1 blur windows)
+  ffmpeg: scene 5 'files' 22.2s -> 9.0s (3.2s@1.9x, 1.8s@2.9x fast, 6.5s@1.9x, 4.7s@5.3x freeze, 0.3s@1.9x, 1.7s@2.8x fast, 2.2s@1.9x, 1.7s@2.9x freeze; 0 blur windows)
+  ffmpeg: scene 6 'vibe' 77.6s -> 17.8s (3.1s@5.4x freeze, 0.3s@2.5x, 1.8s@3.7x fast, 1.1s@2.5x, 2.2s@4.4x freeze, 1.3s@2.5x, 2.6s@5.0x freeze, 1.1s@2.5x, 2.7s@5.1x freeze, 1.3s@2.5x, 2.8s@5.2x freeze, 0.7s@2.5x, 6.1s@8.4x freeze, 0.8s@2.5x, 1.7s@3.6x fast, 2.1s@2.5x, 5.2s@7.3x freeze, 0.5s@2.5x, 3.3s@5.6x freeze, 0.5s@2.5x, 9.9s@13.8x freeze, 5.3s@2.5x, 1.8s@3.7x fast, 5.1s@2.5x, 5.7s@7.9x freeze, 1.3s@2.5x, 4.3s@9.0x fast, 3.0s@2.5x; 5 blur windows)
+ffmpeg -hide_banner -loglevel error -y -ss 92.717 -t 77.664 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\raw_phone.mp4" -loop 1 -t 18.311 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\assets\bg_1920x1080.png" -loop 1 -t 18.311 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\phone_mask.png" -loop 1 -t 18.311 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\phone_card.png" -loop 1 -t 18.311 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\assets\panel_scene6.png" -loop 1 -t 78.114 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\blur_mask_6_0.png" -loop 1 -t 78.114 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\blur_mask_6_1.png" -loop 1 -t 78.114 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\blur_mask_6_2.png" -loop 1 -t 78.114 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\blur_mask_6_3.png" -loop 1 -t 78.114 -i "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\blur_mask_6_4.png" -filter_complex [0:v]fps=30,setpts=PTS-STARTPTS,format=yuv420p[raw0];[raw0]split=2[rb][rs];[rs]boxblur=luma_radius=26:luma_power=3:chroma_radius=13:chroma_power=3,split=5[bl0][bl1][bl2][bl3][bl4];[5:v]format=gray[bm0];[bl0][bm0]alphamerge[ba0];[rb][ba0]overlay=0:0:shortest=1:enable='between(t,2.179,6.019)'[rw0];[6:v]format=gray[bm1];[bl1][bm1]alphamerge[ba1];[rw0][ba1]overlay=0:0:shortest=1:enable='between(t,15.329,20.280)'[rw1];[7:v]format=gray[bm2];[bl2][bm2]alphamerge[ba2];[rw1][ba2]overlay=0:0:shortest=1:enable='between(t,19.280,25.828)'[rw2];[8:v]format=gray[bm3];[bl3][bm3]alphamerge[ba3];[rw2][ba3]overlay=0:0:shortest=1:enable='between(t,24.828,30.731)'[rw3];[9:v]format=gray[bm4];[bl4][bm4]alphamerge[ba4];[rw3][ba4]overlay=0:0:shortest=1:enable='between(t,29.731,37.026)'[rw4];[rw4]split=28[sg0][sg1][sg2][sg3][sg4][sg5][sg6][sg7][sg8][sg9][sg10][sg11][sg12][sg13][sg14][sg15][sg16][sg17][sg18][sg19][sg20][sg21][sg22][sg23][sg24][sg25][sg26][sg27];[sg0]trim=start=0.000:end=3.070,setpts=(PTS-STARTPTS)/5.4279,fps=30[sp0];[sg1]trim=start=3.070:end=3.348,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp1];[sg2]trim=start=3.348:end=5.119,setpts=(PTS-STARTPTS)/3.6896,fps=30[sp2];[sg3]trim=start=5.119:end=6.241,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp3];[sg4]trim=start=6.241:end=8.438,setpts=(PTS-STARTPTS)/4.4316,fps=30[sp4];[sg5]trim=start=8.438:end=9.744,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp5];[sg6]trim=start=9.744:end=12.371,setpts=(PTS-STARTPTS)/4.9551,fps=30[sp6];[sg7]trim=start=12.371:end=13.471,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp7];[sg8]trim=start=13.471:end=16.205,setpts=(PTS-STARTPTS)/5.0750,fps=30[sp8];[sg9]trim=start=16.205:end=17.505,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp9];[sg10]trim=start=17.505:end=20.316,setpts=(PTS-STARTPTS)/5.1589,fps=30[sp10];[sg11]trim=start=20.316:end=21.025,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp11];[sg12]trim=start=21.025:end=27.087,setpts=(PTS-STARTPTS)/8.4194,fps=30[sp12];[sg13]trim=start=27.087:end=27.848,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp13];[sg14]trim=start=27.848:end=29.577,setpts=(PTS-STARTPTS)/3.6021,fps=30[sp14];[sg15]trim=start=29.577:end=31.668,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp15];[sg16]trim=start=31.668:end=36.906,setpts=(PTS-STARTPTS)/7.2750,fps=30[sp16];[sg17]trim=start=36.906:end=37.391,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp17];[sg18]trim=start=37.391:end=40.649,setpts=(PTS-STARTPTS)/5.6110,fps=30[sp18];[sg19]trim=start=40.649:end=41.166,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp19];[sg20]trim=start=41.166:end=51.114,setpts=(PTS-STARTPTS)/13.8167,fps=30[sp20];[sg21]trim=start=51.114:end=56.429,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp21];[sg22]trim=start=56.429:end=58.193,setpts=(PTS-STARTPTS)/3.6750,fps=30[sp22];[sg23]trim=start=58.193:end=63.299,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp23];[sg24]trim=start=63.299:end=68.986,setpts=(PTS-STARTPTS)/7.8986,fps=30[sp24];[sg25]trim=start=68.986:end=70.285,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp25];[sg26]trim=start=70.285:end=74.614,setpts=(PTS-STARTPTS)/9.0187,fps=30[sp26];[sg27]trim=start=74.614:end=77.614,setpts=(PTS-STARTPTS)/2.5000,fps=30[sp27];[sp0][sp1][sp2][sp3][sp4][sp5][sp6][sp7][sp8][sp9][sp10][sp11][sp12][sp13][sp14][sp15][sp16][sp17][sp18][sp19][sp20][sp21][sp22][sp23][sp24][sp25][sp26][sp27]concat=n=28:v=1:a=0,tpad=stop_mode=clone:stop_duration=0.500,trim=duration=17.811,setpts=PTS-STARTPTS[ph];[ph]scale=446:1000:flags=lanczos,format=rgba[phs];[2:v]format=gray[pm];[phs][pm]alphamerge[phr];[3:v]format=rgba[card];[card][phr]overlay=63:63:shortest=1[cardv];[cardv]scale=w='trunc(572*(1+0.0350*min(t/17.811,1))/2)*2':h='trunc(1126*(1+0.0350*min(t/17.811,1))/2)*2':eval=frame:flags=bicubic[cardz];[1:v]format=rgba[bg];[bg][cardz]overlay=x='1340-w/2':y='540-h/2':eval=frame:shortest=1[base];[4:v]format=rgba,fade=t=in:st=0.12:d=0.35:alpha=1[pnl];[base][pnl]overlay=x=0:y='18*max(0,1-t/0.6)':eval=frame:shortest=1[v0];[v0]format=yuv420p,setsar=1[out] -map [out] -an -r 30 -t 17.811 -c:v libx264 -preset medium -crf 14 -pix_fmt yuv420p "C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\build\scene_06_vibe.mp4"
+
+ffmpeg failed: scene 6 'vibe' 77.6s -> 17.8s (3.1s@5.4x freeze, 0.3s@2.5x, 1.8s@3.7x fast, 1.1s@2.5x, 2.2s@4.4x freeze, 1.3s@2.5x, 2.6s@5.0x freeze, 1.1s@2.5x, 2.7s@5.1x freeze, 1.3s@2.5x, 2.8s@5.2x freeze, 0.7s@2.5x, 6.1s@8.4x freeze, 0.8s@2.5x, 1.7s@3.6x fast, 2.1s@2.5x, 5.2s@7.3x freeze, 0.5s@2.5x, 3.3s@5.6x freeze, 0.5s@2.5x, 9.9s@13.8x freeze, 5.3s@2.5x, 1.8s@3.7x fast, 5.1s@2.5x, 5.7s@7.9x freeze, 1.3s@2.5x, 4.3s@9.0x fast, 3.0s@2.5x; 5 blur windows)
+edit_demo.py failed

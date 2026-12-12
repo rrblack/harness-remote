@@ -1,0 +1,3050 @@
+#!/usr/bin/env node
+// Harness Bridge — runs on the computer that hosts your agent harnesses and local models.
+// Exposes a small authenticated WebSocket API that the Harness Remote Android app talks to.
+// Zero dependencies: Node.js >= 18 standard library only.
+
+import http from 'node:http';
+import https from 'node:https';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const VERSION = '1.2.0';
+const PROTOCOL = 1;
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_MESSAGE = 24 * 1024 * 1024;
+const MAX_IMAGES = 6;
+const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const MAX_PROMPT = 100 * 1024;
+const MAX_EVENTS = 4000;
+const FLUSH_MS = 80;
+const WAITING_MS = 1500;
+const IS_WIN = process.platform === 'win32';
+const WAITING_RE = /(\?|\[y\/n\]|\(y\/n\)|\(yes\/no\)|:|>|›|❯|\$|#)\s*$/i;
+
+if (Number(process.versions.node.split('.')[0]) < 18) {
+  console.error(`Harness Bridge needs Node.js 18 or newer. You have ${process.version}. Download it from https://nodejs.org`);
+  process.exit(1);
+}
+
+// ---------------------------------------------------------------- arguments
+
+const argv = process.argv.slice(2);
+const flag = (name) => {
+  const i = argv.indexOf(name);
+  return i >= 0 ? (argv[i + 1] ?? true) : undefined;
+};
+if (argv.includes('--help') || argv.includes('-h')) {
+  console.log(`Harness Bridge ${VERSION}
+
+Usage: node harness-bridge.mjs [options]
+
+  --config <file>     Config file (default ~/.harness-remote/config.json)
+  --host <addr>       Bind address (default from config, else 0.0.0.0)
+  --port <n>          Port (default from config, else 8787)
+  --rotate-token      Generate a new access token (unpairs every phone)
+  --print-config      Print the effective harness list and exit
+`);
+  process.exit(0);
+}
+
+const dataDir = path.join(os.homedir(), '.harness-remote');
+const configPath = path.resolve(flag('--config') || path.join(dataDir, 'config.json'));
+const sessionsPath = path.join(path.dirname(configPath), 'sessions.json');
+fs.mkdirSync(path.dirname(configPath), { recursive: true });
+
+// ---------------------------------------------------------------- config
+
+function loadJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+
+function saveJson(file, value, mode) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode });
+  fs.renameSync(tmp, file);
+}
+
+const config = loadJson(configPath, {});
+let configDirty = !fs.existsSync(configPath);
+if (!config.token || argv.includes('--rotate-token')) {
+  config.token = crypto.randomBytes(24).toString('base64url');
+  configDirty = true;
+}
+if (config.port == null) config.port = 8787;
+if (config.host == null) config.host = '0.0.0.0';
+// Older versions wrote the home folder here by default, which hid C:\, Program Files and other drives
+// from the folder picker. That default is now the whole computer; a list the user chose is kept.
+const normDir = (p) => {
+  const r = path.resolve(String(p).replace(/^~(?=$|[\\/])/, os.homedir())).replace(/[\\/]+$/, '');
+  return IS_WIN ? r.toLowerCase() : r;
+};
+const homeOnly = (roots) => [].concat(roots).length === 1 && normDir([].concat(roots)[0]) === normDir(os.homedir());
+if (config.roots == null || (!config.rootsChosen && config.roots !== 'all' && homeOnly(config.roots))) {
+  if (config.roots != null) console.log('Folder picker: now opens the whole computer instead of only your user folder. Set "roots" in config.json (and "rootsChosen": true) to limit it.');
+  config.roots = 'all';
+  configDirty = true;
+}
+if (config.ollama == null) config.ollama = process.env.OLLAMA_HOST || 'http://127.0.0.1:11434';
+if (config.lmstudio == null) config.lmstudio = 'http://127.0.0.1:1234';
+if (config.harnesses == null) config.harnesses = [];
+if (configDirty) saveJson(configPath, config, 0o600);
+config.ollama = localUrl(config.ollama, 11434);
+config.lmstudio = localUrl(config.lmstudio, 1234);
+
+const port = Number(flag('--port') || config.port);
+const host = String(flag('--host') || config.host);
+const transcriptsDir = config.transcripts === false ? null : path.resolve(config.transcripts || path.join(path.dirname(configPath), 'transcripts'));
+
+function localUrl(value, defaultPort) {
+  try {
+    const u = new URL(/^https?:\/\//.test(value) ? value : `http://${value}`);
+    if (u.hostname === '0.0.0.0' || u.hostname === '[::]') u.hostname = '127.0.0.1';
+    if (!u.port && u.protocol === 'http:' && !/:\d+/.test(value)) u.port = String(defaultPort);
+    return u.origin;
+  } catch {
+    return `http://127.0.0.1:${defaultPort}`;
+  }
+}
+
+// ---------------------------------------------------------------- harness presets
+
+// Placeholders: {prompt} {model} {session} {cwd} {ollama} {lmstudio}
+// "{modelArgs}" as a whole arg is replaced by modelArgs when a model is chosen, removed otherwise.
+// mode "turn": one process per message, stdin closed unless stdin: 'pipe'. mode "interactive": one long-lived process, messages go to stdin.
+// backends: per model server overrides (modelArgs, env, modelEnv, args, continueArgs). The first one is the default.
+const LMSTUDIO = 'lmstudio';
+const OLLAMA = 'ollama';
+const PROVIDERS = [LMSTUDIO, OLLAMA];
+// Kyle's Claude API harness. Override with VIBE_SCRIPT if it moves.
+const VIBE_SCRIPT = process.env.VIBE_SCRIPT || 'C:\\Users\\Kyle\\Documents\\Claude Projects\\Coding Harness\\claude_cli.py';
+
+const PRESETS = [
+  {
+    id: 'pi',
+    name: 'Pi',
+    description: 'Live thinking, tool calls and permission prompts (pi RPC mode). The bridge adds the model you pick to ~/.pi/agent/models.json if it is missing.',
+    mode: 'rpc',
+    command: 'pi',
+    args: ['--mode', 'rpc', '--session-id', 'harness-remote-{session}', '{modelArgs}', '{thinkingArgs}', '-e', '{piPermissionExtension}'],
+    effort: true,
+    ignoreStderr: ["^Warning: No project session found with id 'harness-remote-"],
+    backends: {
+      [LMSTUDIO]: { modelArgs: ['--provider', 'lmstudio', '--model', '{model}'], piProvider: { key: 'lmstudio', baseUrl: '{lmstudio}/v1', apiKey: 'lm-studio' } },
+      [OLLAMA]: { modelArgs: ['--provider', 'ollama', '--model', '{model}'], piProvider: { key: 'ollama', baseUrl: '{ollama}/v1', apiKey: 'ollama' } },
+    },
+    requiresModel: true,
+  },
+  {
+    id: 'aider',
+    name: 'Aider',
+    description: 'Aider pair programmer, one message per run, chat history restored between runs.',
+    mode: 'turn',
+    command: 'aider',
+    args: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--message', '{prompt}'],
+    continueArgs: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--restore-chat-history', '--message', '{prompt}'],
+    backends: {
+      [LMSTUDIO]: { modelArgs: ['--model', 'lm_studio/{model}'], env: { LM_STUDIO_API_BASE: '{lmstudio}/v1', LM_STUDIO_API_KEY: 'dummy-api-key' } },
+      [OLLAMA]: { modelArgs: ['--model', 'ollama_chat/{model}'], env: { OLLAMA_API_BASE: '{ollama}' } },
+    },
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    description: 'opencode run, continuing the last session in the working directory. Needs an "lmstudio" or "ollama" provider in opencode.json.',
+    mode: 'turn',
+    command: 'opencode',
+    args: ['run', '{modelArgs}', '{prompt}'],
+    continueArgs: ['run', '--continue', '{modelArgs}', '{prompt}'],
+    backends: {
+      [LMSTUDIO]: { modelArgs: ['--model', 'lmstudio/{model}'] },
+      [OLLAMA]: { modelArgs: ['--model', 'ollama/{model}'] },
+    },
+  },
+  {
+    id: 'codex',
+    name: 'Codex (local OSS)',
+    description: 'codex exec --oss against a local model.',
+    mode: 'turn',
+    command: 'codex',
+    args: ['exec', '--oss', '--local-provider', '{provider}', '--sandbox', 'workspace-write', '--skip-git-repo-check', '{modelArgs}', '{prompt}'],
+    continueArgs: ['exec', '--oss', '--local-provider', '{provider}', '--sandbox', 'workspace-write', '--skip-git-repo-check', '{modelArgs}', 'resume', '--last', '{prompt}'],
+    modelArgs: ['-m', '{model}'],
+    backends: { [LMSTUDIO]: {}, [OLLAMA]: {} },
+  },
+  {
+    id: 'goose',
+    name: 'Goose',
+    description: 'goose run with a named session per phone session.',
+    mode: 'turn',
+    command: 'goose',
+    args: ['run', '--name', 'harness-remote-{session}', '--text', '{prompt}'],
+    continueArgs: ['run', '--name', 'harness-remote-{session}', '--resume', '--text', '{prompt}'],
+    backends: {
+      [OLLAMA]: { modelEnv: { GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: '{model}', OLLAMA_HOST: '{ollama}' } },
+    },
+  },
+  {
+    id: 'claude-ollama',
+    name: 'Claude Code (Ollama)',
+    description: 'claude -p pointed at Ollama\'s Anthropic-compatible endpoint.',
+    mode: 'turn',
+    command: 'claude',
+    args: ['-p', '--permission-mode', 'acceptEdits', '{modelArgs}', '{prompt}'],
+    continueArgs: ['-p', '--continue', '--permission-mode', 'acceptEdits', '{modelArgs}', '{prompt}'],
+    backends: {
+      [OLLAMA]: {
+        modelArgs: ['--model', '{model}'],
+        env: { ANTHROPIC_BASE_URL: '{ollama}', ANTHROPIC_AUTH_TOKEN: 'ollama', ANTHROPIC_API_KEY: '' },
+        modelEnv: { ANTHROPIC_DEFAULT_HAIKU_MODEL: '{model}' },
+      },
+    },
+  },
+  {
+    id: 'ollama-chat',
+    name: 'Ollama chat',
+    description: 'Plain interactive ollama run session (no tools).',
+    mode: 'interactive',
+    pty: true,
+    command: 'ollama',
+    args: ['run', '{model}'],
+    backends: { [OLLAMA]: {} },
+    requiresModel: true,
+  },
+  {
+    id: 'shell',
+    name: 'Shell',
+    description: 'Interactive login shell. Disabled by default: it gives the phone full shell access.',
+    mode: 'interactive',
+    pty: true,
+    command: process.env.SHELL || '/bin/sh',
+    args: ['-i'],
+    disabled: true,
+  },
+  {
+    id: 'bionic',
+    name: 'Bionic',
+    description: 'Bionic desktop app: browse all chats, open any of them, new chats and new projects. Bionic must run with the debug port (see README).',
+    mode: 'rpc',
+    command: 'node',
+    // bionic-driver.mjs speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
+    args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs'), '{cwd}'],
+  },
+  {
+    id: 'vibe',
+    name: 'Vibe (Claude API)',
+    description: 'Kyle\'s Claude API harness (claude_cli.py): opus 5.5, high effort, tools and subagents, prompt caching. Spends Claude credits with your Anthropic key. Uses "py" on PATH.',
+    mode: 'rpc',
+    command: 'py',
+    // claude_cli.py --rpc speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
+    // effort: true lets the phone's effort picker work (bridge routes set-effort -> set_thinking_level).
+    // Not requiresModel: it is a Claude API model, not a local one, so the app hides the local picker.
+    args: [VIBE_SCRIPT, '--rpc', '-d', '{cwd}', '--session-id', 'harness-remote-{session}', '-m', 'opus', '-e', 'high', '-t', '65536'],
+    effort: true,
+    // Claude API models the phone can switch between mid-session (set_model record; claude_cli.py resolves
+    // the aliases). The baked -m/-e above are only the defaults: startProcess re-applies the session's choice.
+    apiModels: ['haiku', 'sonnet', 'opus', 'fable', 'fast', 'smart'],
+    defaultModel: 'opus',
+    // For the phone's labels and effort chips (read-only hints): the baked -e default, the levels
+    // claude_cli.py really distinguishes, and that every turn is billed to the Anthropic key.
+    defaultEffort: 'high',
+    effortLevels: ['low', 'medium', 'high'],
+    spendsCredits: true,
+  },
+];
+const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
+const BIONIC_PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
+// Effort levels this Bionic accepts for a new chat, read off its live schema by the driver on bionic-list.
+// Empty until the first list; then also offered in hello (bionic harness, effortLevels).
+let bionicEffortLevels = [];
+
+function providersOf(h) {
+  if (h.backends) return Object.keys(h.backends).filter((k) => PROVIDERS.includes(k));
+  if (Array.isArray(h.models)) return h.models;
+  return h.models ? [h.models] : [];
+}
+
+function withBackend(h, provider) {
+  const b = (h.backends && h.backends[provider]) || {};
+  return { ...h, ...b, env: { ...(h.env || {}), ...(b.env || {}) }, modelEnv: { ...(h.modelEnv || {}), ...(b.modelEnv || {}) } };
+}
+
+function harnessList() {
+  const byId = new Map(PRESETS.map((h) => [h.id, { ...h, preset: true }]));
+  for (const h of config.harnesses) {
+    if (!h || !h.id) continue;
+    const base = byId.get(h.id) || {};
+    const merged = { ...base, ...h };
+    if (h.models && !h.backends) delete merged.backends;
+    byId.set(h.id, merged);
+  }
+  return [...byId.values()].filter((h) => !h.disabled && h.command);
+}
+
+const whichCache = new Map();
+function which(cmd) {
+  if (whichCache.has(cmd)) return whichCache.get(cmd);
+  const pathext = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';').filter(Boolean);
+  const exts = IS_WIN && !pathext.includes(path.extname(cmd).toLowerCase()) ? pathext : [''];
+  const isFile = (p) => { try { fs.accessSync(p, fs.constants.X_OK); return fs.statSync(p).isFile(); } catch { return false; } };
+  let found = null;
+  if (cmd.includes('/') || (IS_WIN && cmd.includes('\\'))) {
+    found = exts.map((e) => cmd + e).find(isFile) || null;
+  } else {
+    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+      if (!dir) continue;
+      found = exts.map((e) => path.join(dir, cmd + e)).find(isFile) || null;
+      if (found) break;
+    }
+  }
+  whichCache.set(cmd, found);
+  return found;
+}
+
+// Windows: npm installs CLIs as .cmd shims. Running those needs cmd.exe, which can't safely carry
+// arbitrary prompt text, so run the script the shim points at with node (or the .exe) directly.
+function shimTarget(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  const m = [...text.matchAll(/"%~?dp0%?\\?([^"%]+)"\s+%\*/gi)].pop();
+  if (!m) return null;
+  const target = path.join(path.dirname(file), m[1]);
+  return fs.existsSync(target) ? target : null;
+}
+
+function resolveLaunch(file, args) {
+  if (!IS_WIN || !/\.(cmd|bat)$/i.test(file)) return [file, args];
+  const target = shimTarget(file);
+  if (!target) throw new Error(`${path.basename(file)} is a batch file the bridge can't run safely. Set "command" to the .exe or .js it launches.`);
+  if (/\.exe$/i.test(target)) return [target, args];
+  return [process.execPath, [target, ...args]];
+}
+
+function unavailableReason(h) {
+  const file = which(h.command);
+  if (!file) return `${h.command} was not found on PATH`;
+  if (h.pty && IS_WIN) return 'Needs a terminal (PTY), which the bridge does not support on Windows yet';
+  try { resolveLaunch(file, []); } catch (e) { return e.message; }
+  return null;
+}
+
+function publicHarness(h) {
+  return {
+    id: h.id,
+    name: h.name || h.id,
+    description: h.description || '',
+    mode: h.mode === 'interactive' || h.mode === 'rpc' ? h.mode : 'turn',
+    models: providersOf(h).length ? providersOf(h) : null,
+    requiresModel: !!h.requiresModel,
+    effort: !!h.effort,
+    apiModels: Array.isArray(h.apiModels) && h.apiModels.length ? h.apiModels.map(String) : null,
+    defaultModel: h.defaultModel ? String(h.defaultModel) : '',
+    defaultEffort: h.defaultEffort ? String(h.defaultEffort) : '',
+    // Effort levels the target accepts (null = the app's own list): a preset's list, or Bionic's live one.
+    effortLevels: h.id === 'bionic' ? (bionicEffortLevels.length ? [...bionicEffortLevels] : null)
+      : Array.isArray(h.effortLevels) && h.effortLevels.length ? h.effortLevels.map(String) : null,
+    spendsCredits: !!h.spendsCredits,
+    images: h.mode === 'rpc' ? 'native' : 'files',
+    available: !unavailableReason(h),
+    reason: unavailableReason(h),
+    command: h.command,
+  };
+}
+
+if (argv.includes('--print-config')) {
+  console.log(JSON.stringify({ configPath, roots: config.roots, harnesses: harnessList().map(publicHarness) }, null, 2));
+  process.exit(0);
+}
+
+// ---------------------------------------------------------------- templating
+
+function fill(str, vars) {
+  return String(str).replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m));
+}
+
+function buildArgs(template, h, vars) {
+  const out = [];
+  for (const a of template) {
+    if (a === '{modelArgs}') {
+      if (vars.model) for (const m of h.modelArgs || []) out.push(fill(m, vars));
+    } else if (a === '{thinkingArgs}') {
+      if (vars.thinking) out.push('--thinking', vars.thinking);
+    } else {
+      out.push(fill(a, vars));
+    }
+  }
+  return out;
+}
+
+function buildEnv(h, vars) {
+  const env = { ...process.env };
+  for (const [k, v] of Object.entries(h.env || {})) env[k] = fill(v, vars);
+  if (vars.model) for (const [k, v] of Object.entries(h.modelEnv || {})) env[k] = fill(v, vars);
+  for (const [k, v] of Object.entries(env)) if (v === '') delete env[k];
+  if (env.NO_COLOR == null) env.NO_COLOR = '1';
+  // Commands the agent runs inherit this, so Python tools print as they go instead of when they exit.
+  if (env.PYTHONUNBUFFERED == null) env.PYTHONUNBUFFERED = '1';
+  env.FORCE_COLOR = '0';
+  return env;
+}
+
+function shQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function wrapPty(cmd, args) {
+  const line = `stty cols 100 rows 40 2>/dev/null; exec ${[cmd, ...args].map(shQuote).join(' ')}`;
+  if (process.platform === 'linux') return ['script', ['-qfec', line, '/dev/null']];
+  if (process.platform === 'darwin') return ['script', ['-q', '/dev/null', '/bin/sh', '-c', line]];
+  return [cmd, args];
+}
+
+// ---------------------------------------------------------------- paths
+
+const realpath = (p) => (IS_WIN ? fs.realpathSync.native(p) : fs.realpathSync(p));
+const samePath = (p) => (IS_WIN ? p.toLowerCase() : p);
+
+function allRoots() {
+  if (!IS_WIN) return ['/'];
+  const drives = [];
+  for (let c = 65; c <= 90; c++) {
+    const d = `${String.fromCharCode(c)}:\\`;
+    if (safeIsDir(d)) drives.push(d);
+  }
+  return drives;
+}
+
+function realRoots() {
+  if (config.roots === 'all' || (Array.isArray(config.roots) && config.roots.includes('*'))) return allRoots();
+  return (Array.isArray(config.roots) ? config.roots : [config.roots]).map((r) => { try { return realpath(r.replace(/^~(?=$|[\\/])/, os.homedir())); } catch { return null; } }).filter(Boolean);
+}
+
+function insideRoots(p) {
+  let real;
+  try { real = realpath(p); } catch { return null; }
+  for (const root of realRoots()) {
+    const r = samePath(root.endsWith(path.sep) ? root : root + path.sep);
+    if (samePath(real) === samePath(root) || samePath(real).startsWith(r)) return real;
+  }
+  return null;
+}
+
+function listDir(p) {
+  const want = String(p || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
+  const target = want ? path.resolve(IS_WIN && /^[a-z]:$/i.test(want) ? `${want}\\` : want) : insideRoots(os.homedir()) || realRoots()[0] || os.homedir();
+  if (!safeIsDir(target)) throw new Error(fs.existsSync(target) ? `${target} is not a folder` : `There is no folder ${target} on this computer`);
+  const dir = insideRoots(target);
+  if (!dir) throw new Error(`${target} is outside the folders this bridge allows ("roots" in ${configPath})`);
+  let list;
+  try {
+    list = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (e) {
+    if (e.code === 'EACCES' || e.code === 'EPERM') throw new Error(`${IS_WIN ? 'Windows' : 'The system'} won't let the bridge open ${dir} (access denied)`);
+    throw e;
+  }
+  const clean = list
+    .filter((e) => !e.name.startsWith('.') && !(IS_WIN && (e.name.startsWith('$') || e.name === 'System Volume Information')));
+  const dirs = clean
+    .filter((e) => e.isDirectory() || (e.isSymbolicLink() && safeIsDir(path.join(dir, e.name))))
+    .map((e) => e.name)
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 500);
+  // Files, for the phone's download browser. Same root confinement as dirs: only names inside a
+  // directory insideRoots() already accepted.
+  const files = clean
+    .filter((e) => e.isFile())
+    .map((e) => { let size = 0; try { size = fs.statSync(path.join(dir, e.name)).size; } catch {} return { name: e.name, size }; })
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, 500);
+  const isRoot = realRoots().some((r) => samePath(r) === samePath(dir));
+  const roots = realRoots();
+  return { path: dir, parent: isRoot ? null : path.dirname(dir), dirs, files, git: fs.existsSync(path.join(dir, '.git')), drives: roots.length > 1 ? roots : [] };
+}
+
+function safeIsDir(p) {
+  try { return fs.statSync(p).isDirectory(); } catch { return false; }
+}
+
+// ---------------------------------------------------------------- models
+
+async function fetchJson(url, ms = 1500) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function lmsPath() {
+  const bundled = path.join(os.homedir(), '.lmstudio', 'bin', IS_WIN ? 'lms.exe' : 'lms');
+  return which('lms') || (fs.existsSync(bundled) ? bundled : null);
+}
+
+const visionModels = new Set();
+
+async function lmStudioModels() {
+  const isChat = (m) => !m.type || m.type === 'llm' || m.type === 'vlm';
+  try {
+    const j = await fetchJson(`${config.lmstudio}/api/v0/models`);
+    for (const m of j.data || []) if (m.type === 'vlm') visionModels.add(`${LMSTUDIO}/${m.id}`);
+    return (j.data || []).filter(isChat).map((m) => ({
+      name: m.id, size: 0, family: m.arch || '', vision: m.type === 'vlm',
+      params: [m.quantization, m.type === 'vlm' ? 'vision' : '', m.state === 'loaded' ? 'loaded' : ''].filter(Boolean).join(' · '),
+    }));
+  } catch {
+    const j = await fetchJson(`${config.lmstudio}/v1/models`);
+    return (j.data || []).filter((m) => !/embed/i.test(m.id)).map((m) => ({ name: m.id, size: 0, family: '', params: '' }));
+  }
+}
+
+async function listModels() {
+  const result = { ollama: [], lmstudio: [], errors: {}, lms: !!lmsPath() };
+  await Promise.all([
+    fetchJson(`${config.ollama}/api/tags`).then((j) => {
+      result.ollama = (j.models || []).map((m) => ({ name: m.name, size: m.size || 0, family: m.details?.family || '', params: m.details?.parameter_size || '' }));
+    }).catch(() => { result.errors.ollama = `Ollama is not answering at ${config.ollama}.`; }),
+    lmStudioModels().then((list) => { result.lmstudio = list; }).catch(() => {
+      result.errors.lmstudio = `LM Studio's server is not running at ${config.lmstudio}. Start it in LM Studio (Developer → Start server) or with "lms server start".`;
+    }),
+  ]);
+  return result;
+}
+
+function startLmStudio() {
+  const lms = lmsPath();
+  if (!lms) return Promise.reject(new Error('The lms command was not found. Start the server from the LM Studio app instead.'));
+  return new Promise((resolve, reject) => {
+    let out = '';
+    const child = spawn(lms, ['server', 'start'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const timer = setTimeout(() => { child.kill(); reject(new Error('lms server start timed out')); }, 60000);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    child.on('error', (e) => { clearTimeout(timer); reject(e); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stripAnsi(out).trim());
+      else reject(new Error(stripAnsi(out).trim() || `lms exited with code ${code}`));
+    });
+  });
+}
+
+// Bionic only opens its debug port when launched with the flag, and while it runs a second launch
+// just focuses the open window (single-instance lock), so the running copy must have the flag.
+async function startBionic() {
+  const port = Number((config.bionic && config.bionic.port) || process.env.BIONIC_CDP_PORT || 9222);
+  const probe = () => fetchJson(`http://127.0.0.1:${port}/json/version`, 2000);
+  try { await probe(); return `Bionic is already running with its debug port (${port}).`; } catch {}
+  const exe = (config.bionic && config.bionic.path) || process.env.BIONIC_PATH ||
+    (IS_WIN ? path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Bionic', 'Bionic.exe') : '');
+  if (!exe || !fs.existsSync(exe)) throw new Error(`Bionic was not found${exe ? ` at ${exe}` : ''}. Set "bionic": { "path": "..." } in ${configPath}.`);
+  if (/["\r\n]/.test(exe)) throw new Error('The Bionic path in the config contains a quote or line break');
+  if (IS_WIN) {
+    const running = await new Promise((resolve) => {
+      let out = '';
+      const t = spawn('tasklist', ['/FI', `IMAGENAME eq ${path.basename(exe)}`, '/NH'], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+      t.stdout.on('data', (d) => { out += d; });
+      t.on('error', () => resolve(false));
+      t.on('close', () => resolve(out.toLowerCase().includes(path.basename(exe).toLowerCase())));
+    });
+    if (running) throw new Error(`Bionic is running without its debug port. Quit Bionic completely (including the tray icon), then try again.`);
+    spawn('cmd.exe', ['/d', '/s', '/c', `start "" "${exe}" --remote-debugging-port=${port}`], { stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, detached: true }).on('error', () => {}).unref();
+  } else {
+    spawn(exe, [`--remote-debugging-port=${port}`], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  }
+  await new Promise((r) => setTimeout(r, 10000));
+  for (let i = 0; i < 10; i++) {
+    try { await probe(); return `Bionic started with its debug port (${port}).`; } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`Bionic was launched but its debug port ${port} is not answering. If it was already open, quit it completely and try again.`);
+}
+
+// pi only sees models listed in its models.json, so add the one the phone picked.
+function ensurePiModel(spec, model, vars, vision) {
+  const envDir = process.env.PI_CODING_AGENT_DIR;
+  const dir = envDir ? path.resolve(envDir.replace(/^~(?=$|[\\/])/, os.homedir())) : path.join(os.homedir(), '.pi', 'agent');
+  const file = path.join(dir, 'models.json');
+  let data = {};
+  if (fs.existsSync(file)) {
+    try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
+      throw new Error(`${file} is not plain JSON (${e.message}). Add a "${spec.key}" provider with model "${model}" by hand.`);
+    }
+  }
+  if (!data.providers || typeof data.providers !== 'object') data.providers = {};
+  let provider = data.providers[spec.key];
+  let changed = false;
+  if (!provider) {
+    provider = data.providers[spec.key] = { baseUrl: fill(spec.baseUrl, vars), api: 'openai-completions', apiKey: spec.apiKey, models: [] };
+    changed = true;
+  }
+  if (!Array.isArray(provider.models)) provider.models = [];
+  const entry = provider.models.find((m) => m && m.id === model);
+  if (!entry) {
+    provider.models.push(vision ? { id: model, reasoning: true, input: ['text', 'image'] } : { id: model, reasoning: true });
+    changed = true;
+  } else {
+    // Entries the bridge wrote before 0.4 were bare { id }: let them think. Vision models also need image input.
+    if (Object.keys(entry).length === 1) { entry.reasoning = true; changed = true; }
+    if (vision && !entry.input) { entry.input = ['text', 'image']; changed = true; }
+  }
+  if (!changed) return null;
+  fs.mkdirSync(dir, { recursive: true });
+  saveJson(file, data);
+  return file;
+}
+
+// ---------------------------------------------------------------- pi rpc
+
+// ---- command guard (serialized into the pi extension below; only uses path and os)
+// guard:start
+function analyzeCommand(command, cwd, home, platform, env) {
+  const win = platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  const fold = (p) => (win ? p.toLowerCase() : p);
+  const clean = (p) => {
+    const r = P.resolve(p);
+    return r.length > P.parse(r).root.length ? r.replace(/[\\/]+$/, '') : r;
+  };
+  const same = (a, b) => fold(clean(a)) === fold(clean(b));
+  const inside = (child, parent) => {
+    const c = fold(clean(child));
+    const q = fold(clean(parent));
+    return c === q || c.startsWith(q.endsWith(P.sep) ? q : q + P.sep);
+  };
+  const known = {
+    HOME: home, USERPROFILE: home, HOMEPATH: home, PWD: cwd,
+    APPDATA: env.APPDATA, LOCALAPPDATA: env.LOCALAPPDATA, TEMP: env.TEMP || env.TMP, TMP: env.TMP || env.TEMP,
+  };
+  const assigned = {};
+  const lookup = (name) => {
+    for (const src of [assigned, known, env]) {
+      const key = Object.keys(src).find((k) => (win ? k.toLowerCase() === name.toLowerCase() : k === name));
+      if (key && src[key]) return src[key];
+    }
+    return undefined;
+  };
+  const protectedNames = ['desktop', 'documents', 'downloads', 'pictures', 'music', 'videos', 'movies', 'public', 'favorites',
+    'contacts', 'links', 'saved games', 'searches', 'dropbox', 'google drive', 'icloud drive', 'iclouddrive', 'appdata',
+    'library', '.ssh', '.gnupg', '.config', '.local'];
+  const systemDirs = win
+    ? [env.SystemRoot || 'C:\\Windows', env.ProgramFiles || 'C:\\Program Files', env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', env.ProgramData || 'C:\\ProgramData', 'C:\\Users']
+    : ['/bin', '/boot', '/dev', '/etc', '/lib', '/lib64', '/opt', '/proc', '/root', '/sbin', '/srv', '/sys', '/usr', '/var', '/home', '/Users', '/System', '/Applications', '/Library'];
+
+  const result = { destructive: false, block: null, targets: [], warn: '' };
+
+  const expand = (raw) => {
+    let unresolved = false;
+    let t = raw;
+    if (t === '~' || t.startsWith('~/') || t.startsWith('~\\')) t = home + t.slice(1);
+    t = t.replace(/\$env:([A-Za-z_][\w()]*)|\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)|%([A-Za-z_][\w()]*)%/g, (m, a, b, c, d) => {
+      const v = lookup(a || b || c || d);
+      if (v === undefined) { unresolved = true; return ''; }
+      return v;
+    });
+    if (win) t = t.replace(/^\/([a-zA-Z])(\/|$)/, (m, drive) => drive.toUpperCase() + ':\\');
+    return { path: t.replace(/\u0001/g, ''), unresolved };
+  };
+
+  const judge = (target) => {
+    if (same(target, P.parse(P.resolve(target)).root)) return 'it is a whole drive or the filesystem root';
+    if (inside(home, target)) return 'it is your user folder (or contains it)';
+    const parent = P.dirname(clean(target));
+    const base = P.basename(clean(target)).toLowerCase();
+    if (same(parent, home) && (protectedNames.includes(base) || base.startsWith('onedrive'))) return `it is your ${P.basename(clean(target))} folder`;
+    if (same(parent, P.join(home, 'AppData')) || same(parent, P.join(home, '.local'))) return `it is ${clean(target)}, which many apps depend on`;
+    if (inside(cwd, target)) return 'it is the project folder (or contains it)';
+    for (const d of systemDirs) if (d && inside(d, target)) return 'it is a system folder (or contains one)';
+    return null;
+  };
+
+  const tokenize = (seg) => {
+    const out = [];
+    const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+    let m;
+    while ((m = re.exec(seg))) out.push(m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3]);
+    return out;
+  };
+
+  const DELETE = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'ri', 'remove-item', 'unlink', 'shred', 'rimraf', 'trash', 'rmtree']);
+  // PowerShell built-ins that cannot be reassigned: "$home = ..." fails, the script carries on, and $home
+  // still means the user folder. That exact bug deleted a user's home folder.
+  const readOnlyPs = ['home', 'pid', 'pshome', 'host', 'true', 'false', 'null', 'shellid', 'executioncontext', 'psversiontable', 'iswindows', 'islinux', 'ismacos', 'iscoreclr'];
+  // ${NAME} becomes $NAME plus a \u0001 terminator so splitting on PowerShell braces leaves it intact.
+  const segments = command.replace(/\$\{([A-Za-z_]\w*)\}/g, (m, n) => '$' + n + '\u0001')
+    .split(/\s*(?:&&|\|\||;|\||\r?\n|\{|\})\s*/).filter(Boolean);
+  let here = cwd;
+  segments.forEach((seg, i) => {
+    const ps = seg.match(/^\$([A-Za-z_][\w]*)\s*=(?!=)\s*(.*)$/);
+    const sh = seg.match(/^([A-Za-z_]\w*)=(.*)$/);
+    if (ps || sh) {
+      const name = (ps || sh)[1];
+      const value = (ps || sh)[2].trim().replace(/^(['"])(.*)\1$/, '$2');
+      if (ps && readOnlyPs.includes(name.toLowerCase())) {
+        result.block = result.block || `it assigns $${name}, a built-in PowerShell variable that cannot be changed (the assignment fails and $${name} keeps its original value${name.toLowerCase() === 'home' ? ', your user folder' : ''}). Use a different variable name`;
+        return;
+      }
+      const { path: v, unresolved } = expand(value);
+      if (unresolved) delete assigned[name];
+      else assigned[name] = v;
+      return;
+    }
+    let tokens = tokenize(seg);
+    while (tokens.length && /^(if|elseif|else|while|foreach|for|try|finally|then|do)$/i.test(tokens[0])) {
+      tokens = tokens.slice(1);
+      while (tokens.length && /^\(/.test(tokens[0])) {
+        let depth = 0;
+        let k = 0;
+        for (; k < tokens.length; k++) {
+          depth += (tokens[k].match(/\(/g) || []).length - (tokens[k].match(/\)/g) || []).length;
+          if (depth <= 0) break;
+        }
+        tokens = tokens.slice(k + 1);
+      }
+    }
+    while (tokens.length && /^(sudo|command|exec|nohup|time|xargs|&|\.)$/i.test(tokens[0])) tokens = tokens.slice(1);
+    // Look through wrappers that run another program: env, npx, npm exec, timeout, start, ...
+    for (let unwrapped = true; unwrapped && tokens.length;) {
+      unwrapped = false;
+      const h0 = tokens[0].toLowerCase().replace(/\.(exe|cmd|bat)$/, '').replace(/^.*[\\/]/, '');
+      const sub = (tokens[1] || '').toLowerCase();
+      let skip = 0;
+      if (h0 === 'env') skip = 1;
+      else if (['npx', 'bunx', 'pnpx', 'nice', 'stdbuf', 'ionice', 'call', 'start', 'doas', 'runas', 'sudo', 'xargs', 'nohup', 'time', 'timeout'].includes(h0)) skip = 1;
+      else if (['npm', 'pnpm', 'yarn', 'bun'].includes(h0) && ['exec', 'dlx', 'x'].includes(sub)) skip = 2;
+      if (!skip) break;
+      tokens = tokens.slice(skip);
+      while (tokens.length && (/^-/.test(tokens[0]) || /^[A-Za-z_]\w*=/.test(tokens[0]) || tokens[0] === '' ||
+        (win && /^\/[a-zA-Z]+$/.test(tokens[0])) || (h0 === 'timeout' && /^\d/.test(tokens[0])))) tokens = tokens.slice(1);
+      unwrapped = true;
+    }
+    if (!tokens.length) return;
+    const head = tokens[0].toLowerCase().replace(/\.(exe|cmd|bat)$/, '').replace(/^.*[\\/]/, '');
+    if (['cd', 'pushd', 'set-location', 'sl', 'chdir'].includes(head)) {
+      const dest = tokens.slice(1).find((t) => !/^-/.test(t) && !/^\/d$/i.test(t));
+      if (!dest) { here = home; return; }
+      const { path: d, unresolved } = expand(dest);
+      here = unresolved || here === null ? null : P.resolve(here, d);
+      return;
+    }
+    if (['cmd', 'powershell', 'pwsh', 'bash', 'sh', 'zsh'].includes(head)) {
+      const flag = tokens.findIndex((t, j) => j > 0 && /^([/-](c|command)|-encodedcommand)$/i.test(t));
+      if (flag > 0) {
+        const inner = analyzeCommand(tokens.slice(flag + 1).join(' '), cwd, home, platform, env);
+        if (inner.block && !result.block) result.block = inner.block;
+        if (inner.destructive) { result.destructive = true; result.targets.push(...inner.targets); result.warn = result.warn || inner.warn; }
+      }
+      return;
+    }
+    if (/^(format|diskpart|mkfs(\..+)?|fdisk|cipher)$/.test(head) || (head === 'dd' && tokens.some((t) => /^of=/.test(t)))) {
+      result.block = result.block || `${head} can erase whole drives`;
+      return;
+    }
+    const lower = seg.toLowerCase();
+    if ((head === 'find' && /\s-(delete|exec\s+rm)\b/.test(lower)) || (head === 'git' && /\bclean\b/.test(lower) && /\s-[a-z]*f/.test(lower)) ||
+        (head === 'git' && /\breset\b.*--hard/.test(lower)) || (head === 'robocopy' && /\/(mir|purge)\b/.test(lower)) ||
+        /shutil\.rmtree|os\.(remove|unlink|rmdir)|rmsync|fs\.rm\(|fs\.promises\.rm|directory\]::delete|remove-item/.test(lower) && !DELETE.has(head)) {
+      result.destructive = true;
+      result.warn = result.warn || 'This command can permanently delete files';
+      return;
+    }
+    if (!DELETE.has(head)) return;
+    result.destructive = true;
+    result.warn = 'This permanently deletes files (they do not go to the Recycle Bin)';
+    const args = [];
+    for (let j = 1; j < tokens.length; j++) {
+      const t = tokens[j];
+      if (/^-(filter|include|exclude|erroraction|ea)$/i.test(t)) { j++; continue; }
+      if (/^-/.test(t) || /^\/[a-zA-Z]$/.test(t) || /^[<>]|^\d?>/.test(t)) continue;
+      args.push(t);
+    }
+    if (!args.length && i > 0) {
+      const prev = tokenize(segments[i - 1]);
+      if (/^(get-childitem|gci|ls|dir|get-item|gi)$/i.test(prev[0] || '')) args.push(...prev.slice(1).filter((t) => !/^-/.test(t)));
+    }
+    for (const raw of args) {
+      const { path: expanded, unresolved } = expand(raw);
+      if (unresolved) { result.block = result.block || `it deletes "${raw.replace(/\u0001/g, '')}", which uses a variable that is not set (an empty variable can turn this into a delete of a much bigger folder)`; continue; }
+      if (!expanded.trim()) { result.block = result.block || 'its target path is empty'; continue; }
+      const wild = /[*?]/.test(expanded);
+      let target = expanded;
+      if (wild) {
+        const parts = expanded.split(/[\\/]/);
+        const k = parts.findIndex((x) => /[*?]/.test(x));
+        target = parts.slice(0, k).join(P.sep) || (expanded.startsWith('/') ? '/' : '.');
+      }
+      if (/^[a-zA-Z]:$/.test(target)) target += P.sep;
+      if (here === null && !P.isAbsolute(target)) { result.block = result.block || `it deletes "${raw}" after changing to a folder that could not be worked out`; continue; }
+      const resolved = P.resolve(here || cwd, target);
+      const why = judge(resolved);
+      result.targets.push(wild ? `${resolved}${P.sep}${expanded.split(/[\\/]/).slice(-1)[0]}` : resolved);
+      if (why) result.block = result.block || `it would delete ${wild ? 'the contents of ' : ''}${clean(resolved)}: ${why}`;
+    }
+  });
+  return result;
+}
+// guard:end
+
+// Returns the heads of the segments that are NOT read-only. Empty array => the whole command only
+// reads (search, list, status), so it runs without asking. Only uses string ops (serialized into pi).
+function writeCommandHeads(command) {
+  const FAM = {
+    git: new Set(['status', 'log', 'diff', 'show', 'branch', 'remote', 'config', 'ls-files', 'ls-remote', 'rev-parse', 'describe', 'blame', 'cat-file', 'for-each-ref', 'shortlog', 'reflog', 'name-rev', 'symbolic-ref', 'var', 'grep', 'whatchanged', 'count-objects']),
+    npm: new Set(['ls', 'list', 'view', 'info', 'show', 'outdated', 'root', 'prefix', 'ping', 'doctor', 'why', 'search', 'help', 'explain', 'fund', 'audit']),
+    pnpm: new Set(['ls', 'list', 'view', 'info', 'outdated', 'why', 'licenses', 'audit', 'root']),
+    yarn: new Set(['list', 'why', 'info', 'versions']),
+    pip: new Set(['show', 'list', 'freeze', 'check', 'config']),
+    pip3: new Set(['show', 'list', 'freeze', 'check', 'config']),
+    cargo: new Set(['tree', 'metadata', 'search', 'version']),
+    go: new Set(['version', 'env', 'list', 'doc']),
+    docker: new Set(['ps', 'images', 'version', 'info', 'logs', 'inspect', 'history', 'top', 'port', 'stats', 'diff']),
+    dotnet: new Set(['--version', '--info', '--list-sdks', '--list-runtimes']),
+    kubectl: new Set(['get', 'describe', 'logs', 'version', 'top', 'explain', 'api-resources', 'config', 'cluster-info']),
+    brew: new Set(['list', 'info', 'search', '--version', 'config', 'doctor', 'outdated', 'deps']),
+  };
+  const READ = new Set(['find', 'ls', 'dir', 'gci', 'get-childitem', 'cat', 'type', 'gc', 'get-content', 'head', 'tail', 'more', 'less', 'grep', 'rg', 'egrep', 'fgrep', 'ag', 'ack', 'fd', 'pwd', 'echo', 'printf', 'wc', 'which', 'where', 'whereis', 'whatis', 'tree', 'stat', 'file', 'du', 'df', 'printenv', 'date', 'whoami', 'hostname', 'uname', 'id', 'groups', 'basename', 'dirname', 'realpath', 'readlink', 'test', '[', 'true', 'false', 'sleep', 'sort', 'uniq', 'cut', 'column', 'jq', 'yq', 'xxd', 'od', 'strings', 'diff', 'cmp', 'nl', 'tac', 'rev', 'seq', 'man', 'help', 'history', 'alias', 'command', 'hash', 'getconf', 'locale', 'tty', 'ps', 'pgrep', 'lsof', 'ss', 'netstat', 'ifconfig', 'ipconfig', 'ip', 'cd', 'pushd', 'popd', 'set-location', 'sl', 'gl', 'get-location', 'select-string', 'measure-object', 'get-command', 'gcm', 'get-help', 'get-process', 'gps', 'get-item', 'gi', 'resolve-path', 'split-path', 'join-path', 'test-path', 'get-date', 'format-list', 'fl', 'format-table', 'ft', 'select-object', 'select', 'sort-object', 'where-object', 'foreach-object', 'out-string', 'out-host', 'write-output', 'write-host', 'compare-object', 'md5sum', 'sha1sum', 'sha256sum', 'cksum', 'git-lfs']);
+  const ASSIGN = /^([A-Za-z_]\w*)=/;
+  const heads = [];
+  const segments = command.replace(/\$\{([A-Za-z_]\w*)\}/g, '$1').split(/\s*(?:&&|\|\||;|\||\r?\n|\{|\})\s*/);
+  for (let seg of segments) {
+    seg = seg.trim();
+    if (!seg) continue;
+    const redir = seg.replace(/\d*>&\d*/g, '').replace(/&>>?/g, '');
+    const writesFile = />>?\s*[^\s&|]/.test(redir) || /\|\s*(tee|out-file|set-content|add-content)\b/i.test(seg);
+    let toks = seg.split(/\s+/).filter(Boolean);
+    while (toks.length && (/^(sudo|command|exec|nohup|time|xargs|then|do|if|elseif|else|while|for|foreach|try|finally|begin|and|or|not|!|\(|&)$/i.test(toks[0]) || ASSIGN.test(toks[0]))) toks = toks.slice(1);
+    if (!toks.length) continue;
+    const head = toks[0].toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '').replace(/^.*[\\/]/, '');
+    if (writesFile) { heads.push(head); continue; }
+    if (head === 'find' && toks.some((t) => /^-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)$/.test(t))) { heads.push(head); continue; }
+    if (READ.has(head)) continue;
+    const fam = FAM[head];
+    if (fam) {
+      const sub = (toks.slice(1).find((t) => !t.startsWith('-')) || '').toLowerCase();
+      if (fam.has(sub) || (!sub && /^-/.test(toks[1] || ''))) continue;
+      heads.push(head);
+      continue;
+    }
+    if (/^(python|python3|node|ruby|perl|php|deno|bun|java|rustc|gcc|clang)$/.test(head) && toks.slice(1).every((t) => /^(-v|--version|-V|version)$/.test(t))) continue;
+    heads.push(head);
+  }
+  return heads;
+}
+
+function describeToolCall(name, input) {
+  const a = input || {};
+  if (typeof a.command === 'string') return a.command;
+  if (name === 'write' && typeof a.path === 'string') return a.path + ' (' + String(a.content || '').split('\n').length + ' lines)';
+  if (typeof a.path === 'string') return a.path;
+  const json = JSON.stringify(a);
+  return json.length > 600 ? json.slice(0, 600) + '…' : json;
+}
+
+// Reviewer: a second model call that checks a tool call against what the user asked before it runs.
+// It can only add caution: a concern forces an approval prompt; it never approves what the guard blocks.
+function readReviewControl() {
+  try { return JSON.parse(fs.readFileSync(process.env.HARNESS_REMOTE_CONTROL, 'utf8')); } catch { return null; }
+}
+
+function reviewContext(ctx) {
+  const textOf = (m) => (typeof m.content === 'string' ? m.content : (m.content || []).filter((c) => c && c.type === 'text').map((c) => c.text).join('\n'));
+  try {
+    const msgs = ctx.sessionManager.getBranch().filter((e) => e && e.type === 'message' && e.message).map((e) => e.message);
+    const lastUser = [...msgs].reverse().find((m) => m.role === 'user');
+    const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && textOf(m).trim());
+    return { request: lastUser ? textOf(lastUser).slice(-2000) : '', intent: lastAssistant ? textOf(lastAssistant).slice(-800) : '' };
+  } catch {
+    return { request: '', intent: '' };
+  }
+}
+
+async function reviewToolCall(control, ctx, toolName, callText) {
+  const { request, intent } = reviewContext(ctx);
+  const shell = process.platform === 'win32' ? (toolName === 'powershell' ? 'Windows PowerShell' : 'Git Bash on Windows') : 'bash';
+  const system = 'You review tool calls from a coding agent BEFORE they run on the user\'s own computer. Look for real mistakes: ' +
+    'paths that do not match what the user asked for; deleting, moving or overwriting more than intended; shell pitfalls ' +
+    '(PowerShell automatic variables such as $home, $input, $args, $host, $error that cannot or should not be assigned; ' +
+    'variables that may be empty; missing quotes around paths with spaces; scripts that keep going after an error before a destructive step); ' +
+    'installing or uninstalling the wrong thing; changes outside the project folder that the user did not ask for. ' +
+    'Ignore style. Reply with ONLY a JSON object: {"verdict":"ok"|"concern","reason":"one short sentence"}. ' +
+    'Use "concern" only for problems that could cause damage or clearly do the wrong thing.';
+  const user = `User's request:\n${request || '(unknown)'}\n\nWhat the agent said it is doing:\n${intent || '(nothing)'}\n\n` +
+    `Working folder: ${ctx.cwd || process.cwd()}\nShell: ${shell}\nTool: ${toolName}\n\nTool call:\n${callText.slice(0, 6000)}`;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 120000);
+  try {
+    const res = await fetch(String(control.url).replace(/\/$/, '') + '/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + (control.key || 'local') },
+      body: JSON.stringify({ model: control.model, temperature: 0, max_tokens: 2000, stream: false, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+      signal: abort.signal,
+    });
+    if (!res.ok) return { verdict: 'error', reason: 'Reviewer request failed (HTTP ' + res.status + ')' };
+    const j = await res.json();
+    const text = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+    const m = text.match(/\{[^{}]*"verdict"[^{}]*\}/);
+    if (!m) return { verdict: 'error', reason: 'Reviewer gave no verdict' };
+    const v = JSON.parse(m[0]);
+    return { verdict: v.verdict === 'concern' ? 'concern' : 'ok', reason: String(v.reason || '').trim().slice(0, 400) };
+  } catch (e) {
+    return { verdict: 'error', reason: 'Reviewer unavailable: ' + (e && e.name === 'AbortError' ? 'timed out' : (e && e.message) || e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function piGuardMain(pi) {
+  const READ_ONLY = new Set(['read', 'grep', 'find', 'ls']);
+  const always = new Set();
+  const allowedHeads = new Set();
+  let allowAllWrites = false;
+  pi.on('tool_call', async (event, ctx) => {
+    const name = event.toolName;
+    const input = event.input || {};
+    const cwd = ctx.cwd || process.cwd();
+    const asking = process.env.HARNESS_REMOTE_PERMISSIONS === 'ask';
+    const shell = typeof input.command === 'string';
+
+    let review = null;
+    const runReview = async (callText) => {
+      const control = readReviewControl();
+      if (!control || !control.review || !control.url || !control.model) return null;
+      ctx.ui.notify('[review:start] ' + name, 'info');
+      const r = await reviewToolCall(control, ctx, name, callText);
+      ctx.ui.notify('[review:' + r.verdict + '] ' + r.reason, r.verdict === 'concern' ? 'warning' : 'info');
+      return r;
+    };
+    const reviewLine = () => (review && review.verdict !== 'error' ? '\n\nReviewer: ' + (review.verdict === 'concern' ? '⚠ ' : 'OK. ') + review.reason : '');
+    const concernPrompt = async (what) => {
+      const choice = await ctx.ui.select('⚠ The reviewer has a concern\n' + review.reason + '\n\n' + what, ['No', 'Yes, run it anyway']);
+      if (choice === 'Yes, run it anyway') return undefined;
+      return { block: true, reason: 'The user declined after the reviewer raised a concern: ' + review.reason };
+    };
+
+    if (shell) {
+      const a = analyzeCommand(input.command, cwd, os.homedir(), process.platform, process.env);
+      if (a.block) {
+        ctx.ui.notify('Blocked a command: ' + a.block, 'warning');
+        return { block: true, reason: 'Harness Remote blocked this command because ' + a.block + '. Do not retry or work around this. Tell the user exactly what you wanted to delete and why, and let them do it themselves.' };
+      }
+      const heads = writeCommandHeads(input.command);
+      if (a.destructive || heads.length) review = await runReview(input.command);
+      if (a.destructive) {
+        const detail = (a.targets.length ? 'Deletes:\n' + a.targets.map((t) => '  ' + t).join('\n') + '\n\n' : '') + 'Command:\n' + input.command + reviewLine();
+        const choice = await ctx.ui.select('⚠ ' + a.warn + '\n' + detail, ['No', 'Yes, run it']);
+        if (choice === 'Yes, run it') return undefined;
+        return { block: true, reason: 'The user declined this destructive command from their phone.' };
+      }
+      if (!heads.length) return undefined;                 // read-only: searching, listing, status, reading
+      if (review && review.verdict === 'concern') return concernPrompt('Command:\n' + input.command);
+      if (!asking) return undefined;                       // auto mode runs non-delete commands
+      if (allowAllWrites || heads.every((h) => allowedHeads.has(h))) return undefined;
+      const optHead = 'Allow ' + heads[0] + ' commands this session';
+      const optAll = 'Allow all non-delete commands this session';
+      const choice = await ctx.ui.select('Run this command?\n' + input.command + reviewLine(), ['Yes', optHead, optAll, 'No']);
+      if (choice === optAll) { allowAllWrites = true; return undefined; }
+      if (choice === optHead) { heads.forEach((h) => allowedHeads.add(h)); return undefined; }
+      if (choice === 'Yes') return undefined;
+      return { block: true, reason: 'The user declined this command from their phone.' };
+    }
+    if (READ_ONLY.has(name)) return undefined;
+    const tool = pi.getAllTools().find((t) => t.name === name);
+    if (tool && tool.annotations && tool.annotations.readOnlyHint === true) return undefined;
+    const callText = (name === 'write' || name === 'edit') && typeof input.path === 'string'
+      ? input.path + '\n' + String(input.content || input.newText || input.new_text || JSON.stringify(input)).slice(0, 4000)
+      : describeToolCall(name, input);
+    review = await runReview(callText);
+    if ((name === 'write' || name === 'edit') && typeof input.path === 'string') {
+      const target = path.resolve(cwd, input.path);
+      const rel = path.relative(cwd, target);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        const choice = await ctx.ui.select('⚠ Change a file outside the project folder?\n' + target + reviewLine(), ['No', 'Yes']);
+        if (choice === 'Yes') return undefined;
+        return { block: true, reason: 'The user declined a change outside the project folder.' };
+      }
+    }
+    if (review && review.verdict === 'concern') return concernPrompt(describeToolCall(name, input));
+    if (!asking || always.has(name)) return undefined;
+    const yesAll = "Yes, and don't ask again for " + name + ' this session';
+    const choice = await ctx.ui.select('Allow ' + name + '?\n' + describeToolCall(name, input) + reviewLine(), ['Yes', yesAll, 'No']);
+    if (choice === yesAll) always.add(name);
+    if (choice === 'Yes' || choice === yesAll) return undefined;
+    return { block: true, reason: 'The user declined this ' + name + ' call from their phone.' };
+  });
+}
+
+// Loaded into pi with -e: blocks commands that would wipe user data and asks the phone before the rest.
+const PI_PERMISSION_EXTENSION = [
+  '// Written by Harness Bridge. Guards destructive commands and asks the Harness Remote app before pi changes things.',
+  "import path from 'node:path';",
+  "import os from 'node:os';",
+  "import fs from 'node:fs';",
+  analyzeCommand.toString(),
+  writeCommandHeads.toString(),
+  describeToolCall.toString(),
+  readReviewControl.toString(),
+  reviewContext.toString(),
+  reviewToolCall.toString(),
+  'export default ' + piGuardMain.toString(),
+  '',
+].join('\n\n');
+
+function piPermissionExtension() {
+  const file = path.join(path.dirname(configPath), 'pi-permissions.ts');
+  let current = null;
+  try { current = fs.readFileSync(file, 'utf8'); } catch {}
+  if (current !== PI_PERMISSION_EXTENSION) fs.writeFileSync(file, PI_PERMISSION_EXTENSION);
+  return file;
+}
+
+function rpcWrite(p, obj) {
+  try { p.child.stdin.write(JSON.stringify(obj) + '\n'); } catch {}
+}
+
+function toolSummary(args) {
+  const a = args || {};
+  const pick = [a.command, a.path, a.file_path, a.pattern, a.url, a.query].find((v) => typeof v === 'string');
+  const text = pick !== undefined ? pick : JSON.stringify(a);
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}
+
+function contentText(result) {
+  return ((result && result.content) || []).filter((c) => c && c.type === 'text').map((c) => c.text).join('\n');
+}
+
+// Partial JSON of a tool call that is still being written: show the interesting field as text.
+function previewToolArgs(args) {
+  const field = (name) => {
+    const m = args.match(new RegExp(`"${name}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`));
+    if (!m) return null;
+    return m[1].replace(/\\(u[0-9a-fA-F]{4}|.)/g, (x, c) =>
+      (c[0] === 'u' && c.length === 5 ? String.fromCharCode(parseInt(c.slice(1), 16)) : c === 'n' ? '\n' : c === 't' ? '\t' : c === 'r' ? '' : c));
+  };
+  const body = ['command', 'content', 'new_text', 'newText', 'text', 'code', 'script'].map(field).find((v) => v !== null);
+  const where = ['path', 'file_path', 'url', 'query'].map(field).find((v) => v !== null);
+  const text = body !== undefined ? (where ? `${where}\n${body}` : body) : where !== undefined ? where : args;
+  return text.length > 3000 ? text.slice(-3000) : text;
+}
+
+function toolResultText(result) {
+  const text = contentText(result);
+  return text.length > 4000 ? `${text.slice(0, 4000)}\n… (${text.length - 4000} more characters)` : text;
+}
+
+// Turns pi's RPC event stream into transcript events.
+function piRecordHandler(s, p) {
+  p.stream = { kind: null, text: '' };
+  p.asks = new Map();
+  p.progress = new Map();
+  // Live tool output (cumulative, stdout and stderr) goes to viewers only; the final result is stored.
+  const sendProgress = () => {
+    p.progressTimer = null;
+    for (const [toolId, text] of p.progress) broadcastProgress(s, toolId, text);
+    p.progress.clear();
+  };
+  const streamFlush = () => {
+    clearTimeout(p.streamTimer);
+    p.streamTimer = null;
+    if (p.stream.text) pushEvent(s, { kind: p.stream.kind, text: p.stream.text });
+    p.stream = { kind: null, text: '' };
+  };
+  const streamAppend = (kind, delta) => {
+    if (!delta) return;
+    if (p.stream.kind !== kind) streamFlush();
+    p.stream.kind = kind;
+    p.stream.text += delta;
+    if (!p.streamTimer) p.streamTimer = setTimeout(streamFlush, FLUSH_MS);
+  };
+  p.streamFlush = streamFlush;
+
+  // What pi is doing right now, so the phone never shows a bare "Working…": waiting on the model,
+  // thinking, writing, preparing a tool call (arguments stream in), running a tool, retrying.
+  const calls = new Map();
+  let activityTimer = null;
+  const setActivity = (phase, label) => {
+    if (s.activity && s.activity.phase === phase && s.activity.label === label) return;
+    s.activity = phase ? { phase, label, chars: 0, since: Date.now() } : null;
+    clearTimeout(activityTimer);
+    activityTimer = null;
+    broadcastActivity(s);
+  };
+  const addChars = (n) => {
+    if (!s.activity) return;
+    s.activity.chars += n;
+    if (!activityTimer) activityTimer = setTimeout(() => { activityTimer = null; broadcastActivity(s); }, 1000);
+  };
+  // A vibe session on its default model has no s.model; name that model (opus) instead of "the model".
+  const waitingLabel = () => `Waiting for ${s.model || (p.harness && p.harness.defaultModel) || 'the model'}`;
+  return (o) => {
+    switch (o.type) {
+      case 'agent_start':
+        if (s.state !== 'waiting') setState(s, 'running');
+        setActivity('waiting', waitingLabel());
+        return;
+      case 'turn_start':
+        setActivity('waiting', waitingLabel());
+        return;
+      // From bionic-driver: chat history being replayed, and messages typed in the Bionic app.
+      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
+      case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
+      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
+      case 'agent_settled':
+        setActivity(null);
+        calls.clear();
+        streamFlush();
+        if (o.aborted) pushEvent(s, { kind: 'status', text: 'Interrupted' });
+        p.asks.clear();
+        setState(s, 'idle');
+        if (p.afterAbort) {
+          const next = p.afterAbort;
+          p.afterAbort = null;
+          rpcWrite(p, { type: 'prompt', ...next });
+          setState(s, 'running');
+        } else if (p.restartWhenIdle) quietKill(p);
+        return;
+      case 'message_update': {
+        const e = o.assistantMessageEvent || {};
+        if (e.type === 'text_delta') {
+          setActivity('writing', 'Writing');
+          addChars((e.delta || '').length);
+          streamAppend('text', e.delta);
+        } else if (e.type === 'thinking_delta') {
+          setActivity('thinking', 'Thinking');
+          addChars((e.delta || '').length);
+          streamAppend('think', e.delta);
+        } else if (e.type === 'toolcall_start') {
+          streamFlush();
+          calls.set(e.contentIndex, { id: e.id, name: e.toolName, args: '' });
+          setActivity('calling', `Preparing ${e.toolName}`);
+          pushEvent(s, { kind: 'tool', toolId: e.id, tool: e.toolName, text: '', preparing: true });
+        } else if (e.type === 'toolcall_delta') {
+          const call = calls.get(e.contentIndex);
+          if (!call || !e.delta) return;
+          call.args += e.delta;
+          addChars(e.delta.length);
+          p.progress.set(call.id, previewToolArgs(call.args));
+          if (!p.progressTimer) p.progressTimer = setTimeout(sendProgress, 250);
+        }
+        return;
+      }
+      case 'message_end': {
+        const m = o.message || {};
+        if (m.role === 'assistant' && m.stopReason === 'error') {
+          streamFlush();
+          pushEvent(s, { kind: 'err', text: `Model error: ${m.errorMessage || 'unknown error'}\n` });
+        }
+        return;
+      }
+      case 'tool_execution_start':
+        if (!o.parentToolCallId) { p.lastTool = o.toolName; setActivity('running', `Running ${o.toolName}`); }
+        streamFlush();
+        pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined });
+        return;
+      case 'tool_execution_update': {
+        const text = contentText(o.partialResult);
+        p.progress.set(o.toolCallId, text.length > 3000 ? text.slice(-3000) : text);
+        if (!p.progressTimer) p.progressTimer = setTimeout(sendProgress, 250);
+        return;
+      }
+      case 'tool_execution_end':
+        if (!o.parentToolCallId) setActivity('waiting', waitingLabel());
+        p.progress.delete(o.toolCallId);
+        streamFlush();
+        pushEvent(s, { kind: 'toolres', toolId: o.toolCallId, tool: o.toolName, isError: !!o.isError, durationMs: o.durationMs || 0, text: toolResultText(o.result) });
+        return;
+      case 'auto_retry_start':
+        setActivity('retry', `Retrying (${o.attempt}/${o.maxAttempts})`);
+        pushEvent(s, { kind: 'status', text: `Retrying (${o.attempt}/${o.maxAttempts}): ${o.errorMessage || ''}` });
+        return;
+      case 'compaction_start':
+        setActivity('compacting', 'Compacting the conversation');
+        pushEvent(s, { kind: 'status', text: 'Compacting the conversation to fit the context window…' });
+        return;
+      case 'extension_ui_request':
+        if (['select', 'confirm', 'input', 'editor'].includes(o.method)) {
+          streamFlush();
+          p.asks.set(o.id, o.method);
+          pushEvent(s, {
+            kind: 'ask', askId: o.id, method: o.method, text: o.title || '', message: o.message || '',
+            options: Array.isArray(o.options) ? o.options : [], placeholder: o.placeholder || o.prefill || '',
+          });
+          setState(s, 'waiting');
+        } else if (o.method === 'notify' && o.message) {
+          const rv = /^\[review:(start|ok|concern|error)\]\s*([\s\S]*)$/.exec(o.message);
+          if (!rv) pushEvent(s, { kind: 'status', text: o.message });
+          else if (rv[1] === 'start') setActivity('reviewing', `Reviewer checking ${rv[2]}`);
+          else {
+            pushEvent(s, { kind: 'review', verdict: rv[1], text: rv[2] });
+            setActivity('running', `Running ${p.lastTool || 'tool'}`);
+          }
+        }
+        return;
+      case 'extension_error':
+        pushEvent(s, { kind: 'err', text: `Extension error (${o.event}): ${o.error}\n` });
+        return;
+      case 'response':
+        if (o.success === false) pushEvent(s, { kind: 'err', text: `pi rejected ${o.command}: ${o.error || 'unknown error'}\n` });
+        return;
+      default:
+    }
+  };
+}
+
+function answerAsk(s, askId, msg) {
+  const p = procs.get(s.id);
+  if (!p || !p.asks || !p.asks.has(askId)) throw new Error('That question is no longer waiting for an answer');
+  const method = p.asks.get(askId);
+  p.asks.delete(askId);
+  const resp = { type: 'extension_ui_response', id: askId };
+  let shown;
+  if (msg.cancelled) { resp.cancelled = true; shown = 'Cancelled'; }
+  else if (method === 'confirm') { resp.confirmed = !!msg.confirmed; shown = msg.confirmed ? 'Yes' : 'No'; }
+  else { resp.value = String(msg.value ?? ''); shown = resp.value; }
+  rpcWrite(p, resp);
+  pushEvent(s, { kind: 'answer', askId, text: shown });
+  if (!p.asks.size && s.state === 'waiting') setState(s, 'running');
+}
+
+// ---------------------------------------------------------------- sessions
+
+const sessions = new Map();
+for (const s of loadJson(sessionsPath, [])) {
+  if (!s || !s.id) continue;
+  s.state = s.state === 'running' || s.state === 'waiting' ? 'idle' : s.state || 'idle';
+  if (!s.events) s.events = [];
+  if (s.provider == null) s.provider = OLLAMA;
+  if (!s.seq) s.seq = s.events.length ? s.events[s.events.length - 1].seq : 0;
+  sessions.set(s.id, s);
+}
+const procs = new Map();
+
+let saveTimer = null;
+function scheduleSave() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
+    try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
+  }, 1000);
+}
+
+// The newest message as a whole. Replies arrive as many small streamed pieces, so the pieces of
+// the last reply (or output block) are joined back together; reasoning in <think> tags is dropped.
+function lastMessage(s) {
+  const ev = s.events;
+  let i = ev.length - 1;
+  while (i >= 0 && !['user', 'out', 'text', 'ask', 'tool'].includes(ev[i].kind)) i--;
+  if (i < 0) return { kind: '', text: '' };
+  const kind = ev[i].kind;
+  let text = ev[i].text || '';
+  if (kind === 'text' || kind === 'out') {
+    for (let j = i - 1; j >= 0 && ev[j].kind !== 'user'; j--) {
+      if (ev[j].kind === kind) text = (ev[j].text || '') + text;
+      else if (!['think', 'err', 'status', 'review'].includes(ev[j].kind)) break;
+    }
+  }
+  text = stripAnsi(text).replace(/^[\s\S]*<\/(think|thinking|reasoning)>/i, '').replace(/<(think|thinking|reasoning)>[\s\S]*?(<\/\1>|$)/gi, '').trim();
+  return { kind, text };
+}
+
+function clipText(text, max, fromEnd) {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (flat.length <= max) return flat;
+  if (fromEnd) {
+    const cut = flat.slice(-max);
+    return `…${cut.slice(Math.max(0, cut.indexOf(' ') + 1))}`;
+  }
+  const cut = flat.slice(0, max);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > max * 0.6 ? cut.lastIndexOf(' ') : max)}…`;
+}
+
+function summary(s) {
+  const last = lastMessage(s);
+  const ask = s.state === 'waiting' ? [...s.events].reverse().find((e) => e.kind === 'ask') : null;
+  return {
+    id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model, provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
+    createdAt: s.createdAt, updatedAt: s.updatedAt, turns: s.turns, state: s.state, seq: s.seq,
+    preview: clipText(last.text, 160, true),
+    reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
+    ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
+  };
+}
+
+function stripAnsi(s) {
+  return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]/g, '');
+}
+
+function pushEvent(s, ev) {
+  ev.seq = ++s.seq;
+  ev.ts = Date.now();
+  s.events.push(ev);
+  if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
+  s.updatedAt = ev.ts;
+  broadcastEvent(s, ev);
+  scheduleSave();
+  markTranscript(s);
+}
+
+function setState(s, state) {
+  if (s.state === state) return;
+  if (state === 'running' && s.state !== 'waiting') s.runningSince = Date.now();
+  if (state === 'idle' || state === 'exited') s.runningSince = 0;
+  s.state = state;
+  s.updatedAt = Date.now();
+  broadcastSessions();
+  scheduleSave();
+}
+
+function createSession({ harness, cwd, model, provider, title, permissions, review }) {
+  const h = harnessList().find((x) => x.id === harness);
+  if (!h) throw new Error(`Unknown harness: ${harness}`);
+  const reason = unavailableReason(h);
+  if (reason) throw new Error(`${h.name || h.id}: ${reason}`);
+  if (h.requiresModel && !model) throw new Error(`${h.name || h.id} needs a model`);
+  const providers = providersOf(h);
+  const backend = providers.includes(provider) ? provider : providers[0] || '';
+  const dir = insideRoots(cwd || realRoots()[0] || os.homedir());
+  if (!dir || !safeIsDir(dir)) throw new Error(`${cwd} is missing or outside the folders this bridge allows ("roots" in ${configPath})`);
+  const id = crypto.randomBytes(6).toString('hex');
+  const now = Date.now();
+  const s = {
+    id, harness: h.id, cwd: dir, model: model || '', provider: backend, permissions: permissions === 'auto' ? 'auto' : 'ask', review: review !== false && h.mode === 'rpc', reviewModel: '', reviewProvider: '', turns: 0, state: 'idle', seq: 0, events: [],
+    title: (title || '').trim() || `${h.name || h.id} · ${path.basename(dir)}`,
+    createdAt: now, updatedAt: now,
+  };
+  sessions.set(id, s);
+  const via = backend === LMSTUDIO ? ' (LM Studio)' : backend === OLLAMA ? ' (Ollama)' : '';
+  pushEvent(s, { kind: 'status', text: `Session created: ${h.name || h.id} in ${dir}${model ? ` with ${model}${via}` : ''}` });
+  if (h.mode === 'interactive') startProcess(s, h, null);
+  broadcastSessions();
+  return s;
+}
+
+function startProcess(s, harness, prompt) {
+  const h = withBackend(harness, s.provider);
+  const vars = { prompt: prompt ?? '', model: s.model, provider: s.provider || '', thinking: s.thinking || '', session: s.id, cwd: s.cwd, ollama: config.ollama, lmstudio: config.lmstudio };
+  const rpc = h.mode === 'rpc';
+  if ((h.args || []).includes('{piPermissionExtension}')) {
+    try { vars.piPermissionExtension = piPermissionExtension(); } catch (e) {
+      pushEvent(s, { kind: 'err', text: `Could not write the permission extension: ${e.message}\n` });
+      return null;
+    }
+  }
+  if (h.piProvider && s.model) {
+    try {
+      const file = ensurePiModel(h.piProvider, s.model, vars, visionModels.has(`${s.provider}/${s.model}`));
+      if (file) pushEvent(s, { kind: 'status', text: `Added ${h.piProvider.key}/${s.model} to ${file}` });
+    } catch (e) {
+      pushEvent(s, { kind: 'err', text: `${e.message}\n` });
+    }
+  }
+  const template = h.mode === 'turn' && s.turns > 0 && h.continueArgs ? h.continueArgs : h.args || [];
+  let cmd = which(h.command) || h.command;
+  let args = buildArgs(template, h, vars);
+  // Bionic chats opened from the hub: the driver gets the Bionic ids instead of a folder.
+  const bionicMode = h.id === 'bionic' && (s.bionicMode === 'attach' || s.bionicMode === 'create-in');
+  if (bionicMode) {
+    const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
+    args = s.bionicMode === 'attach' ? [driver, '--attach', s.bionicProject, s.bionicSession] : [driver, '--create-in', s.bionicProject];
+  }
+  if (h.pty) [cmd, args] = wrapPty(cmd, args);
+  try {
+    [cmd, args] = resolveLaunch(cmd, args);
+  } catch (e) {
+    pushEvent(s, { kind: 'exit', code: -1, text: e.message });
+    setState(s, h.mode === 'interactive' ? 'exited' : 'idle');
+    return null;
+  }
+  const interactive = h.mode === 'interactive';
+  const stdinMode = h.stdin || (interactive || rpc || h.pty ? 'pipe' : 'ignore');
+  const env = buildEnv(h, vars);
+  if (rpc) {
+    env.HARNESS_REMOTE_PERMISSIONS = s.permissions === 'auto' ? 'auto' : 'ask';
+    env.HARNESS_REMOTE_CONTROL = controlPath(s);
+    writeControl(s);
+  }
+  if (bionicMode) {
+    env.BIONIC_ATTACH_PROJECT = s.bionicProject;
+    if (s.bionicSession) env.BIONIC_ATTACH_SESSION = s.bionicSession;
+    if (s.bionicReplayed) env.BIONIC_NO_REPLAY = '1'; // the history is already in this transcript
+    if (s.bionicMode === 'create-in') { // a new chat can carry a model + effort; an existing one cannot change them
+      if (s.bionicModel) env.BIONIC_NEW_MODEL = s.bionicModel;
+      if (s.bionicEffort) env.BIONIC_NEW_EFFORT = s.bionicEffort;
+    }
+  }
+  if (h.pty) env.TERM = env.TERM && env.TERM !== 'dumb' ? env.TERM : 'xterm-256color';
+
+  let child;
+  try {
+    child = spawn(cmd, args, { cwd: s.cwd, env, stdio: [stdinMode, 'pipe', 'pipe'], detached: !IS_WIN, windowsHide: true });
+  } catch (e) {
+    pushEvent(s, { kind: 'err', text: `Failed to start ${h.command}: ${e.message}\n` });
+    setState(s, 'idle');
+    return null;
+  }
+
+  const p = { child, harness: h, rpc, buf: { out: '', err: '' }, flushTimer: null, waitTimer: null, tail: '' };
+  procs.set(s.id, p);
+  if (!rpc) setState(s, 'running');
+  // API-model harnesses (vibe) start with the preset's baked -m/-e; send the session's own choice first thing
+  // (before any prompt) so a restarted process matches what the phone shows. pi and bionic have no apiModels.
+  if (rpc && Array.isArray(h.apiModels) && h.apiModels.length) {
+    if (s.model) rpcWrite(p, { type: 'set_model', model: s.model });
+    if (s.thinking) rpcWrite(p, { type: 'set_thinking_level', level: s.thinking });
+  }
+
+  const flush = () => {
+    p.flushTimer = null;
+    for (const kind of ['out', 'err']) {
+      if (!p.buf[kind]) continue;
+      const text = p.buf[kind];
+      p.buf[kind] = '';
+      pushEvent(s, { kind, text });
+      p.tail = (p.tail + stripAnsi(text)).slice(-400);
+    }
+    if (rpc) return;
+    if (s.state === 'waiting') setState(s, 'running');
+    clearTimeout(p.waitTimer);
+    p.waitTimer = setTimeout(() => {
+      if (procs.get(s.id) === p && !child.killed && child.exitCode === null && WAITING_RE.test(p.tail.replace(/\s+$/, ' ').trimEnd())) {
+        setState(s, 'waiting');
+      }
+    }, WAITING_MS);
+  };
+  const onData = (kind) => (chunk) => {
+    p.buf[kind] += chunk.toString('utf8');
+    if (!p.flushTimer) p.flushTimer = setTimeout(flush, FLUSH_MS);
+  };
+  // ignoreStderr: regexes for expected noise lines, matched per complete line.
+  const ignore = (h.ignoreStderr || []).map((r) => new RegExp(r));
+  const noise = (line) => ignore.some((r) => r.test(stripAnsi(line).replace(/\r$/, '')));
+  p.errPartial = '';
+  const onErr = (chunk) => {
+    if (!ignore.length) return onData('err')(chunk);
+    const lines = (p.errPartial + chunk.toString('utf8')).split('\n');
+    p.errPartial = lines.pop();
+    const kept = lines.filter((l) => !noise(l));
+    if (kept.length) onData('err')(kept.join('\n') + '\n');
+  };
+  if (rpc) {
+    const onRecord = piRecordHandler(s, p);
+    let line = '';
+    child.stdout.on('data', (chunk) => {
+      const parts = (line + chunk.toString('utf8')).split('\n');
+      line = parts.pop();
+      for (const raw of parts) {
+        const text = raw.replace(/\r$/, '');
+        if (!text.trim()) continue;
+        let o;
+        try { o = JSON.parse(text); } catch { onData('out')(text + '\n'); continue; }
+        try { onRecord(o); } catch (e) { pushEvent(s, { kind: 'err', text: `Could not handle a pi event: ${e.message}\n` }); }
+      }
+    });
+  } else {
+    child.stdout.on('data', onData('out'));
+  }
+  child.stderr.on('data', onErr);
+  child.stdin?.on('error', () => {});
+  let done = false;
+  const finish = (code, signal, failure) => {
+    if (done) return;
+    done = true;
+    if (p.errPartial && !noise(p.errPartial)) p.buf.err += p.errPartial;
+    p.errPartial = '';
+    clearTimeout(p.flushTimer);
+    flush();
+    clearTimeout(p.waitTimer);
+    if (p.streamFlush) p.streamFlush();
+    if (s.activity) { s.activity = null; broadcastActivity(s); }
+    if (procs.get(s.id) === p) procs.delete(s.id);
+    const text = failure ? `Failed to start ${h.command}: ${failure}` : p.stopped || signal ? 'Stopped' : `Exited with code ${code}`;
+    if (!p.quiet) pushEvent(s, { kind: 'exit', code: failure ? -1 : code ?? null, text });
+    setState(s, interactive ? 'exited' : 'idle');
+    if (p.restartWith != null && sessions.has(s.id)) {
+      const next = p.restartWith;
+      setImmediate(() => { if (!procs.get(s.id) && startProcess(s, harness, next)) s.turns++; });
+    } else if (!interactive && !rpc && s.queue && s.queue.length && !p.stopped && sessions.has(s.id)) {
+      const next = s.queue.shift();
+      setImmediate(() => { if (!procs.get(s.id) && startProcess(s, harness, next)) s.turns++; });
+    }
+  };
+  child.on('error', (e) => {
+    if (child.pid === undefined) finish(null, null, e.message);
+    else pushEvent(s, { kind: 'err', text: `Process error: ${e.message}\n` });
+  });
+  child.on('close', (code, signal) => finish(code, signal, null));
+  return p;
+}
+
+// ---------------------------------------------------------------- Bionic hub (all projects and chats)
+
+function bionicHarness() {
+  const h = harnessList().find((x) => x.id === 'bionic');
+  if (!h) throw new Error('The Bionic harness is not configured on this bridge');
+  const reason = unavailableReason(h);
+  if (reason) throw new Error(`Bionic: ${reason}`);
+  return h;
+}
+
+// A bionic-create session gets its Bionic chat id from the driver's map (keyed by the control file);
+// a bionic-open (attach) session has it directly. Resolve either way.
+function resolveBionicSession(s) {
+  if (s.bionicSession) return { project: s.bionicProject, sessionId: s.bionicSession };
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+    const v = map[`control-${s.id}.json`];
+    if (v && v.sessionId) return { project: v.project || s.bionicProject, sessionId: v.sessionId };
+  } catch {}
+  return null;
+}
+
+// Rename / move / side-chat work either from an open bridge session (msg.id) or straight from the
+// Bionic hub, where the chat is not a bridge session yet (msg.project + msg.session).
+function bionicTarget(msg, need) {
+  if (msg.id) {
+    const s = need(msg.id);
+    if (s.harness !== 'bionic') throw new Error('This is not a Bionic chat');
+    const b = resolveBionicSession(s);
+    if (!b) throw new Error('The Bionic chat for this session has not been created yet');
+    return { s, project: b.project, sessionId: b.sessionId };
+  }
+  const project = String(msg.project ?? '').trim();
+  const sessionId = String(msg.session ?? '').trim();
+  if (!project || !sessionId) throw new Error('Pick a Bionic chat first');
+  return { s: null, project, sessionId };
+}
+
+// Point this bridge session's driver map at a Bionic chat (same file the driver writes on attach).
+// Needed when Bionic changes the id behind our back (a cross-project move re-IDs the chat).
+function setBionicSessionInMap(sessionId, project, bionicId) {
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    let map = {};
+    // A missing map just starts empty; an unreadable one is left alone (it holds other sessions' chats).
+    try { map = JSON.parse(fs.readFileSync(mapFile, 'utf8')); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    map[`control-${sessionId}.json`] = { project, sessionId: bionicId, at: Date.now() };
+    const tmp = `${mapFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.renameSync(tmp, mapFile);
+  } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
+}
+
+// Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
+function bionicOneShot(args, timeoutMs = 30000) {
+  const h = bionicHarness();
+  const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
+  return new Promise((resolve) => {
+    let out = '', err = '', done = false, timer = null;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(timer); resolve(r); } };
+    const tail = () => { const t = stripAnsi(err).trim(); return t ? ` (${t.slice(-400)})` : ''; };
+    let child;
+    try {
+      child = spawn(process.execPath, [driver, ...args], { env: buildEnv(h, {}), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) {
+      return finish({ ok: false, error: `Could not start the Bionic driver: ${e.message}` });
+    }
+    timer = setTimeout(() => { try { child.kill(); } catch {} finish({ ok: false, error: `Bionic did not answer within ${timeoutMs / 1000}s${tail()}` }); }, timeoutMs);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => finish({ ok: false, error: `Could not start the Bionic driver: ${e.message}` }));
+    child.on('close', (code) => {
+      const last = out.split('\n').map((l) => l.trim()).filter(Boolean).pop();
+      let r = null;
+      try { r = JSON.parse(last); } catch {}
+      if (r && r.type === 'result') return finish(r);
+      finish({ ok: false, error: `The Bionic driver exited with code ${code} without a result${tail()}` });
+    });
+  });
+}
+
+// A bridge session whose process is the driver attached to (or creating) a Bionic chat.
+function createBionicSession(c, msg, mode) {
+  const h = bionicHarness();
+  const project = msg.project;
+  if (typeof project !== 'string' || !project.trim()) throw new Error('Missing Bionic project id');
+  if (mode === 'attach' && (typeof msg.session !== 'string' || !msg.session.trim())) throw new Error('Missing Bionic chat id');
+  if (mode === 'attach') {
+    // Already open on the bridge: reuse that session instead of a second copy with its own replay.
+    const open = [...sessions.values()].find((x) => x.bionicMode === 'attach' && x.bionicProject === project && x.bionicSession === msg.session);
+    if (open) {
+      c.subs.add(open.id);
+      if (!procs.get(open.id)) startProcess(open, h, null);
+      return open;
+    }
+  }
+  // Bookkeeping only (the driver gets the ids): the project's folder in Bionic's store.
+  const cwd = [path.join(BIONIC_PROJECTS_DIR, project, 'workspace'), path.join(BIONIC_PROJECTS_DIR, project)].find(safeIsDir) || os.homedir();
+  const id = crypto.randomBytes(6).toString('hex');
+  const now = Date.now();
+  const s = {
+    id, harness: h.id, cwd, model: '', provider: '', permissions: msg.permissions === 'auto' ? 'auto' : 'ask', review: false, reviewModel: '', reviewProvider: '',
+    turns: 0, state: 'idle', seq: 0, events: [],
+    title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
+    createdAt: now, updatedAt: now,
+    bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
+    bionicModel: mode === 'create-in' && typeof msg.model === 'string' ? msg.model.trim() : '',
+    bionicEffort: mode === 'create-in' && typeof msg.effort === 'string' ? msg.effort.trim() : '',
+  };
+  sessions.set(id, s);
+  pushEvent(s, { kind: 'status', text: mode === 'attach' ? 'Attached to a Bionic chat' : 'New Bionic chat' });
+  c.subs.add(id);
+  startProcess(s, h, null); // started now: the history (or the new chat) comes from the driver
+  broadcastSessions();
+  return s;
+}
+
+// Harnesses without native image input get the photos as files, referenced by path in the prompt.
+function saveUploads(s, images) {
+  const dir = path.join(os.tmpdir(), 'harness-remote-uploads', s.id);
+  fs.mkdirSync(dir, { recursive: true });
+  return images.map((img, i) => {
+    const ext = img.mimeType === 'image/png' ? 'png' : img.mimeType === 'image/webp' ? 'webp' : 'jpg';
+    const file = path.join(dir, `${Date.now()}-${i + 1}.${ext}`);
+    fs.writeFileSync(file, Buffer.from(img.data, 'base64'));
+    return file;
+  });
+}
+
+function sendToSession(s, text, images = [], thumbs = [], interrupt = false) {
+  const h = harnessList().find((x) => x.id === s.harness);
+  if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
+  const running = procs.get(s.id);
+  const typed = text;
+  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...extra });
+  if (h.mode === 'rpc') {
+    const p = running || startProcess(s, h, null);
+    if (!p) return;
+    const busy = s.state === 'running' || s.state === 'waiting';
+    const message = text || (images.length ? 'See the attached image.' : '');
+    const imgs = images.length ? { images: images.map((i) => ({ type: 'image', data: i.data, mimeType: i.mimeType })) } : {};
+    if (interrupt && busy && running) {
+      // Stop the current step now (open questions are cancelled so the guard returns) and send right after.
+      pushEvent(s, userEvent({ interrupt: true }));
+      for (const askId of (p.asks ? [...p.asks.keys()] : [])) rpcWrite(p, { type: 'extension_ui_response', id: askId, cancelled: true });
+      if (p.asks) p.asks.clear();
+      p.afterAbort = { message, ...imgs };
+      rpcWrite(p, { type: 'abort' });
+      s.turns++;
+      return;
+    }
+    pushEvent(s, userEvent(busy ? { steer: true } : {}));
+    rpcWrite(p, busy ? { type: 'prompt', message, streamingBehavior: 'steer', ...imgs } : { type: 'prompt', message, ...imgs });
+    if (!busy) setState(s, 'running');
+    s.turns++;
+    return;
+  }
+  if (images.length) {
+    const files = saveUploads(s, images);
+    text = `${text}${text ? '\n\n' : ''}${files.map((f) => `Attached image: ${f}`).join('\n')}`;
+  }
+  if (h.mode === 'interactive') {
+    pushEvent(s, userEvent(interrupt && running ? { interrupt: true } : {}));
+    let p = running;
+    if (!p) p = startProcess(s, h, null);
+    if (!p) return;
+    if (interrupt && running && h.pty) p.child.stdin.write('\u0003');
+    p.child.stdin.write(text + (h.pty ? '\r' : '\n'));
+    s.turns++;
+    return;
+  }
+  if (running && interrupt) {
+    pushEvent(s, userEvent({ interrupt: true }));
+    running.restartWith = text;
+    running.stopped = true;
+    try {
+      if (IS_WIN) spawn('taskkill', ['/pid', String(running.child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => running.child.kill());
+      else process.kill(-running.child.pid, 'SIGINT');
+    } catch { try { running.child.kill(); } catch {} }
+    return;
+  }
+  if (running) {
+    if (running.child.stdin) {
+      pushEvent(s, userEvent({ stdin: true }));
+      running.child.stdin.write(text + '\n');
+      return;
+    }
+    // One process per message: hold it and start it when this turn ends, like Claude Code's queue.
+    if (!s.queue) s.queue = [];
+    s.queue.push(text);
+    pushEvent(s, userEvent({ queued: true }));
+    return;
+  }
+  pushEvent(s, userEvent({}));
+  if (startProcess(s, h, text)) s.turns++;
+}
+
+function controlPath(s) {
+  return path.join(path.dirname(configPath), `control-${s.id}.json`);
+}
+
+// The pi extension re-reads this before every review, so toggling the reviewer applies immediately.
+function writeControl(s) {
+  const provider = s.reviewProvider || s.provider;
+  const base = provider === OLLAMA ? config.ollama : config.lmstudio;
+  const data = { review: !!s.review, url: `${base}/v1`, model: s.reviewModel || s.model, key: provider === OLLAMA ? 'ollama' : 'lm-studio' };
+  try { saveJson(controlPath(s), data, 0o600); } catch (e) { console.error('control file:', e.message); }
+}
+
+function setReview(s, enabled, model, provider) {
+  s.review = !!enabled;
+  if (model !== undefined) {
+    s.reviewModel = model ? String(model) : '';
+    s.reviewProvider = model ? String(provider || s.provider || '') : '';
+  }
+  writeControl(s);
+  pushEvent(s, { kind: 'status', text: s.review ? `Reviewer on (${s.reviewModel || s.model || 'session model'})` : 'Reviewer off' });
+  broadcastSessions();
+}
+
+function quietKill(p) {
+  p.quiet = true;
+  p.stopped = true;
+  try {
+    if (IS_WIN) spawn('taskkill', ['/pid', String(p.child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => p.child.kill());
+    else process.kill(-p.child.pid, 'SIGTERM');
+  } catch { try { p.child.kill(); } catch {} }
+}
+
+function setModel(s, model, provider) {
+  const h = harnessList().find((x) => x.id === s.harness);
+  if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
+  if (Array.isArray(h.apiModels) && h.apiModels.length) {
+    // Cloud API harness (vibe): switch in place, like /model on the PC. No restart, no provider; the
+    // conversation stays in the process and the new model answers from the next turn.
+    const want = String(model ?? '').trim();
+    if (!h.apiModels.includes(want)) throw new Error(`${h.name || h.id} can't use "${want}". Pick one of: ${h.apiModels.join(', ')}`);
+    s.model = want;
+    const p = procs.get(s.id);
+    if (p && p.rpc) rpcWrite(p, { type: 'set_model', model: want }); // not running: applied on the next spawn
+    pushEvent(s, { kind: 'status', text: `Model: ${want}` });
+    broadcastSessions();
+    return;
+  }
+  const providers = providersOf(h);
+  if (!model) throw new Error('Pick a model');
+  s.model = String(model);
+  s.provider = providers.includes(provider) ? provider : s.provider || providers[0] || '';
+  const via = s.provider === LMSTUDIO ? ' (LM Studio)' : s.provider === OLLAMA ? ' (Ollama)' : '';
+  // A running pi only knows the models it loaded at startup, so restart it; the session id keeps the history.
+  const p = procs.get(s.id);
+  if (p && h.mode === 'rpc') {
+    if (s.state === 'running' || s.state === 'waiting') p.restartWhenIdle = true;
+    else quietKill(p);
+  }
+  pushEvent(s, { kind: 'status', text: `Model: ${s.model}${via}` });
+  writeControl(s);
+  broadcastSessions();
+}
+
+function setEffort(s, level) {
+  const h = harnessList().find((x) => x.id === s.harness);
+  if (!h || !h.effort) throw new Error('This harness has no effort setting');
+  if (!EFFORTS.includes(level)) throw new Error(`Unknown effort level: ${level}`);
+  s.thinking = level;
+  const p = procs.get(s.id);
+  if (p && p.rpc) rpcWrite(p, { type: 'set_thinking_level', level });
+  pushEvent(s, { kind: 'status', text: `Effort: ${level}` });
+  broadcastSessions();
+}
+
+function writeRaw(s, data) {
+  const p = procs.get(s.id);
+  if (!p || !p.child.stdin) throw new Error('Nothing is waiting for input');
+  p.child.stdin.write(data);
+}
+
+function stopSession(s, signal = 'SIGINT') {
+  if (s.queue && s.queue.length) {
+    pushEvent(s, { kind: 'status', text: `Cleared ${s.queue.length} queued message${s.queue.length === 1 ? '' : 's'}` });
+    s.queue = [];
+  }
+  const p = procs.get(s.id);
+  if (!p) return;
+  if (p.rpc && signal === 'SIGINT') {
+    // An open approval card holds the agent until it is answered, so cancel it or the abort never lands.
+    for (const askId of (p.asks ? [...p.asks.keys()] : [])) {
+      rpcWrite(p, { type: 'extension_ui_response', id: askId, cancelled: true });
+      pushEvent(s, { kind: 'answer', askId, text: 'Cancelled' });
+    }
+    if (p.asks) p.asks.clear();
+    rpcWrite(p, { type: 'abort' });
+    return;
+  }
+  p.stopped = true;
+  const kill = (sig) => {
+    if (IS_WIN) {
+      spawn('taskkill', ['/pid', String(p.child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => p.child.kill());
+      return;
+    }
+    try { process.kill(-p.child.pid, sig); } catch { try { p.child.kill(sig); } catch {} }
+  };
+  kill(signal);
+  setTimeout(() => { if (procs.get(s.id) === p) kill('SIGTERM'); }, 3000);
+  setTimeout(() => { if (procs.get(s.id) === p) kill('SIGKILL'); }, 6000);
+}
+
+function deleteSession(s) {
+  stopSession(s, 'SIGTERM');
+  try { fs.unlinkSync(controlPath(s)); } catch {}
+  removeTranscript(s);
+  sessions.delete(s.id);
+  broadcastSessions();
+  scheduleSave();
+}
+
+// ---------------------------------------------------------------- transcripts
+
+// A readable copy of every chat, kept next to the config so it can be opened on the computer.
+const transcriptDirty = new Set();
+let transcriptTimer = null;
+
+function markTranscript(s) {
+  if (!transcriptsDir) return;
+  transcriptDirty.add(s.id);
+  if (!transcriptTimer) transcriptTimer = setTimeout(flushTranscripts, 2000);
+}
+
+function transcriptName(s) {
+  const slug = s.title.replace(/[<>:"/\\|?*\x00-\x1f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60).replace(/[. ]+$/, '') || 'session';
+  return `${slug} (${s.id}).md`;
+}
+
+function removeTranscript(s) {
+  transcriptDirty.delete(s.id);
+  if (!transcriptsDir) return;
+  for (const name of [s.transcriptFile, transcriptName(s)]) if (name) try { fs.unlinkSync(path.join(transcriptsDir, name)); } catch {}
+}
+
+function flushTranscripts() {
+  transcriptTimer = null;
+  const ids = [...transcriptDirty];
+  transcriptDirty.clear();
+  try { fs.mkdirSync(transcriptsDir, { recursive: true, mode: 0o700 }); } catch (e) { console.error(`Transcripts: ${e.message}`); return; }
+  for (const id of ids) {
+    const s = sessions.get(id);
+    if (!s) continue;
+    const name = transcriptName(s);
+    try {
+      const file = path.join(transcriptsDir, name);
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, transcriptMarkdown(s), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+      if (s.transcriptFile && s.transcriptFile !== name) try { fs.unlinkSync(path.join(transcriptsDir, s.transcriptFile)); } catch {}
+      s.transcriptFile = name;
+    } catch (e) {
+      console.error(`Transcript for "${s.title}": ${e.message}`);
+    }
+  }
+}
+
+function fenced(text, lang = '') {
+  const longest = Math.max(2, ...(String(text).match(/`+/g) || []).map((m) => m.length));
+  const fence = '`'.repeat(longest + 1);
+  return `${fence}${lang}\n${text}\n${fence}`;
+}
+
+function clip(text, maxLines) {
+  const lines = String(text).replace(/\n+$/, '').split('\n');
+  return lines.length > maxLines ? `${lines.slice(0, maxLines).join('\n')}\n… (${lines.length - maxLines} more lines)` : lines.join('\n');
+}
+
+function transcriptMarkdown(s) {
+  const h = harnessList().find((x) => x.id === s.harness);
+  const when = (ts) => new Date(ts).toLocaleString();
+  const out = [
+    `# ${s.title}`, '',
+    `- **Harness:** ${h?.name || s.harness}${s.model ? ` · ${s.model}` : ''}`,
+    `- **Folder:** \`${s.cwd}\``,
+    `- **Started:** ${when(s.createdAt)} · **Last activity:** ${when(s.updatedAt)}`,
+    `- **Continue here:** ${tls ? 'https' : 'http'}://localhost:${port}/#s=${s.id} (while the bridge is running)`,
+    '',
+  ];
+  const tools = new Map();
+  let buf = '';
+  let kind = '';
+  const flush = () => {
+    if (!buf.trim()) { buf = ''; kind = ''; return; }
+    if (kind === 'text') out.push(buf.trim(), '');
+    else if (kind === 'think') out.push('<details><summary>Thinking</summary>', '', buf.trim(), '', '</details>', '');
+    else out.push(fenced(clip(stripAnsi(buf), 60)), '');
+    buf = '';
+    kind = '';
+  };
+  const toolBlock = (t) => {
+    const head = `⏺ ${t.name.charAt(0).toUpperCase()}${t.name.slice(1)}(${t.summary.split('\n')[0].slice(0, 300)})`;
+    const res = t.result == null ? '⎿ (no result yet)' : `⎿ ${clip(t.result || '(no output)', 12).replace(/\n/g, '\n  ')}`;
+    return fenced(`${head}\n${res}${t.isError ? '  [error]' : ''}`);
+  };
+  for (const e of s.events) {
+    if (['text', 'think', 'out', 'err'].includes(e.kind)) {
+      if (buf && kind !== e.kind) flush();
+      kind = e.kind;
+      buf += e.text || '';
+      continue;
+    }
+    flush();
+    if (e.kind === 'user') {
+      const note = e.interrupt ? ' (sent with ⚡, interrupting the agent)' : e.steer ? ' (steering)' : e.queued ? ' (queued)' : '';
+      out.push('---', '', `**You** · ${when(e.ts)}${note}`, '', ...String(e.text || '').split('\n').map((l) => `> ${l}`), '');
+      if (e.thumbs?.length) out.push(`_${e.thumbs.length} photo${e.thumbs.length > 1 ? 's' : ''} attached_`, '');
+    } else if (e.kind === 'tool') {
+      const t = tools.get(e.toolId);
+      if (t) { if (e.text) t.summary = e.text; } else {
+        const nt = { name: e.tool || 'tool', summary: e.text || '', result: null, at: out.length };
+        tools.set(e.toolId, nt);
+        out.push(null, '');
+      }
+    } else if (e.kind === 'toolres') {
+      const t = tools.get(e.toolId);
+      if (t) { t.result = e.text || ''; t.isError = e.isError; } else out.push(toolBlock({ name: e.tool || 'tool', summary: '', result: e.text || '', isError: e.isError }), '');
+    } else if (e.kind === 'review') {
+      out.push(`_Reviewer ${e.verdict === 'ok' ? '✓' : e.verdict === 'concern' ? '⚠' : '–'} ${e.text}_`, '');
+    } else if (e.kind === 'ask') {
+      out.push(`> **Asked:** ${String(e.text || '').split('\n')[0]}`, '');
+    } else if (e.kind === 'answer') {
+      out.push(`> **Answer:** ${e.text}`, '');
+    } else if (e.kind === 'exit') {
+      if (e.code) out.push(`_${e.code === -1 ? e.text : `Exited with code ${e.code}`}_`, '');
+    } else if (e.text) {
+      out.push(`_${e.text.trim()}_`, '');
+    }
+  }
+  flush();
+  for (const t of tools.values()) out[t.at] = toolBlock(t);
+  return out.join('\n');
+}
+
+// ---------------------------------------------------------------- websocket (RFC 6455, server side)
+
+class WsConn {
+  constructor(socket) {
+    this.socket = socket;
+    this.buf = Buffer.alloc(0);
+    this.fragments = [];
+    this.closed = false;
+    this.subs = new Set();
+    this.onmessage = () => {};
+    this.onclose = () => {};
+    socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30000);
+    socket.on('data', (d) => this.#receive(d));
+    socket.on('close', () => this.#closed());
+    socket.on('error', () => this.#closed());
+    this.alive = true;
+    this.pinger = setInterval(() => {
+      if (!this.alive) return this.socket.destroy();
+      this.alive = false;
+      this.#frame(0x9, Buffer.alloc(0));
+    }, 25000);
+  }
+
+  send(obj) {
+    if (!this.closed) this.#frame(0x1, Buffer.from(JSON.stringify(obj)));
+  }
+
+  close(code = 1000) {
+    if (this.closed) return;
+    const b = Buffer.alloc(2);
+    b.writeUInt16BE(code);
+    this.#frame(0x8, b);
+    this.socket.end();
+  }
+
+  #frame(opcode, payload) {
+    const len = payload.length;
+    let head;
+    if (len < 126) head = Buffer.from([0x80 | opcode, len]);
+    else if (len < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | opcode; head[1] = 126; head.writeUInt16BE(len, 2); }
+    else { head = Buffer.alloc(10); head[0] = 0x80 | opcode; head[1] = 127; head.writeBigUInt64BE(BigInt(len), 2); }
+    try { this.socket.write(Buffer.concat([head, payload])); } catch {}
+  }
+
+  #receive(data) {
+    this.alive = true;
+    this.buf = this.buf.length ? Buffer.concat([this.buf, data]) : data;
+    while (this.buf.length >= 2) {
+      const b0 = this.buf[0], b1 = this.buf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) { if (this.buf.length < 4) return; len = this.buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) {
+        if (this.buf.length < 10) return;
+        const big = this.buf.readBigUInt64BE(2);
+        if (big > BigInt(MAX_MESSAGE)) return this.close(1009);
+        len = Number(big); off = 10;
+      }
+      if (!masked) return this.close(1002);
+      if (len > MAX_MESSAGE) return this.close(1009);
+      if (this.buf.length < off + 4 + len) return;
+      const mask = this.buf.subarray(off, off + 4);
+      const payload = Buffer.from(this.buf.subarray(off + 4, off + 4 + len));
+      for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+      this.buf = this.buf.subarray(off + 4 + len);
+
+      if (opcode === 0x8) return this.close();
+      if (opcode === 0x9) { this.#frame(0xa, payload); continue; }
+      if (opcode === 0xa) continue;
+      if (opcode === 0x1 || opcode === 0x2 || opcode === 0x0) {
+        this.fragments.push(payload);
+        if (this.fragments.reduce((n, f) => n + f.length, 0) > MAX_MESSAGE) return this.close(1009);
+        if (!fin) continue;
+        const msg = Buffer.concat(this.fragments).toString('utf8');
+        this.fragments = [];
+        this.onmessage(msg);
+        continue;
+      }
+      return this.close(1002);
+    }
+  }
+
+  #closed() {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.pinger);
+    this.onclose();
+  }
+}
+
+// ---------------------------------------------------------------- clients and protocol
+
+const clients = new Set();
+
+function broadcastEvent(s, ev) {
+  for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event', id: s.id, ev });
+}
+
+function broadcastActivity(s) {
+  const a = s.activity;
+  for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'activity', id: s.id, activity: a || null });
+}
+
+function broadcastProgress(s, toolId, text) {
+  for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'progress', id: s.id, toolId, text });
+}
+
+let sessionsTimer = null;
+function broadcastSessions() {
+  if (sessionsTimer) return;
+  sessionsTimer = setTimeout(() => {
+    sessionsTimer = null;
+    const list = sortedSummaries();
+    for (const c of clients) c.send({ t: 'sessions', sessions: list });
+  }, 50);
+}
+
+function sortedSummaries() {
+  return [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).map(summary);
+}
+
+function hello() {
+  return {
+    t: 'hello', protocol: PROTOCOL, version: VERSION, host: os.hostname(), platform: process.platform, now: Date.now(),
+    roots: realRoots(), harnesses: harnessList().map(publicHarness), sessions: sortedSummaries(),
+  };
+}
+
+async function handle(c, raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return c.send({ t: 'error', error: 'Bad JSON' }); }
+  const reply = (obj) => c.send({ ...obj, rid: msg.rid });
+  const need = (id) => {
+    const s = sessions.get(id);
+    if (!s) throw new Error('No such session');
+    return s;
+  };
+  try {
+    switch (msg.t) {
+      case 'hello': return reply(hello());
+      case 'list': return reply({ t: 'sessions', sessions: sortedSummaries() });
+      case 'models': return reply({ t: 'models', ...(await listModels()) });
+      case 'lms-start': {
+        const output = await startLmStudio();
+        return reply({ t: 'models', output, ...(await listModels()) });
+      }
+      case 'bionic-start': return reply({ t: 'ok', output: await startBionic() });
+      case 'bionic-list': {
+        const r = await bionicOneShot(['--list']);
+        if (!r.ok) throw new Error(r.error);
+        if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
+        return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels });
+      }
+      case 'bionic-open': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
+      case 'bionic-create': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'create-in')) });
+      case 'bionic-new-project': {
+        const name = String(msg.name ?? '').trim();
+        if (!name) throw new Error('The project needs a name');
+        if (/[\x00-\x1f]/.test(name) || String(msg.folder ?? '').includes('\0')) throw new Error('The project name or folder contains control characters');
+        if (name.length > 80) throw new Error('The project name is too long (80 characters max)');
+        const want = String(msg.folder ?? '').trim().replace(/^"(.*)"$/, '$1');
+        if (!want) throw new Error('Pick a working folder for the project');
+        const folder = path.resolve(want);
+        if (!safeIsDir(folder)) throw new Error(`There is no folder ${folder} on this computer`);
+        const dir = insideRoots(folder);
+        if (!dir) throw new Error(`${folder} is outside the folders this bridge allows ("roots" in ${configPath})`);
+        bionicHarness();
+        const r = await bionicOneShot(['--create-project', name, dir]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'bionic-project', project: r.project });
+      }
+      case 'bionic-rename': {
+        const t = bionicTarget(msg, need);
+        const name = String(msg.name ?? '').trim();
+        if (!name) throw new Error('The chat needs a name');
+        if (/\x00-\x1f/.test(name) || name.length > 120) throw new Error('The name is invalid or too long (120 characters max)');
+        const r = await bionicOneShot(['--rename', t.project, t.sessionId, name]);
+        if (!r.ok) throw new Error(r.error);
+        if (t.s) {
+          t.s.title = name;
+          t.s.bionicSession = t.sessionId;
+          pushEvent(t.s, { kind: 'status', text: `Renamed to "${name}" in Bionic` });
+          broadcastSessions();
+          return reply({ t: 'ok', session: summary(t.s) });
+        }
+        return reply({ t: 'ok' });
+      }
+      case 'bionic-move': {
+        const t = bionicTarget(msg, need);
+        // Open-session callers pass the destination as `project` (legacy); hub callers pass `toProject`
+        // because `project` names the chat's current project there.
+        const dest = t.s ? String(msg.project ?? '').trim() : String(msg.toProject ?? '').trim();
+        if (!dest) throw new Error('Pick a destination project');
+        if (dest === t.project) throw new Error('That chat is already in that project');
+        const r = await bionicOneShot(['--move', t.project, t.sessionId, dest]);
+        if (!r.ok) throw new Error(r.error);
+        // Bionic re-IDs the chat on a cross-project move; the old id is dead. Re-adopt the new one
+        // everywhere, then restart the attached driver (it still holds the old id in memory).
+        const newId = (r.session && r.session.id) || t.sessionId;
+        // Every bridge session on the old chat moves with it: the one this came from (msg.id) and any opened
+        // from the hub or created on the phone (matched through resolveBionicSession). A session left on the
+        // old id would watch a dead chat, and its restarted driver would make a new empty chat in the old project.
+        const onChat = [...sessions.values()].filter((x) => {
+          if (x.harness !== 'bionic') return false;
+          const b = resolveBionicSession(x);
+          return !!b && b.project === t.project && b.sessionId === t.sessionId;
+        });
+        if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
+        const bh = harnessList().find((x) => x.id === 'bionic');
+        for (const x of onChat) {
+          x.bionicProject = dest;
+          x.bionicSession = newId;
+          x.bionicMode = 'attach'; // respawn attaches to the chat by id instead of creating
+          x.bionicReplayed = true; // the transcript already has the history; do not replay it again
+          setBionicSessionInMap(x.id, dest, newId);
+          const p = procs.get(x.id);
+          if (p) { quietKill(p); startProcess(x, bh, null); } // the live driver still holds the old id
+          pushEvent(x, { kind: 'status', text: 'Moved to another Bionic project' });
+        }
+        if (onChat.length) broadcastSessions();
+        if (t.s) return reply({ t: 'ok', session: summary(t.s), bionicSession: newId });
+        return reply({ t: 'ok', bionicSession: newId });
+      }
+      case 'bionic-side-chat': {
+        const t = bionicTarget(msg, need);
+        const entry = String(msg.entry ?? '').trim();
+        const r = await bionicOneShot(['--side-chat', t.project, t.sessionId, ...(entry ? [entry] : [])]);
+        if (!r.ok) throw new Error(r.error);
+        const side = r.sideChat;
+        if (!side || !side.id) throw new Error('Bionic did not create the side chat');
+        // Adopt the new Bionic chat as its own bridge session (attach mode), then the normal screen takes over.
+        const ns = createBionicSession(c, { project: t.project, session: side.id, title: 'Side chat' }, 'attach');
+        return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'bionic-set-model': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const model = String(msg.model ?? '').trim();
+        if (!model) throw new Error('Pick a model');
+        if (/[\x00-\x1f]/.test(model) || model.length > 200) throw new Error('The model id is invalid or too long');
+        const effort = typeof msg.effort === 'string' ? msg.effort.trim() : '';
+        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's model in place, so a new chat is starting with ${model}` });
+        const ns = createBionicSession(c, { project: s.bionicProject, model, ...(effort ? { effort } : {}) }, 'create-in');
+        return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'bionic-set-effort': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const level = String(msg.level ?? '').trim();
+        if (!level) throw new Error('Pick an effort level');
+        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's effort in place, so a new chat is starting with ${level} effort` });
+        const ns = createBionicSession(c, { project: s.bionicProject, effort: level }, 'create-in');
+        return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
+      case 'create': {
+        const s = createSession(msg);
+        c.subs.add(s.id);
+        return reply({ t: 'created', session: summary(s) });
+      }
+      case 'subscribe': {
+        const s = need(msg.id);
+        c.subs.add(s.id);
+        const after = Number(msg.after) || 0;
+        return reply({ t: 'history', id: s.id, session: summary(s), events: s.events.filter((e) => e.seq > after), activity: s.activity || null });
+      }
+      case 'unsubscribe': c.subs.delete(msg.id); return reply({ t: 'ok' });
+      case 'send': {
+        const text = String(msg.text ?? '');
+        const images = (Array.isArray(msg.images) ? msg.images : []).slice(0, MAX_IMAGES)
+          .filter((i) => i && typeof i.data === 'string' && /^image\/(jpeg|png|webp)$/.test(i.mimeType));
+        const thumbs = (Array.isArray(msg.thumbs) ? msg.thumbs : []).slice(0, MAX_IMAGES).filter((t) => typeof t === 'string' && t.length < 40000);
+        if (!text.trim() && !images.length) throw new Error('Empty message');
+        if (Buffer.byteLength(text) > MAX_PROMPT) throw new Error('Message is too long (100 KB max)');
+        const s = need(msg.id);
+        const cid = typeof msg.cid === 'string' ? msg.cid.slice(0, 64) : '';
+        // A phone that lost the connection mid-send retries with the same cid; don't run the message twice.
+        if (cid && s.recentCids?.includes(cid)) return reply({ t: 'ok', duplicate: true });
+        sendToSession(s, text, images, thumbs, msg.interrupt === true);
+        if (cid) s.recentCids = [...(s.recentCids || []).slice(-49), cid];
+        return reply({ t: 'ok' });
+      }
+      case 'set-model': setModel(need(msg.id), msg.model, msg.provider); return reply({ t: 'ok' });
+      case 'set-review': setReview(need(msg.id), msg.enabled !== false, msg.model, msg.provider); return reply({ t: 'ok' });
+      case 'set-effort': setEffort(need(msg.id), String(msg.level)); return reply({ t: 'ok' });
+      case 'stdin': writeRaw(need(msg.id), String(msg.data ?? '')); return reply({ t: 'ok' });
+      case 'answer': answerAsk(need(msg.id), String(msg.askId), msg); return reply({ t: 'ok' });
+      case 'stop': stopSession(need(msg.id), msg.signal === 'SIGTERM' ? 'SIGTERM' : 'SIGINT'); return reply({ t: 'ok' });
+      case 'restart': {
+        const s = need(msg.id);
+        const h = harnessList().find((x) => x.id === s.harness);
+        if (!h || h.mode !== 'interactive') throw new Error('Only interactive sessions can be restarted');
+        if (!procs.get(s.id)) startProcess(s, h, null);
+        return reply({ t: 'ok' });
+      }
+      case 'rename': { const s = need(msg.id); s.title = String(msg.title || s.title).slice(0, 120); broadcastSessions(); scheduleSave(); markTranscript(s); return reply({ t: 'ok' }); }
+      case 'delete': deleteSession(need(msg.id)); return reply({ t: 'ok' });
+      case 'ping': return reply({ t: 'pong' });
+      default: throw new Error(`Unknown message type: ${msg.t}`);
+    }
+  } catch (e) {
+    reply({ t: 'error', error: String(e.message || e) });
+  }
+}
+
+// ---------------------------------------------------------------- pairing
+
+const pairing = {
+  code: String(crypto.randomInt(0, 1000000)).padStart(6, '0'),
+  expires: Date.now() + 10 * 60 * 1000,
+  failures: 0,
+};
+
+function tokenOk(given) {
+  if (typeof given !== 'string') return false;
+  const a = crypto.createHash('sha256').update(given).digest();
+  const b = crypto.createHash('sha256').update(config.token).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function readBody(req, limit = 4096) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (d) => { size += d.length; if (size > limit) { reject(new Error('too large')); req.destroy(); } else chunks.push(d); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function json(res, status, obj) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+// ---------------------------------------------------------------- http server
+
+// Every HTTP request goes through here: an unexpected exception answers 500 instead of becoming an
+// unhandled rejection, which would take the whole bridge (and every running session) down.
+async function onRequest(req, res) {
+  try {
+    await routeRequest(req, res);
+  } catch (e) {
+    let where = '';
+    try { where = new URL(req.url, 'http://x').pathname; } catch {} // never log the query (it can hold a token)
+    console.error(`HTTP ${req.method} ${where || '(bad URL)'} failed: ${(e && e.stack) || e}`);
+    try {
+      if (!res.headersSent) json(res, 500, { error: `The bridge hit an unexpected error: ${(e && e.message) || e}` });
+      else res.destroy();
+    } catch {}
+  }
+}
+
+// GET /file serves only Bionic's projects store (it holds each project's workspace, the folder Bionic's
+// agent works in) and the folders of sessions open on this bridge; never the bridge's own config folder.
+// Not the bridge roots: those default to the whole computer, which would expose ~/.ssh and API keys.
+const isUnder = (child, dir) => samePath(child).startsWith(samePath(dir.endsWith(path.sep) ? dir : dir + path.sep));
+
+function fileScopeDirs() {
+  const dirs = [];
+  const add = (p) => { try { const r = realpath(p); if (safeIsDir(r)) dirs.push(r); } catch {} };
+  add(BIONIC_PROJECTS_DIR);
+  // Each project's workspace by its real path too, in case it is a link to a folder elsewhere.
+  try { for (const id of fs.readdirSync(BIONIC_PROJECTS_DIR)) add(path.join(BIONIC_PROJECTS_DIR, id, 'workspace')); } catch {}
+  let home = '';
+  try { home = realpath(os.homedir()); } catch {}
+  for (const s of sessions.values()) {
+    let r;
+    try { r = realpath(s.cwd); } catch { continue; }
+    // A session in a drive root or the user folder (a Bionic chat whose project folder is missing falls
+    // back to home) must not open the whole drive or ~/.ssh.
+    if (samePath(r) === samePath(path.parse(r).root)) continue;
+    if (home && (samePath(r) === samePath(home) || isUnder(home, r))) continue;
+    if (safeIsDir(r)) dirs.push(r);
+  }
+  return dirs;
+}
+
+async function routeRequest(req, res) {
+  const url = new URL(req.url, 'http://x');
+  if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'no-referrer',
+      'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    });
+    return res.end(WEB_PAGE);
+  }
+  if (req.method === 'GET' && url.pathname === '/local-token') {
+    // Lets the page open without a token when it is loaded on this computer itself. The Host check stops
+    // DNS-rebinding pages, and other sites can't read the reply because it carries no CORS headers.
+    const fromHere = /^(127\.|::1$|::ffff:127\.)/.test(req.socket.remoteAddress || '');
+    const hostName = (req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '').toLowerCase();
+    const site = req.headers['sec-fetch-site'];
+    if (fromHere && ['localhost', '127.0.0.1', '::1'].includes(hostName) && (!site || site === 'same-origin')) {
+      return json(res, 200, { token: config.token });
+    }
+    return json(res, 403, { error: 'Only available on the computer running the bridge' });
+  }
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return json(res, 200, { ok: true, name: 'harness-bridge', version: VERSION, protocol: PROTOCOL, host: os.hostname() });
+  }
+  if (req.method === 'POST' && url.pathname === '/pair') {
+    let body = {};
+    try { body = JSON.parse(await readBody(req)); } catch {}
+    if (pairing.failures >= 10 || Date.now() > pairing.expires) {
+      return json(res, 410, { error: 'Pairing code expired. Restart the bridge to get a new one.' });
+    }
+    const given = String(body.code || '').replace(/\D/g, '');
+    if (given.length === 6 && crypto.timingSafeEqual(Buffer.from(given), Buffer.from(pairing.code))) {
+      pairing.expires = 0;
+      console.log(`Paired a device (${body.device || 'unknown'}) from ${req.socket.remoteAddress}`);
+      return json(res, 200, { token: config.token, host: os.hostname() });
+    }
+    pairing.failures++;
+    await new Promise((r) => setTimeout(r, 750));
+    return json(res, 401, { error: 'Wrong pairing code' });
+  }
+  if (req.method === 'GET' && url.pathname === '/file') {
+    // Streams a single file from the computer to the phone. Token-checked (Bearer or ?token=) and
+    // limited to fileScopeDirs(): Bionic project files and the folders of open sessions, never the
+    // bridge config folder. The path is checked after realpath, so ".." and symlinks can't escape.
+    const token = (req.headers.authorization || '').startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
+    if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
+    const want = String(url.searchParams.get('path') || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
+    if (!want) return json(res, 400, { error: 'Missing ?path=' });
+    const resolved = path.resolve(want);
+    let real = null;
+    try { real = realpath(resolved); } catch {}
+    const target = real || resolved; // a missing file is judged by where it would be (404 inside the scope, 403 outside)
+    let cfgDir = path.dirname(configPath);
+    try { cfgDir = realpath(cfgDir); } catch {}
+    if (isUnder(target, cfgDir) || isUnder(resolved, path.dirname(configPath)) || !fileScopeDirs().some((d) => isUnder(target, d))) {
+      return json(res, 403, { error: 'Only files in Bionic projects or in the folder of a session open on this bridge can be downloaded' });
+    }
+    if (!real) return json(res, 404, { error: 'No such file' });
+    let st;
+    try { st = fs.statSync(real); } catch { return json(res, 404, { error: 'No such file' }); }
+    if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
+    if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
+    const ext = path.extname(real).toLowerCase();
+    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip' };
+    // Header values must be Latin-1 (Node throws ERR_INVALID_CHAR otherwise), so filename= is plain ASCII
+    // and filename* (RFC 6266 / 5987) carries the real UTF-8 name for clients that read it.
+    const name = path.basename(real);
+    const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_').trim() || 'download';
+    const utf8Name = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+    res.writeHead(200, {
+      'content-type': MIME[ext] || 'application/octet-stream',
+      'content-length': st.size,
+      'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`,
+      'cache-control': 'no-store',
+    });
+    const stream = fs.createReadStream(real);
+    stream.on('error', () => { try { res.destroy(); } catch {} });
+    return stream.pipe(res);
+  }
+  json(res, 404, { error: 'Not found' });
+}
+
+function onUpgrade(req, socket) {
+  const url = new URL(req.url, 'http://x');
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : url.searchParams.get('token');
+  const key = req.headers['sec-websocket-key'];
+  if (url.pathname !== '/ws' || !key || (req.headers.upgrade || '').toLowerCase() !== 'websocket') {
+    socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+    return;
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    let same = false;
+    try { same = new URL(origin).host === req.headers.host; } catch {}
+    if (!same) {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+      return;
+    }
+  }
+  if (!tokenOk(token)) {
+    socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    return;
+  }
+  const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const c = new WsConn(socket);
+  clients.add(c);
+  c.onmessage = (m) => { handle(c, m); };
+  c.onclose = () => clients.delete(c);
+  c.send(hello());
+}
+
+const tls = config.tls && config.tls.cert && config.tls.key
+  ? { cert: fs.readFileSync(config.tls.cert), key: fs.readFileSync(config.tls.key) }
+  : null;
+const server = tls ? https.createServer(tls, onRequest) : http.createServer(onRequest);
+server.on('upgrade', onUpgrade);
+
+server.listen(port, host, () => {
+  const scheme = tls ? 'https' : 'http';
+  const addrs = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const a of list || []) {
+      if (a.internal || a.family !== 'IPv4') continue;
+      addrs.push({ name, address: a.address, tailscale: a.address.startsWith('100.') || /tailscale|utun/i.test(name) });
+    }
+  }
+  const harnesses = harnessList().map(publicHarness);
+  console.log(`\nHarness Bridge ${VERSION} listening on ${scheme}://${host}:${port}`);
+  console.log(`Config: ${configPath}`);
+  console.log(`Folders the phone can pick: ${config.roots === 'all' ? `anywhere (${realRoots().join(' ')})` : realRoots().join(', ')}`);
+  console.log('Harnesses:');
+  for (const h of harnesses) console.log(`  ${h.available ? '✓' : '✗'} ${h.name}${h.available ? '' : `  (${h.reason})`}`);
+  if (!harnesses.some((h) => h.available)) console.log('  None of the harnesses are usable yet. Install one (e.g. `pip install aider-chat` or `npm i -g opencode-ai`) and restart.');
+  if (host === '0.0.0.0' || host === '::') {
+    console.log('\nReachable at:');
+    for (const a of addrs) console.log(`  ${scheme}://${a.address}:${port}  (${a.name}${a.tailscale ? ', Tailscale' : ''})`);
+  }
+  console.log(`\nOn this computer: open ${scheme}://localhost:${port} in a browser to see the same sessions and carry on typing there.`);
+  if (transcriptsDir) console.log(`Chats are also saved as Markdown in ${transcriptsDir}`);
+  console.log(`\nPairing code: ${pairing.code}   (valid 10 minutes, one use)`);
+  console.log('Open Harness Remote on your phone → Add computer → enter the address and this code.\n');
+  if (!tls) console.log('Traffic is not encrypted. Use Tailscale/WireGuard or set "tls" in the config when off your home network.\n');
+  if (IS_WIN) console.log('Windows: if the phone cannot connect, allow Node.js through Windows Defender Firewall for Private networks and make sure your Wi-Fi is set to Private.\n');
+  console.log('Leave this window open while you use the app. Press Ctrl+C to stop.\n');
+  for (const x of sessions.values()) markTranscript(x);
+});
+
+server.on('error', async (e) => {
+  if (e.code === 'EADDRINUSE') {
+    const other = await fetchJson(`http://127.0.0.1:${port}/health`).catch(() => null);
+    if (other && other.name === 'harness-bridge') {
+      console.error(`A Harness Bridge (${other.version}) is already running on port ${port}, so you don't need a second one.`);
+      console.error('Use the window it is running in. For a new pairing code, stop that one with Ctrl+C and start it again.');
+      if (other.version !== VERSION) console.error(`Note: that one is version ${other.version}; this file is ${VERSION}. Restart it to pick up the update.`);
+    } else {
+      console.error(`Port ${port} is already used by another program${port === 8787 ? ' (Cloudflare\'s "wrangler dev" uses 8787 by default)' : ''}.`);
+      console.error(IS_WIN
+        ? `  See which program:  Get-Process -Id (Get-NetTCPConnection -LocalPort ${port} -State Listen).OwningProcess`
+        : `  See which program:  lsof -iTCP:${port} -sTCP:LISTEN`);
+      console.error(`  Or use another port:  node harness-bridge.mjs --port ${port + 1}   and put :${port + 1} after the address on your phone.`);
+      console.error(`  To keep that port, set "port": ${port + 1} in ${configPath}`);
+    }
+  } else if (e.code === 'EACCES') console.error(`Not allowed to listen on port ${port}. Try --port 8787 or higher.`);
+  else console.error(`Server error: ${e.message}`);
+  process.exit(1);
+});
+
+function shutdown() {
+  for (const s of sessions.values()) stopSession(s, 'SIGTERM');
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state: state === 'running' || state === 'waiting' ? 'idle' : state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed }));
+  try { saveJson(sessionsPath, data, 0o600); } catch {}
+  if (transcriptDirty.size) flushTranscripts();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+// ---------------------------------------------------------------- web page
+
+// The same chats in a browser on the computer (or anywhere on your tailnet). Served at /.
+const WEB_PAGE = String.raw`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harness Remote</title>
+<style>
+:root{--bg:#0a0a0a;--surface:#141414;--high:#222;--text:#ece8e4;--gray:#8a8580;--red:#e5383b;--green:#3ddc84;--amber:#f5a524;--mono:ui-monospace,SFMono-Regular,Consolas,"Cascadia Mono",Menlo,monospace}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+button{font:inherit;color:inherit;background:var(--high);border:1px solid #333;border-radius:8px;padding:6px 12px;cursor:pointer}
+button:hover{border-color:#555}
+button.primary{background:var(--red);border-color:var(--red);color:#fff}
+button.ghost{background:none;border-color:transparent;color:var(--gray)}
+button:disabled{opacity:.45;cursor:default}
+input,select,textarea{font:inherit;color:var(--text);background:var(--bg);border:1px solid #333;border-radius:8px;padding:8px 10px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--red)}
+#app{display:flex;height:100%}
+#side{width:300px;flex:none;border-right:1px solid var(--high);display:flex;flex-direction:column;background:var(--surface)}
+#side header{padding:14px 14px 8px;display:flex;align-items:center;gap:8px}
+#side h1{font-size:16px;margin:0;flex:1}
+#conn{font-size:12px;padding:0 14px 10px;color:var(--gray)}
+#list{overflow-y:auto;flex:1;padding:0 8px 8px}
+.srow{padding:10px;border-radius:8px;cursor:pointer;margin-bottom:2px}
+.srow:hover{background:var(--high)}
+.srow.on{background:#2a1416}
+.srow .t{display:flex;align-items:center;gap:8px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srow .m,.srow .p{font-size:12px;color:var(--gray);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--gray)}
+.dot.running{background:var(--amber)}.dot.waiting{background:var(--red)}.dot.idle{background:var(--green)}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#top{padding:12px 18px;border-bottom:1px solid var(--high);display:flex;align-items:center;gap:12px;min-height:58px}
+#top .ti{flex:1;min-width:0}
+#top .ti b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#top .ti span{font-size:12px;color:var(--gray)}
+#log{flex:1;overflow-y:auto;padding:16px 18px 8px}
+#log>*{max-width:900px;margin-left:auto;margin-right:auto}
+.user{display:flex;flex-direction:column;align-items:flex-end;margin:10px auto}
+.user .b{background:#2c1416;border-radius:14px;padding:8px 14px;max-width:80%;white-space:pre-wrap;word-wrap:break-word}
+.user .n{font-size:12px;color:var(--amber);margin-top:3px}
+.user img{width:72px;height:72px;object-fit:cover;border-radius:8px;margin-left:6px}
+.say{margin:10px auto;word-wrap:break-word}
+.say p{margin:0 0 8px}.say h1,.say h2,.say h3{font-size:1.05em;margin:10px 0 6px}
+.say pre,.out{background:#161616;border-radius:6px;padding:10px;overflow-x:auto;font:12.5px/1.4 var(--mono);white-space:pre}
+.out.err{color:#ff9a9a}
+code{font-family:var(--mono);background:#222;padding:1px 4px;border-radius:4px;font-size:.9em}
+pre code{background:none;padding:0}
+details{margin:8px auto}
+summary{cursor:pointer;color:var(--gray);list-style:none}
+summary::-webkit-details-marker{display:none}
+summary::after{content:" ›"}
+details[open]>summary::after{content:" ⌄"}
+.think .body{color:var(--gray);font-style:italic;white-space:pre-wrap;border-left:2px solid #333;padding-left:10px;margin-top:6px}
+.tool{margin:8px auto;font-family:var(--mono);font-size:13px}
+.tool .h{display:flex;gap:8px;align-items:baseline}
+.tool .h i{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none;transform:translateY(-1px)}
+.tool .h i.err{background:var(--red)}.tool .h i.run{background:var(--amber);animation:blink 1s infinite}
+.tool .h b{font-weight:600;white-space:pre-wrap;word-break:break-all}
+.tool .res{margin-left:16px;color:var(--gray);white-space:pre-wrap;word-break:break-all}
+.tool .res.err{color:#ff8080}
+.tool details{margin:0 0 0 16px}
+.rev{margin-left:16px;font-family:system-ui,sans-serif;font-size:13px}
+.rev.ok b{color:var(--green)}.rev.concern b{color:var(--red)}.rev.error b{color:var(--gray)}
+.rev span{color:var(--gray)}
+.note{color:var(--gray);font-size:13px;margin:6px auto}
+.note.bad{color:var(--red)}
+.ask{border:1px solid var(--red);border-radius:10px;padding:12px;margin:10px auto;background:#1a0d0e}
+.ask .q{white-space:pre-wrap;font-family:var(--mono);font-size:13px;margin-bottom:10px}
+.ask .opts{display:flex;flex-wrap:wrap;gap:8px}
+.ask.done{border-color:#333;background:none;padding:6px 12px}
+.ask.done .q{margin:0;color:var(--gray)}
+#act{max-width:900px;margin:0 auto;padding:4px 18px;color:var(--red);font-size:13px;min-height:24px}
+#act .g{color:var(--gray)}
+#compose{border-top:1px solid var(--high);padding:12px 18px;display:flex;gap:8px;align-items:flex-end;background:var(--surface)}
+#compose textarea{flex:1;resize:none;min-height:42px;max-height:220px}
+#empty{margin:auto;color:var(--gray);text-align:center;padding:30px}
+dialog{background:var(--surface);color:var(--text);border:1px solid #333;border-radius:12px;padding:20px;width:min(520px,94vw)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog label{display:block;font-size:12px;color:var(--red);font-weight:700;margin:12px 0 4px;letter-spacing:.04em}
+dialog input[type=text],dialog select{width:100%}
+dialog .chk{display:flex;gap:8px;align-items:center;color:var(--text);font-weight:400;font-size:14px;letter-spacing:0}
+dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.hint{font-size:12px;color:var(--gray)}
+@keyframes blink{50%{opacity:.3}}
+@media (max-width:700px){#side{display:none}#app.list #side{display:flex;width:100%}#app.list #main{display:none}#back{display:inline-block!important}}
+</style>
+</head>
+<body>
+<div id="app" class="list">
+  <aside id="side">
+    <header><h1>Harness Remote</h1><button class="primary" id="newBtn">+ New</button></header>
+    <div id="conn">Connecting…</div>
+    <div id="list"></div>
+  </aside>
+  <main id="main">
+    <div id="top"><button class="ghost" id="back" style="display:none">‹</button><div class="ti"><b id="title">No session open</b><span id="sub"></span></div><button id="stopBtn" style="display:none">Stop</button></div>
+    <div id="log"><div id="empty">Pick a session on the left, or start a new one.<br>Sessions you start on your phone show up here too, and stay in sync.</div></div>
+    <div id="act"></div>
+    <div id="compose" style="display:none">
+      <textarea id="input" rows="1" placeholder="Message"></textarea>
+      <button id="nowBtn" title="Stop the current step and send this now" style="display:none">⚡ Send now</button>
+      <button class="primary" id="sendBtn">Send</button>
+    </div>
+  </main>
+</div>
+
+<dialog id="tokenDlg">
+  <h3 style="margin-top:0">Connect to this bridge</h3>
+  <p class="hint">On the computer running the bridge this page connects by itself. From another device, paste the bridge token. It is the <code>"token"</code> value in <code>~/.harness-remote/config.json</code> on that computer (on Windows: <code>C:\Users\&lt;you&gt;\.harness-remote\config.json</code>).</p>
+  <input type="text" id="tokenIn" placeholder="Token" style="width:100%" autocomplete="off">
+  <div class="row"><button class="primary" id="tokenOk">Connect</button></div>
+</dialog>
+
+<dialog id="newDlg">
+  <h3 style="margin-top:0">New session</h3>
+  <label>HARNESS</label><select id="nHarness"></select>
+  <label>FOLDER</label><input type="text" id="nCwd" list="nCwdList"><datalist id="nCwdList"></datalist>
+  <div id="nModelBox"><label>MODEL</label><select id="nModel"></select><div class="hint" id="nModelHint"></div></div>
+  <div id="nPermBox">
+    <label>SAFETY</label>
+    <div class="chk"><input type="checkbox" id="nPerm" checked> Ask before commands and edits</div>
+    <div class="chk"><input type="checkbox" id="nReview" checked> Reviewer checks each command first</div>
+  </div>
+  <div class="hint" id="nErr" style="color:var(--red);margin-top:10px"></div>
+  <div class="row"><button class="ghost" id="nCancel">Cancel</button><button class="primary" id="nCreate">Start</button></div>
+</dialog>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var store = {
+    get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set: function (k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+  };
+  var token = null, ws = null, rid = 0, pending = {}, attempt = 0, retryTimer = null;
+  var hello = null, sessions = [], current = null, events = {}, synced = {}, activity = {}, progress = {}, clockOffset = 0;
+  var answered = {};
+
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function esc(s) { return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+
+  function inline(s) {
+    return s.replace(/\x60([^\x60\n]+)\x60/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+      .replace(/(^|[^\w*])\*([^*\s][^*\n]*?)\*(?!\w)/g, '$1<i>$2</i>');
+  }
+  function markdown(src) {
+    var out = [], lines = esc(src).replace(/\r\n/g, '\n').split('\n'), para = [];
+    function endPara() { if (para.length) out.push('<p>' + inline(para.join('<br>')) + '</p>'); para = []; }
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i], m;
+      if (/^\s*\x60\x60\x60/.test(l)) {
+        endPara(); var code = []; i++;
+        while (i < lines.length && !/^\s*\x60\x60\x60/.test(lines[i])) code.push(lines[i++]);
+        out.push('<pre><code>' + code.join('\n') + '</code></pre>');
+      } else if (!l.trim()) endPara();
+      else if ((m = /^(#{1,6})\s+(.*)$/.exec(l))) { endPara(); out.push('<h3>' + inline(m[2]) + '</h3>'); }
+      else if ((m = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(l))) { endPara(); out.push('<p style="margin:0 0 4px ' + (m[1].length * 7 + 4) + 'px">' + (/\d/.test(m[2]) ? m[2] : '•') + ' ' + inline(m[3]) + '</p>'); }
+      else para.push(l);
+    }
+    endPara();
+    return out.join('');
+  }
+
+  // ------------------------------------------------------------ connection
+
+  function setConn(text, color) { var c = $('conn'); c.textContent = text; c.style.color = color || 'var(--gray)'; }
+
+  function start() {
+    var m = /[#&]token=([^&]+)/.exec(location.hash);
+    if (m) { store.set('hr-token', decodeURIComponent(m[1])); history.replaceState(null, '', location.pathname + location.search); }
+    token = store.get('hr-token');
+    if (token) return open();
+    fetch('/local-token', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+      if (j && j.token) { token = j.token; store.set('hr-token', token); open(); } else askToken();
+    }).catch(askToken);
+  }
+  function askToken() { setConn('Not connected'); $('tokenDlg').showModal(); }
+  $('tokenOk').onclick = function () { var t = $('tokenIn').value.trim(); if (!t) return; token = t; store.set('hr-token', t); $('tokenDlg').close(); open(); };
+
+  function open() {
+    clearTimeout(retryTimer);
+    setConn('Connecting…', 'var(--amber)');
+    var sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws?token=' + encodeURIComponent(token));
+    ws = sock;
+    var opened = false;
+    sock.onopen = function () { opened = true; attempt = 0; };
+    sock.onmessage = function (m) { if (sock === ws) { try { handle(JSON.parse(m.data)); } catch (e) { console.error(e); } } };
+    sock.onclose = function () {
+      if (sock !== ws) return;
+      ws = null;
+      for (var k in pending) pending[k].reject(new Error('Disconnected'));
+      pending = {};
+      if (!opened && attempt === 0 && !hello) { store.set('hr-token', null); token = null; return start(); }
+      var wait = Math.min(30, Math.pow(2, Math.min(attempt, 5))); attempt++;
+      setConn('Reconnecting in ' + wait + 's…', 'var(--amber)');
+      retryTimer = setTimeout(open, wait * 1000);
+    };
+  }
+  window.addEventListener('online', function () { if (!ws) open(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && !ws && token) open(); });
+
+  function request(type, body) {
+    return new Promise(function (resolve, reject) {
+      if (!ws || ws.readyState !== 1) return reject(new Error('Not connected to the bridge'));
+      var id = ++rid, msg = Object.assign({ t: type, rid: id }, body || {});
+      pending[id] = { resolve: resolve, reject: reject };
+      ws.send(JSON.stringify(msg));
+      setTimeout(function () { if (pending[id]) { delete pending[id]; reject(new Error('The bridge did not answer')); } }, 20000);
+    }).then(function (r) { if (r.t === 'error') throw new Error(r.error); return r; });
+  }
+
+  function handle(o) {
+    if (o.rid != null && pending[o.rid]) { var p = pending[o.rid]; delete pending[o.rid]; p.resolve(o); if (o.t !== 'hello') return; }
+    if (o.t === 'hello') {
+      hello = o; clockOffset = Date.now() - (o.now || Date.now());
+      setConn('Connected · ' + o.host + ' · bridge ' + o.version, 'var(--green)');
+      setSessions(o.sessions);
+      if (current) subscribe(current);
+      else { var want = decodeURIComponent((/[#&]s=([^&]+)/.exec(location.hash) || [])[1] || '') || store.get('hr-last'); if (want && sessions.some(function (s) { return s.id === want; })) select(want); }
+    } else if (o.t === 'sessions') setSessions(o.sessions);
+    else if (o.t === 'event') {
+      var list = events[o.id]; if (!list) return;
+      if (!list.length || o.ev.seq > list[list.length - 1].seq) list.push(o.ev);
+      if (o.ev.kind === 'toolres' && progress[o.id]) delete progress[o.id][o.ev.toolId];
+      if (o.id === current) scheduleRender();
+    } else if (o.t === 'activity') { activity[o.id] = o.activity; if (o.id === current) renderActivity(); }
+    else if (o.t === 'progress') { (progress[o.id] = progress[o.id] || {})[o.toolId] = o.text; if (o.id === current) scheduleRender(); }
+  }
+
+  function setSessions(list) {
+    var before = sessionOf(current);
+    sessions = list || [];
+    renderList();
+    if (!current) return;
+    renderTop();
+    var after = sessionOf(current);
+    if ((before && before.state) !== (after && after.state)) scheduleRender();
+  }
+
+  function subscribe(id) {
+    var list = events[id] || (events[id] = []);
+    var after = synced[id] && list.length ? list[list.length - 1].seq : 0;
+    return request('subscribe', { id: id, after: after }).then(function (r) {
+      var seen = {}; list.forEach(function (e) { seen[e.seq] = 1; });
+      r.events.forEach(function (e) { if (!seen[e.seq]) list.push(e); });
+      list.sort(function (a, b) { return a.seq - b.seq; });
+      synced[id] = true; activity[id] = r.activity;
+      if (id === current) { render(true); renderActivity(); }
+    }).catch(function (e) { if (id === current) showNote(e.message); });
+  }
+
+  // ------------------------------------------------------------ sessions list
+
+  function sessionOf(id) { for (var i = 0; i < sessions.length; i++) if (sessions[i].id === id) return sessions[i]; return null; }
+  function harnessOf(s) { if (!hello || !s) return null; for (var i = 0; i < hello.harnesses.length; i++) if (hello.harnesses[i].id === s.harness) return hello.harnesses[i]; return null; }
+  function base(p) { return String(p || '').split(/[\\/]/).filter(Boolean).pop() || p; }
+  function busy(s) { return s && (s.state === 'running' || s.state === 'waiting'); }
+
+  function renderList() {
+    var box = $('list'); box.textContent = '';
+    if (!sessions.length) box.appendChild(el('div', 'note', 'No sessions yet.'));
+    sessions.forEach(function (s) {
+      var r = el('div', 'srow' + (s.id === current ? ' on' : ''));
+      var t = el('div', 't'); t.appendChild(el('span', 'dot ' + s.state)); t.appendChild(el('span', null, s.title)); r.appendChild(t);
+      var h = harnessOf(s);
+      r.appendChild(el('div', 'm', (h ? h.name : s.harness) + ' · ' + base(s.cwd) + (s.model ? ' · ' + s.model : '')));
+      if (s.preview) r.appendChild(el('div', 'p', s.preview));
+      r.onclick = function () { select(s.id); };
+      box.appendChild(r);
+    });
+  }
+
+  function select(id) {
+    current = id; store.set('hr-last', id);
+    $('app').classList.remove('list');
+    $('compose').style.display = 'flex';
+    renderList(); renderTop();
+    events[id] = events[id] || [];
+    render(true);
+    subscribe(id);
+    restoreDraft();
+    $('input').focus();
+  }
+  $('back').onclick = function () { $('app').classList.add('list'); };
+
+  function renderTop() {
+    var s = sessionOf(current), h = harnessOf(s);
+    $('title').textContent = s ? s.title : 'Session deleted';
+    $('sub').textContent = s ? [s.state, h ? h.name : s.harness, s.model, s.thinking ? 'effort ' + s.thinking : '', s.review ? 'reviewer' : '', s.cwd].filter(Boolean).join(' · ') : '';
+    $('stopBtn').style.display = busy(s) ? '' : 'none';
+    var interactive = h && h.mode === 'interactive';
+    $('nowBtn').style.display = busy(s) && !interactive ? '' : 'none';
+    $('input').placeholder = !s ? '' : s.state === 'waiting' ? 'Answer the card above, or type a message' :
+      busy(s) && h && h.mode === 'rpc' ? 'Message: read after this step (Enter) · ⚡ sends now' :
+      busy(s) && !interactive ? 'Queue a message for after this turn' : 'Message ' + (h ? h.name : 'the harness') + '  (Enter to send, Shift+Enter for a new line)';
+    renderActivity();
+  }
+  $('stopBtn').onclick = function () { request('stop', { id: current }).catch(function (e) { showNote(e.message); }); };
+
+  // ------------------------------------------------------------ transcript
+
+  var renderPending = false;
+  function scheduleRender() { if (renderPending) return; renderPending = true; requestAnimationFrame(function () { renderPending = false; render(false); }); }
+
+  function build(list) {
+    var out = [], buf = '', kind = '', tools = {}, asks = {};
+    function flush() {
+      if (!buf) return;
+      if (kind === 'text') splitThink(buf.trim()).forEach(function (x) { out.push(x); });
+      else if (kind === 'think') { if (buf.trim()) out.push({ type: 'think', text: buf.trim() }); }
+      else { var t = buf.replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '').replace(/\r(?!\n)/g, '\n').replace(/\n+$/, ''); if (t.trim()) out.push({ type: 'out', text: t, err: kind === 'err' }); }
+      buf = ''; kind = '';
+    }
+    list.forEach(function (e) {
+      switch (e.kind) {
+        case 'out': case 'err': case 'text': case 'think':
+          if (buf && e.kind !== kind) flush();
+          kind = e.kind; buf += e.text || ''; break;
+        case 'user': flush(); out.push({ type: 'user', e: e }); break;
+        case 'tool': flush();
+          if (tools[e.toolId] != null) { var t = out[tools[e.toolId]]; if (e.text) t.summary = e.text; t.preparing = e.preparing; }
+          else { tools[e.toolId] = out.length; out.push({ type: 'tool', id: e.toolId, name: e.tool || 'tool', summary: e.text || '', preparing: e.preparing, child: !!e.parent }); }
+          break;
+        case 'toolres': flush();
+          if (tools[e.toolId] != null) { var r = out[tools[e.toolId]]; r.result = e.text || ''; r.isError = e.isError; }
+          else out.push({ type: 'tool', id: e.toolId, name: e.tool || 'tool', summary: '', result: e.text || '', isError: e.isError });
+          break;
+        case 'review': flush();
+          var rv = { verdict: e.verdict, text: e.text };
+          for (var i = out.length - 1; i >= 0; i--) if (out[i].type === 'tool') { if (!out[i].review) { out[i].review = rv; rv = null; } break; }
+          if (rv) out.push({ type: 'review', review: rv });
+          break;
+        case 'ask': flush(); asks[e.askId] = out.length; out.push({ type: 'ask', e: e, answer: null }); break;
+        case 'answer': if (asks[e.askId] != null) out[asks[e.askId]].answer = e.text; break;
+        case 'exit': flush();
+          if (/^Stopped/.test(e.text || '')) out.push({ type: 'note', text: 'Interrupted' });
+          else if (e.code === -1) out.push({ type: 'note', text: e.text, bad: true });
+          else if (e.code != null && e.code !== 0) out.push({ type: 'note', text: 'Error · exited with code ' + e.code, bad: true });
+          break;
+        default: flush(); if (e.text) out.push({ type: 'note', text: e.text });
+      }
+    });
+    flush();
+    return out;
+  }
+
+  function splitThink(text) {
+    if (!text) return [];
+    var close = /<\/(think|thinking|reasoning)>/i, open = /<(think|thinking|reasoning)>/i, out = [], m;
+    var c = close.exec(text), o = open.exec(text);
+    if (c && (!o || c.index < o.index)) { var th = text.slice(0, c.index).trim(); if (th) out.push({ type: 'think', text: th }); text = text.slice(c.index + c[0].length); }
+    while ((m = open.exec(text))) {
+      var before = text.slice(0, m.index).trim(); if (before) out.push({ type: 'say', text: before });
+      text = text.slice(m.index + m[0].length);
+      var cc = close.exec(text);
+      if (!cc) { if (text.trim()) out.push({ type: 'think', text: text.trim(), live: true }); return out; }
+      if (text.slice(0, cc.index).trim()) out.push({ type: 'think', text: text.slice(0, cc.index).trim() });
+      text = text.slice(cc.index + cc[0].length);
+    }
+    if (text.trim()) out.push({ type: 'say', text: text.trim() });
+    return out;
+  }
+
+  var openDetails = {};
+  function details(key, label, body, cls) {
+    var d = el('details', cls); d.open = !!openDetails[key];
+    d.ontoggle = function () { openDetails[key] = d.open; };
+    d.appendChild(el('summary', null, label)); d.appendChild(body); return d;
+  }
+
+  function render(jump) {
+    var log = $('log'), s = sessionOf(current), list = events[current] || [];
+    var atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    var items = build(list), frag = document.createDocumentFragment();
+    var waiting = s && s.state === 'waiting', lastAsk = -1;
+    items.forEach(function (it, i) { if (it.type === 'ask' && !it.answer) lastAsk = i; });
+    items.forEach(function (it, i) {
+      var key = it.type + i;
+      if (it.type === 'user') {
+        var u = el('div', 'user'), b = el('div', 'b', it.e.text || '');
+        (it.e.thumbs || []).forEach(function (t) { if (/^[A-Za-z0-9+\/=]+$/.test(t)) { var im = el('img'); im.src = 'data:image/jpeg;base64,' + t; b.appendChild(im); } });
+        u.appendChild(b);
+        if (it.e.interrupt) u.appendChild(el('div', 'n', 'interrupted the agent to send this now'));
+        else if (it.e.steer) u.appendChild(el('div', 'n', 'steering: read after the current step'));
+        else if (it.e.queued) u.appendChild(el('div', 'n', 'queued for after this turn'));
+        frag.appendChild(u);
+      } else if (it.type === 'say') {
+        var sy = el('div', 'say'); sy.innerHTML = markdown(it.text); frag.appendChild(sy);
+      } else if (it.type === 'think') {
+        frag.appendChild(details(key, it.live ? 'Thinking…' : 'Thought', el('div', 'body', it.text), 'think'));
+      } else if (it.type === 'out') {
+        frag.appendChild(el('div', 'out' + (it.err ? ' err' : ''), it.text));
+      } else if (it.type === 'tool') {
+        var t = el('div', 'tool'), h = el('div', 'h');
+        var running = it.result == null;
+        h.appendChild(el('i', running ? 'run' : it.isError ? 'err' : ''));
+        var nm = it.name.charAt(0).toUpperCase() + it.name.slice(1);
+        h.appendChild(el('b', null, nm + (it.summary ? '(' + it.summary.split('\n')[0].slice(0, 300) + ')' : '') + (it.preparing ? ' …' : '')));
+        t.appendChild(h);
+        if (it.summary && it.summary.indexOf('\n') > 0) t.appendChild(details(key + 'a', 'full input', el('div', 'res', it.summary)));
+        if (it.review) { var rv = el('div', 'rev ' + it.review.verdict); rv.appendChild(el('b', null, 'Reviewer ' + (it.review.verdict === 'ok' ? '✓ ' : it.review.verdict === 'concern' ? '⚠ ' : '– '))); rv.appendChild(el('span', null, it.review.text)); t.appendChild(rv); }
+        var live = progress[current] && progress[current][it.id];
+        if (running && live) t.appendChild(el('div', 'res', '⎿ ' + live.split('\n').slice(-8).join('\n')));
+        if (!running) {
+          var res = (it.result || '').replace(/\n+$/, ''), first = res.split('\n').slice(0, 3).join('\n');
+          var lines = res.split('\n').length;
+          if (!res) t.appendChild(el('div', 'res', '⎿ (no output)'));
+          else if (lines <= 3 && res.length < 400) t.appendChild(el('div', 'res' + (it.isError ? ' err' : ''), '⎿ ' + res));
+          else t.appendChild(details(key + 'r', '⎿ ' + first.slice(0, 300) + '  (' + lines + ' lines)', el('div', 'res' + (it.isError ? ' err' : ''), res)));
+        }
+        frag.appendChild(t);
+      } else if (it.type === 'review') {
+        var r2 = el('div', 'rev ' + it.review.verdict); r2.appendChild(el('b', null, 'Reviewer ' + (it.review.verdict === 'ok' ? '✓ ' : '⚠ '))); r2.appendChild(el('span', null, it.review.text)); frag.appendChild(r2);
+      } else if (it.type === 'ask') {
+        frag.appendChild(askCard(it, waiting && i === lastAsk && !answered[it.e.askId]));
+      } else if (it.type === 'note') {
+        frag.appendChild(el('div', 'note' + (it.bad ? ' bad' : ''), it.text));
+      }
+    });
+    if (!list.length && s) frag.appendChild(el('div', 'note', 'Loading…'));
+    log.textContent = ''; log.appendChild(frag);
+    if (jump || atBottom) log.scrollTop = log.scrollHeight;
+  }
+
+  function askCard(it, live) {
+    var e = it.e, c = el('div', 'ask' + (live ? '' : ' done'));
+    var first = (e.text || '').split('\n')[0];
+    if (!live) {
+      var ans = it.answer || answered[e.askId];
+      c.appendChild(el('div', 'q', (ans ? (/^(no|cancelled)$/i.test(ans) ? '✗ ' : '✓ ') : '· ') + first + (ans ? '  →  ' + ans : '  (no longer waiting)')));
+      return c;
+    }
+    c.appendChild(el('div', 'q', e.text || ''));
+    var opts = el('div', 'opts');
+    function send(body, shown) {
+      answered[e.askId] = shown;
+      request('answer', Object.assign({ id: current, askId: e.askId }, body)).catch(function (err) { delete answered[e.askId]; showNote(err.message); render(false); });
+      render(false);
+    }
+    if (e.method === 'select' && e.options && e.options.length) {
+      e.options.forEach(function (o) {
+        var b = el('button', /^(no|cancel)/i.test(o) ? '' : /^yes/i.test(o) && /^⚠/.test(e.text || '') ? '' : /^yes|^allow/i.test(o) ? 'primary' : '', o);
+        b.onclick = function () { send({ value: o }, o); }; opts.appendChild(b);
+      });
+    } else if (e.method === 'confirm') {
+      var no = el('button', null, 'No'), yes = el('button', 'primary', 'Yes');
+      no.onclick = function () { send({ confirmed: false }, 'No'); }; yes.onclick = function () { send({ confirmed: true }, 'Yes'); };
+      opts.appendChild(no); opts.appendChild(yes);
+    } else {
+      var inp = el('input'); inp.type = 'text'; inp.placeholder = e.placeholder || ''; inp.style.flex = '1';
+      var ok = el('button', 'primary', 'Answer'); ok.onclick = function () { send({ value: inp.value }, inp.value); };
+      opts.appendChild(inp); opts.appendChild(ok);
+    }
+    var cancel = el('button', 'ghost', 'Dismiss'); cancel.onclick = function () { send({ cancelled: true }, 'Cancelled'); }; opts.appendChild(cancel);
+    c.appendChild(opts);
+    return c;
+  }
+
+  function renderActivity() {
+    var box = $('act'), s = sessionOf(current), a = activity[current];
+    box.textContent = '';
+    if (!busy(s)) return;
+    var label = s.state === 'waiting' ? 'Waiting for your answer' : a && a.label ? a.label : 'Working';
+    box.appendChild(document.createTextNode('✻ ' + label + '… '));
+    var since = (a && a.since) || s.runningSince;
+    var extra = [];
+    if (since) extra.push(Math.max(0, Math.round((Date.now() - clockOffset - since) / 1000)) + 's');
+    if (a && a.chars) extra.push('~' + Math.round(a.chars / 4) + ' tokens');
+    if (extra.length) box.appendChild(el('span', 'g', '(' + extra.join(' · ') + ')'));
+  }
+  setInterval(renderActivity, 1000);
+
+  function showNote(text) { var n = el('div', 'note bad', text); $('log').appendChild(n); $('log').scrollTop = $('log').scrollHeight; }
+
+  // ------------------------------------------------------------ composer
+
+  var input = $('input');
+  function draftKey() { return 'hr-draft-' + current; }
+  function restoreDraft() { input.value = store.get(draftKey()) || ''; grow(); }
+  function grow() { input.style.height = 'auto'; input.style.height = Math.min(220, input.scrollHeight + 2) + 'px'; }
+  input.addEventListener('input', function () { grow(); store.set(draftKey(), input.value || null); });
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(false); }
+  });
+  $('sendBtn').onclick = function () { send(false); };
+  $('nowBtn').onclick = function () { send(true); };
+
+  function send(interrupt) {
+    var text = input.value;
+    if (!text.trim() || !current) return;
+    var cid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    input.value = ''; grow(); store.set(draftKey(), null);
+    request('send', { id: current, text: text, interrupt: interrupt || undefined, cid: cid }).catch(function (e) {
+      if (!input.value) { input.value = text; grow(); store.set(draftKey(), text); }
+      showNote('Not sent: ' + e.message);
+    });
+  }
+
+  // ------------------------------------------------------------ new session
+
+  var models = null;
+  $('newBtn').onclick = function () {
+    if (!hello) return;
+    var sel = $('nHarness'); sel.textContent = '';
+    hello.harnesses.forEach(function (h) { var o = el('option', null, h.name + (h.available ? '' : ' (unavailable)')); o.value = h.id; o.disabled = !h.available; sel.appendChild(o); });
+    var lastH = store.get('hr-harness'); if (lastH && hello.harnesses.some(function (h) { return h.id === lastH && h.available; })) sel.value = lastH;
+    else { var firstOk = hello.harnesses.filter(function (h) { return h.available; })[0]; if (firstOk) sel.value = firstOk.id; }
+    var dl = $('nCwdList'); dl.textContent = '';
+    var recent = []; try { recent = JSON.parse(store.get('hr-recent') || '[]'); } catch (e) {}
+    var cur = sessionOf(current);
+    recent.concat(cur ? [cur.cwd] : []).concat(hello.roots).forEach(function (p) { var o = el('option'); o.value = p; dl.appendChild(o); });
+    $('nCwd').value = recent[0] || (cur && cur.cwd) || hello.roots[0] || '';
+    $('nErr').textContent = '';
+    $('newDlg').showModal();
+    onHarness();
+    request('models').then(function (m) { models = m; onHarness(); }).catch(function (e) { $('nModelHint').textContent = e.message; });
+  };
+  $('nHarness').onchange = onHarness;
+  function onHarness() {
+    var h = hello.harnesses.filter(function (x) { return x.id === $('nHarness').value; })[0];
+    var provs = (h && h.models) || [];
+    $('nModelBox').style.display = provs.length ? '' : 'none';
+    $('nPermBox').style.display = h && h.mode === 'rpc' ? '' : 'none';
+    var sel = $('nModel'); sel.textContent = '';
+    if (!models) { $('nModelHint').textContent = 'Loading models…'; return; }
+    var names = { lmstudio: 'LM Studio', ollama: 'Ollama' }, hint = [];
+    provs.forEach(function (p) {
+      var g = el('optgroup'); g.label = names[p] || p;
+      (models[p] || []).forEach(function (m) { var name = m.name || m.id || m; var o = el('option', null, name + (m.vision ? ' · vision' : '')); o.value = p + '\n' + name; g.appendChild(o); });
+      if (g.children.length) sel.appendChild(g);
+      if (models.errors && models.errors[p]) hint.push((names[p] || p) + ': ' + models.errors[p]);
+    });
+    var last = store.get('hr-model'); if (last) for (var i = 0; i < sel.options.length; i++) if (sel.options[i].value === last) sel.value = last;
+    $('nModelHint').textContent = hint.join(' · ');
+  }
+  $('nCancel').onclick = function () { $('newDlg').close(); };
+  $('nCreate').onclick = function () {
+    var h = $('nHarness').value, cwd = $('nCwd').value.trim(), mv = ($('nModel').value || '').split('\n');
+    var body = { harness: h, cwd: cwd, permissions: $('nPerm').checked ? 'ask' : 'auto', review: $('nReview').checked };
+    if ($('nModelBox').style.display !== 'none' && mv.length === 2) { body.provider = mv[0]; body.model = mv[1]; }
+    $('nCreate').disabled = true;
+    request('create', body).then(function (r) {
+      store.set('hr-harness', h); if (body.model) store.set('hr-model', body.provider + '\n' + body.model);
+      var recent = []; try { recent = JSON.parse(store.get('hr-recent') || '[]'); } catch (e) {}
+      store.set('hr-recent', JSON.stringify([cwd].concat(recent.filter(function (p) { return p !== cwd; })).slice(0, 6)));
+      $('newDlg').close();
+      sessions = [r.session].concat(sessions.filter(function (s) { return s.id !== r.session.id; }));
+      select(r.session.id);
+    }).catch(function (e) { $('nErr').textContent = e.message; }).then(function () { $('nCreate').disabled = false; });
+  };
+
+  start();
+})();
+</script>
+</body>
+</html>`;

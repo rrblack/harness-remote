@@ -1,0 +1,115 @@
+// bionic-warm.mjs — keeps Bionic's renderer warm while its window is hidden.
+//
+// Why: Bionic starts with a hidden window (SW_HIDE) at boot and never paints its
+// first frame. The first time the user opens the window, the full first paint
+// happens live, which takes several seconds. Fix: force the first paint via CDP
+// (port 9222) shortly after boot, while the window is still hidden, and re-warm
+// periodically so a long-hidden window never goes cold.
+//
+// Started hidden by start-bionic-hidden.ps1. Safe to run: single-instance via pid
+// file, read-only CDP calls (Page.enable, Runtime.evaluate, Page.captureScreenshot).
+//
+// Log:  ~/.harness-remote/bionic-warm.log
+
+import http from 'http';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+
+const PORT = 9222;
+const REWARM_MS = 120 * 1000;      // keep-alive interval after first warm
+const RETRY_MS = 2000;             // retry interval until Bionic/CDP is up
+const MIN_CONTENT_BYTES = 30000;   // below this, the page hasn't painted real content
+
+const stateDir = path.join(os.homedir(), '.harness-remote');
+const logPath = path.join(stateDir, 'bionic-warm.log');
+const pidFile = path.join(stateDir, 'bionic-warm.pid');
+
+const log = (m) => {
+  try { fs.mkdirSync(stateDir, { recursive: true }); fs.appendFileSync(logPath, new Date().toISOString() + ' ' + m + '\n'); } catch { }
+};
+
+// --- single instance ---
+try {
+  if (fs.existsSync(pidFile)) {
+    const old = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+    if (old > 0) {
+      try { process.kill(old, 0); log('another warmer (pid ' + old + ') alive, exiting'); process.exit(0); } catch { /* stale pid */ }
+    }
+  }
+} catch { }
+try { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(pidFile, String(process.pid)); } catch { }
+process.on('exit', () => {
+  try {
+    if (fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim() === String(process.pid)) fs.unlinkSync(pidFile);
+  } catch { }
+});
+
+const getJson = (p) => new Promise((res, rej) => {
+  const req = http.get({ host: '127.0.0.1', port: PORT, path: p, timeout: 3000 }, (r) => {
+    let d = '';
+    r.on('data', (c) => d += c);
+    r.on('end', () => { try { res(JSON.parse(d)); } catch (e) { rej(e); } });
+  });
+  req.on('timeout', () => req.destroy(new Error('timeout')));
+  req.on('error', rej);
+});
+
+// Attach to the Bionic page target, force a paint, return the screenshot size.
+function warmOnce() {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (bytes, ok) => { if (!settled) { settled = true; resolve({ ok, bytes }); } };
+    (async () => {
+      let ws = null;
+      try {
+        const targets = await getJson('/json/list');
+        const page = targets.find((t) => t.type === 'page');
+        if (!page) { finish(0, false); return; }
+        ws = new WebSocket(page.webSocketDebuggerUrl);
+        let id = 0; const pending = {};
+        const send = (method, params) => new Promise((res, rej) => {
+          const mid = ++id;
+          pending[mid] = { res, rej };
+          ws.send(JSON.stringify({ id: mid, method, params: params || {} }));
+          setTimeout(() => { if (pending[mid]) { delete pending[mid]; rej(new Error('cdp timeout: ' + method)); } }, 10000);
+        });
+        ws.addEventListener('message', (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.id && pending[msg.id]) {
+              const p = pending[msg.id]; delete pending[msg.id];
+              msg.error ? p.rej(new Error(JSON.stringify(msg.error))) : p.res(msg.result);
+            }
+          } catch { }
+        });
+        ws.addEventListener('error', () => finish(0, false));
+        ws.addEventListener('open', async () => {
+          try {
+            await send('Page.enable');
+            await send('Runtime.evaluate', { expression: '1', returnByValue: true });
+            const shot = await send('Page.captureScreenshot', { format: 'png' });
+            const bytes = Buffer.from(shot.data || '', 'base64').length;
+            finish(bytes, true);
+          } catch { finish(0, false); }
+          finally { try { ws.close(); } catch { } }
+        });
+        setTimeout(() => finish(0, false), 15000);
+      } catch { finish(0, false); }
+    })();
+  });
+}
+
+log('bionic-warm starting (pid ' + process.pid + ')');
+let everWarmed = false;
+while (true) {
+  const r = await warmOnce();
+  if (r.ok && r.bytes >= MIN_CONTENT_BYTES) {
+    log('warmed: ' + r.bytes + ' bytes' + (everWarmed ? '' : '  (FIRST PAINT)'));
+    everWarmed = true;
+    await new Promise((res) => setTimeout(res, REWARM_MS));
+  } else {
+    if (everWarmed) log('re-warm weak (' + r.bytes + ' bytes), retrying in 30s');
+    await new Promise((res) => setTimeout(res, everWarmed ? 30000 : RETRY_MS));
+  }
+}

@@ -1,0 +1,848 @@
+#!/usr/bin/env node
+// bionic-driver.mjs — drives the Bionic desktop app (Electron) as a Harness Remote "rpc" harness.
+//
+//   node bionic-driver.mjs <session-folder> [bionic-session-name]
+//
+// Speaks the subset of pi's RPC wire protocol the bridge understands (stdin: prompt / abort /
+// extension_ui_response, stdout: agent_start / message_update / tool_execution_* / agent_settled /
+// extension_ui_request / extension_error / response), so the bridge's existing rpc code path
+// works unchanged. One long-lived process per bridge session, like pi.
+//
+// How it reaches Bionic: Bionic must be started with --remote-debugging-port=9222. The driver
+// attaches to the renderer over the Chrome DevTools Protocol, finds Bionic's own session client
+// inside the webpack bundle BY EXPORT NAME (module ids change between Bionic builds), and opens
+// the same "multiplexedNGSessions" tunnel the Bionic UI uses. Every request is validated against
+// the live zod schema before it is sent, so a Bionic update that renames fields fails with a
+// readable message instead of silently doing nothing.
+//
+// stdout carries JSON records only. stderr is shown to the phone user as error text, so it is
+// kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
+//
+// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), BIONIC_PROJECTS_DIR
+// (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
+// HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
+// Bionic session so a restarted driver continues the same Bionic chat).
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
+const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
+const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
+const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto';
+const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
+const CWD = path.resolve(process.argv[2] || process.cwd());
+const SESSION_NAME = process.argv[3] || `Harness Remote · ${path.basename(CWD)}`;
+const ID = `d${process.pid.toString(36)}${Date.now().toString(36)}`; // unique per driver lifetime
+const BINDING = `__hrBionicEmit_${ID}`;
+const START_HELP = `Start Bionic with its debug port: quit Bionic completely, then run "Bionic.exe --remote-debugging-port=${CDP_PORT}" (see the Bionic section of the Harness Remote README).`;
+
+let idleAnnounced = true; // the bridge's last lifecycle record from us was agent_settled (or none yet)
+const out = (o) => {
+  if (o.type === 'agent_start') idleAnnounced = false;
+  else if (o.type === 'agent_settled') idleAnnounced = true;
+  process.stdout.write(JSON.stringify(o) + '\n');
+};
+const warn = (m) => process.stderr.write(`[bionic] ${m}\n`);
+const debug = (m) => { if (DEBUG) warn(m); };
+const fail = (event, error) => out({ type: 'extension_error', event, error });
+
+if (typeof WebSocket !== 'function') {
+  fail('startup', `Bionic mode needs Node.js 22 or newer (built-in WebSocket). You have ${process.version}.`);
+}
+
+// ---------------------------------------------------------------- renderer agent
+
+// Runs inside Bionic's renderer. Installs window.__hrBionic[ID] with a tiny command surface; all
+// events flow back through the CDP binding as JSON strings. Self-disposes if the driver stops
+// pinging (a hard-killed driver can't clean up after itself).
+const AGENT = String.raw`(function (ID, BINDING) {
+  const root = window.__hrBionic || (window.__hrBionic = {});
+  if (root[ID]) return 'exists';
+  const A = root[ID] = { lastPing: Date.now(), subs: [] };
+  const emit = (o) => { try { window[BINDING](JSON.stringify(o)); } catch (e) { A.dispose(); } };
+
+  const zdef = (z) => z && (z._zod ? z._zod.def : z._def);
+  const ztype = (z) => { const d = zdef(z); return d ? String(typeof d.type === 'string' ? d.type : d.typeName || '').replace(/^Zod/, '').toLowerCase() : ''; };
+  const unwrap = (z) => {
+    for (let n = 0; n < 30 && z; n++) {
+      const d = zdef(z), t = ztype(z);
+      if (d && d.innerType) z = d.innerType;
+      else if (t === 'effects') z = d.schema;
+      else if (t === 'lazy') z = d.getter();
+      else if (t === 'pipe' || t === 'pipeline') z = d.in;
+      else return z;
+    }
+    return z;
+  };
+  const shapeOf = (z) => { const d = zdef(unwrap(z)); if (!d || !d.shape) return {}; return typeof d.shape === 'function' ? d.shape() : d.shape; };
+  const optionsOf = (z) => { const d = zdef(unwrap(z)); if (!d || !d.options) return []; return d.options instanceof Map ? [...d.options.values()] : d.options; };
+  const literalOf = (z) => { const d = zdef(unwrap(z)); return d ? ('value' in d ? d.value : Array.isArray(d.values) ? d.values[0] : undefined) : undefined; };
+  const enumOf = (z) => { const d = zdef(unwrap(z)); return d ? (Array.isArray(d.values) ? d.values : d.entries ? Object.keys(d.entries) : []) : []; };
+  const issues = (r) => r.error.issues.slice(0, 4).map((i) => (i.path.join('.') || '(root)') + ': ' + i.message).join('; ');
+
+  // Find a module by a string in its factory source, then confirm the export really exists.
+  const discover = (tag) => {
+    const chunks = window.webpackChunklm_studio;
+    if (!chunks || typeof chunks.push !== 'function') return { error: 'window.webpackChunklm_studio is missing' };
+    let req = null;
+    // Unique chunk id: the runtime marks a chunk id resolved after first use and then skips the callback.
+    chunks.push([['__hr_' + ID + '_' + tag], {}, (r) => { req = r; }]);
+    if (!req || !req.m) return { error: 'the webpack runtime did not hand over its require function' };
+    const ids = Object.keys(req.m);
+    const found = {}, missing = [];
+    const pick = (label, needle, check) => {
+      for (const id of ids) {
+        let src; try { src = String(req.m[id]); } catch (e) { continue; }
+        if (!src.includes(needle)) continue;
+        try { const m = req(id); if (m && check(m)) { found[label] = id; return m; } } catch (e) {}
+      }
+      missing.push(label);
+      return null;
+    };
+    const S = pick('sessions', 'createMultiplexedNGSessionsBackendInterface', (m) => typeof m.createMultiplexedNGSessionsBackendInterface === 'function');
+    const T = pick('transport', 'GenericClientTransport', (m) => m.ClientPort && m.GenericClientTransport);
+    const B = pick('buffered', 'BufferedEvent', (m) => m.BufferedEvent && typeof m.BufferedEvent.create === 'function');
+    const L = pick('location', 'localDeviceLocation', (m) => m.localDeviceLocation && m.localDeviceLocation.type === 'local');
+    if (missing.length) return { error: 'exports not found: ' + missing.join(', '), modules: ids.length };
+    return { S, T, B, L, found, modules: ids.length };
+  };
+
+  // What this driver relies on. Checked against the live interface at attach time.
+  const NEED = {
+    rpc: { createSession: ['device', 'projectIdentifier', 'request'], appendUserMessageAndRunUntilWaiting: ['sessionId', 'message'],
+      interruptSession: ['sessionId'], submitElicitationResponse: ['sessionId', 'response'], enqueueUserTurn: ['sessionId', 'draft'] },
+    signal: { activeElicitation: ['sessionId'] },
+    channel: { watchSession: ['sessionId', 'includeStreamingUpdates'] },
+    packets: ['runStateChanged', 'entryAppended', 'ngUpdate', 'toolCallStarted', 'toolCallFinished', 'modelCallStarted'],
+  };
+
+  A.attach = (tag) => {
+    if (A.client) return A.attached;
+    if (!window.lmsHostedEnv || typeof window.lmsHostedEnv.getApiIpcTunnel !== 'function') return { error: 'window.lmsHostedEnv.getApiIpcTunnel is missing' };
+    const d = discover(tag);
+    if (d.error) return d;
+    const iface = d.S.createMultiplexedNGSessionsBackendInterface();
+    const problems = [];
+    const check = (kind, map, param) => {
+      for (const [name, keys] of Object.entries(map)) {
+        const ep = iface[kind].get(name);
+        if (!ep) { problems.push(name + ' endpoint is gone'); continue; }
+        const have = Object.keys(shapeOf(ep[param]));
+        for (const k of keys) if (!have.includes(k)) problems.push(name + ' has no "' + k + '" field');
+      }
+    };
+    check('rpcEndpoints', NEED.rpc, 'parameter');
+    check('signalEndpoints', NEED.signal, 'creationParameter');
+    check('channelEndpoints', NEED.channel, 'creationParameter');
+    const ws = iface.channelEndpoints.get('watchSession');
+    const packetTypes = ws ? optionsOf(ws.toClientPacket).map((o) => literalOf(shapeOf(o).type)) : [];
+    for (const t of NEED.packets) if (!packetTypes.includes(t)) problems.push('watchSession no longer sends "' + t + '"');
+    if (problems.length) return { error: 'interface changed: ' + problems.join('; '), found: d.found };
+
+    // Answer enums for elicitations, read off the live schema rather than hard-coded.
+    const answerEnums = {};
+    try {
+      const resp = shapeOf(iface.rpcEndpoints.get('submitElicitationResponse').parameter).response;
+      const ad = zdef(unwrap(shapeOf(resp).answers)), answer = ad.element || ad.type; // zod v4 | v3
+      for (const o of optionsOf(answer)) {
+        const sh = shapeOf(o), t = literalOf(sh.type);
+        if (t && sh.value && enumOf(sh.value).length) answerEnums[t] = enumOf(sh.value);
+      }
+    } catch (e) {}
+
+    const [r1, i1] = d.B.BufferedEvent.create();
+    const [r2, i2] = d.B.BufferedEvent.create();
+    // Same tunnel and credentials as Bionic's own UI (the passkey is a constant in the bundle).
+    const chan = window.lmsHostedEnv.getApiIpcTunnel('multiplexedNGSessions',
+      { authVersion: 1, clientIdentifier: 'LM Studio', clientPasskey: 'LM Studio' }, i1, i2);
+    A.iface = iface;
+    A.client = new d.T.ClientPort(iface, d.T.GenericClientTransport.createFactory(r1, r2, chan), {});
+    A.device = d.L.localDeviceLocation;
+    A.pingTimer = setInterval(() => { if (Date.now() - A.lastPing > 45000) A.dispose(); }, 15000);
+    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, device: A.device };
+    return A.attached;
+  };
+
+  A.ping = () => { A.lastPing = Date.now(); return true; };
+
+  A.rpc = async (name, params) => {
+    const ep = A.iface.rpcEndpoints.get(name);
+    if (!ep) throw new Error('Bionic has no "' + name + '" endpoint in this version');
+    const r = ep.parameter.safeParse(params);
+    if (!r.success) throw new Error(name + ' request does not match this Bionic version: ' + issues(r));
+    const res = await A.client.callRpc(name, r.data);
+    return res === undefined ? null : JSON.parse(JSON.stringify(res));
+  };
+
+  A.unwatch = () => { for (const u of A.subs.splice(0)) { try { u(); } catch (e) {} } };
+
+  A.watch = (scope, sessionId) => {
+    A.unwatch();
+    const wsEp = A.iface.channelEndpoints.get('watchSession');
+    const wp = wsEp.creationParameter.safeParse({ ...scope, sessionId, includeStreamingUpdates: true });
+    if (!wp.success) throw new Error('watchSession: ' + issues(wp));
+    let stopped = false; // set when we stop it ourselves, so that isn't reported as a failure
+    const ch = A.client.createChannel('watchSession', wp.data, (m) => {
+      if (!m || m.type === 'modelContextPrepared' || m.type === 'modelCallProgressChanged') return; // large / noisy
+      emit({ k: 'ws', sid: sessionId, m });
+    });
+    ch.onError.subscribe((e) => { if (!stopped) emit({ k: 'wsError', sid: sessionId, error: String((e && e.message) || e) }); });
+    ch.onClose.subscribe(() => { if (!stopped) emit({ k: 'wsClosed', sid: sessionId }); });
+    A.subs.push(() => { stopped = true; ch.send({ type: 'stop' }); });
+    const ep = A.iface.signalEndpoints.get('activeElicitation');
+    const ap = ep.creationParameter.safeParse({ ...scope, sessionId });
+    if (!ap.success) throw new Error('activeElicitation: ' + issues(ap));
+    const unsub = A.client.createSignal('activeElicitation', ap.data).subscribe((v) => emit({ k: 'elic', sid: sessionId, v: v == null ? null : JSON.parse(JSON.stringify(v)) }));
+    if (typeof unsub === 'function') A.subs.push(unsub);
+    else if (unsub && unsub.unsubscribe) A.subs.push(() => unsub.unsubscribe());
+    return true;
+  };
+
+  A.dispose = () => { A.unwatch(); clearInterval(A.pingTimer); delete root[ID]; return true; };
+  return 'installed';
+})`;
+
+// ---------------------------------------------------------------- CDP connection
+
+const cdp = { ws: null, id: 0, pending: new Map() };
+let attached = false;     // agent installed and Bionic client connected
+let meta = {};            // attach result (answer enums, device)
+let attachTimer = null;
+let pingTimer = null;
+let lastAttachError = '';
+
+// ms = 0: no timeout (only for the call that lasts as long as a whole run).
+const cdpSend = (method, params = {}, ms = 15000) => new Promise((resolve, reject) => {
+  if (!cdp.ws || cdp.ws.readyState !== 1) return reject(new Error('not connected to Bionic'));
+  const id = ++cdp.id;
+  const timer = ms ? setTimeout(() => { cdp.pending.delete(id); reject(new Error(`Bionic did not answer within ${ms / 1000}s`)); }, ms) : null;
+  cdp.pending.set(id, { resolve: (v) => { clearTimeout(timer); resolve(v); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+  cdp.ws.send(JSON.stringify({ id, method, params }));
+});
+
+// Call a method on the renderer agent and return its (JSON) result.
+async function agent(method, ...args) {
+  const expr = `(async () => { const a = window.__hrBionic && window.__hrBionic[${JSON.stringify(ID)}]; if (!a) throw new Error('driver agent is not installed'); return await a.${method}(...${JSON.stringify(args)}); })()`;
+  const long = method === 'rpc' && args[0] === 'appendUserMessageAndRunUntilWaiting'; // resolves only when the run ends
+  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, long ? 0 : 30000);
+  if (r.exceptionDetails) {
+    const d = r.exceptionDetails;
+    const text = String((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown error').split('\n')[0].replace(/^Error: /, '');
+    // Our renderer agent disposed itself (missed pings) or the page reloaded: attach again.
+    if (/driver agent is not installed/.test(text) && attached) { attached = false; scheduleAttach(0); }
+    throw new Error(text);
+  }
+  return r.result.value;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+  if (!res.ok) throw new Error(`${url} answered ${res.status}`);
+  return res.json();
+}
+
+async function connect() {
+  let list;
+  try {
+    await fetchJson(`http://${CDP_HOST}:${CDP_PORT}/json/version`);
+    list = await fetchJson(`http://${CDP_HOST}:${CDP_PORT}/json/list`);
+  } catch {
+    throw new Error(`Bionic is not reachable on its debug port ${CDP_HOST}:${CDP_PORT}. ${START_HELP}`);
+  }
+  const page = list.find((t) => t.type === 'page' && String(t.url).includes('renderer/index.html'));
+  if (!page || !page.webSocketDebuggerUrl) {
+    throw new Error(`Something answers on port ${CDP_PORT}, but it is not Bionic's window (no renderer/index.html page). Is another app using that port?`);
+  }
+  await new Promise((resolve, reject) => {
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error('timed out connecting to Bionic\'s debug port')); }, 8000);
+    ws.onopen = () => { clearTimeout(t); cdp.ws = ws; resolve(); };
+    ws.onerror = () => { clearTimeout(t); reject(new Error('could not open Bionic\'s debug connection')); };
+    ws.onclose = () => onDisconnect(ws);
+    ws.onmessage = (ev) => onCdpMessage(ev.data);
+  });
+  await cdpSend('Runtime.enable');
+  await cdpSend('Runtime.addBinding', { name: BINDING });
+}
+
+function onCdpMessage(data) {
+  let d;
+  try { d = JSON.parse(String(data)); } catch { return; }
+  if (d.id) {
+    const p = cdp.pending.get(d.id);
+    if (!p) return;
+    cdp.pending.delete(d.id);
+    if (d.error) p.reject(new Error(d.error.message)); else p.resolve(d.result);
+    return;
+  }
+  if (d.method === 'Runtime.bindingCalled' && d.params.name === BINDING) {
+    let o;
+    try { o = JSON.parse(d.params.payload); } catch { return; }
+    try { onAgentEvent(o); } catch (e) { warn(`event handling failed: ${e.message}`); }
+  } else if (d.method === 'Runtime.executionContextsCleared') {
+    // Bionic's window reloaded: our agent and its subscriptions are gone.
+    if (attached) { attached = false; lostBionic('Bionic\'s window reloaded'); scheduleAttach(1500); }
+  }
+}
+
+function onDisconnect(ws) {
+  if (cdp.ws !== ws) return;
+  cdp.ws = null;
+  for (const p of cdp.pending.values()) p.reject(new Error('Bionic\'s debug connection closed'));
+  cdp.pending.clear();
+  if (attached) { attached = false; lostBionic('Bionic closed or its debug connection dropped'); }
+  scheduleAttach(5000);
+}
+
+function lostBionic(why) {
+  fail('connection', `${why}. Reconnecting…`);
+  if (run.active) settle(true);
+}
+
+// Attach: connect, install the agent, discover Bionic's client, resolve the project.
+let attaching = null;
+function ensureAttached() {
+  if (attached) return Promise.resolve(true);
+  if (!attaching) attaching = doAttach().finally(() => { attaching = null; });
+  return attaching;
+}
+
+let attachTries = 0;
+async function doAttach() {
+  clearTimeout(attachTimer);
+  try {
+    if (!project) project = resolveProject(CWD);
+    if (!cdp.ws) await connect();
+    const installed = await cdpSend('Runtime.evaluate', { expression: `${AGENT}(${JSON.stringify(ID)}, ${JSON.stringify(BINDING)})`, returnByValue: true });
+    if (installed.exceptionDetails) throw new Error(`could not install the driver in Bionic: ${installed.exceptionDetails.text}`);
+    const r = await agent('attach', `${++attachTries}_${Date.now().toString(36)}`);
+    if (!r || r.error) {
+      throw new Error(`This Bionic version is not compatible with the Harness Remote integration (${r ? r.error : 'no answer'}). ` +
+        'Bionic probably updated; the integration needs to be re-verified for this version. Retrying in 30s.');
+    }
+    meta = r;
+    if (bionic.sessionId) await watch();
+    attached = true;
+    lastAttachError = '';
+    debug(`attached (modules ${r.modules}, found ${JSON.stringify(r.found)}), project ${project}`);
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    return true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    if (msg !== lastAttachError) fail('attach', msg);  // don't repeat the same message every retry
+    lastAttachError = msg;
+    scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
+    return false;
+  }
+}
+
+function scheduleAttach(ms) {
+  clearTimeout(attachTimer);
+  if (!shuttingDown) attachTimer = setTimeout(() => { ensureAttached(); }, ms);
+}
+
+// ---------------------------------------------------------------- project and session
+
+let project = null;
+const bionic = { sessionId: null, restored: false };
+const scope = () => ({ device: meta.device || { type: 'local' }, projectIdentifier: project });
+
+// Bionic keeps each project in <projects>/<uuid>, working directory <uuid>/workspace.
+function resolveProject(cwd) {
+  let ids;
+  try {
+    ids = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  } catch (e) {
+    throw new Error(`Bionic's projects folder ${PROJECTS_DIR} could not be read (${e.code || e.message}). Is Bionic installed for this user?`);
+  }
+  const real = (p) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
+  const norm = (p) => real(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const target = norm(cwd);
+  const inside = (dir) => target === dir || target.startsWith(dir + '/');
+  for (const id of ids) {
+    const root = norm(path.join(PROJECTS_DIR, id));
+    if (inside(`${root}/workspace`) || inside(root)) return id;
+  }
+  throw new Error(`${cwd} is not inside a Bionic project. Open that folder in Bionic first, then start the session from the project's workspace folder (${PROJECTS_DIR}${path.sep}<project>${path.sep}workspace).`);
+}
+
+// Map bridge session -> Bionic session, so a restarted driver continues the same Bionic chat.
+const MAP_FILE = process.env.HARNESS_REMOTE_CONTROL ? path.join(path.dirname(process.env.HARNESS_REMOTE_CONTROL), 'bionic-sessions.json') : null;
+const MAP_KEY = process.env.HARNESS_REMOTE_CONTROL ? path.basename(process.env.HARNESS_REMOTE_CONTROL) : null;
+function loadMap() { try { return JSON.parse(fs.readFileSync(MAP_FILE, 'utf8')); } catch { return {}; } }
+function saveMapping(sessionId) {
+  if (!MAP_FILE) return;
+  const m = loadMap();
+  if (sessionId) m[MAP_KEY] = { project, sessionId, at: Date.now() }; else delete m[MAP_KEY];
+  const tmp = `${MAP_FILE}.${process.pid}.tmp`; // several drivers share the file: write whole, then rename
+  try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, MAP_FILE); } catch (e) { debug(`could not save session map: ${e.message}`); }
+}
+
+async function ensureSession() {
+  if (bionic.sessionId) return;
+  const saved = MAP_FILE && loadMap()[MAP_KEY];
+  if (saved && saved.project === project && saved.sessionId) {
+    bionic.sessionId = saved.sessionId;
+    bionic.restored = true;
+  } else {
+    const r = await agent('rpc', 'createSession', { ...scope(), request: { sessionName: SESSION_NAME } });
+    bionic.sessionId = r.sessionId;
+    bionic.restored = false;
+    saveMapping(r.sessionId);
+    debug(`created Bionic session ${r.sessionId} (${r.resolvedProgramId})`);
+  }
+  await watch();
+}
+
+async function watch() {
+  await agent('watch', scope(), bionic.sessionId);
+}
+
+// ---------------------------------------------------------------- run state
+
+const run = {
+  gen: 0,             // bumps per run, so late callbacks from an earlier run are ignored
+  active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false,
+  parts: new Map(),   // partIndex -> { type, uid, name } for the message being generated
+  tools: new Map(),   // uniqueToolCallId -> { name, args, result, isError, durationMs, started, ended }
+  abortTimer: null, idleTimer: null,
+};
+let lastStatus = 'idle';
+
+function startRun() {
+  clearTimeout(run.idleTimer);
+  clearTimeout(run.abortTimer);
+  run.gen++;
+  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false });
+  run.parts.clear();
+  out({ type: 'agent_start' });
+  out({ type: 'turn_start' });
+}
+
+// Exactly one agent_settled per run.
+function settle(aborted) {
+  if (!run.active) return;
+  clearTimeout(run.abortTimer);
+  clearTimeout(run.idleTimer);
+  for (const [uid, t] of run.tools) {
+    if (t.started && !t.ended) endTool(uid, true, aborted ? 'Interrupted' : (t.result || ''));
+    clearTimeout(t.timer);
+  }
+  run.active = false;
+  run.tools.clear();
+  run.parts.clear();
+  ask = null;
+  out(aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
+  if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
+}
+
+const delta = (type, text) => { if (text && run.active) { run.streamed = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text } }); } };
+
+function startTool(uid, name, args) {
+  if (!run.active) return;
+  let t = run.tools.get(uid);
+  if (!t) run.tools.set(uid, (t = { name, args: {} }));
+  if (t.started) return;
+  t.started = Date.now();
+  t.name = name || t.name;
+  if (args) t.args = args;
+  out({ type: 'tool_execution_start', toolCallId: uid, toolName: t.name, args: t.args || {} });
+}
+
+function endTool(uid, isError, text) {
+  const t = run.tools.get(uid);
+  if (!t || t.ended || !run.active) return;
+  t.ended = true;
+  clearTimeout(t.timer);
+  out({ type: 'tool_execution_end', toolCallId: uid, toolName: t.name, isError: !!isError,
+    durationMs: Math.round(t.durationMs ?? (Date.now() - (t.started || Date.now()))),
+    result: { content: [{ type: 'text', text: String(text ?? '') }] } });
+}
+
+const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.text : `[${p.type}${p.fileName ? ` ${p.fileName}` : ''}]`)).join('\n');
+
+// ---------------------------------------------------------------- Bionic events -> pi records
+
+function onAgentEvent(o) {
+  if (o.sid && o.sid !== bionic.sessionId) return;
+  if (o.k === 'ws') return onPacket(o.m);
+  if (o.k === 'elic') return onElicitation(o.v);
+  if (o.k === 'wsError' || o.k === 'wsClosed') {
+    debug(`watch ${o.k}: ${o.error || ''}`);
+    rewatch();
+  }
+}
+
+let rewatchTimer = null;
+function rewatch() {
+  clearTimeout(rewatchTimer);
+  if (shuttingDown) return;
+  rewatchTimer = setTimeout(() => {
+    if (!attached || !bionic.sessionId) return;
+    watch().catch((e) => {
+      // Without the live stream we can't tell when the run ends: release the phone and reattach.
+      fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
+      attached = false;
+      if (run.active) settle(run.interrupting);
+      scheduleAttach(5000);
+    });
+  }, 2000);
+}
+
+function onRunState(rs) {
+  if (!rs) return;
+  lastStatus = rs.status;
+  if (rs.status === 'running' || rs.status === 'retryBackoff') {
+    if (!run.active) startRun(); // a run started from the Bionic app or a queued turn
+    run.sawRunning = true;
+    bionic.restored = false;
+  } else if (rs.status === 'idle' && run.active && (run.sawRunning || run.rpcDone)) {
+    settle(run.interrupting);
+  }
+}
+
+function onPacket(m) {
+  switch (m.type) {
+    case 'replace': onRunState(m.runState); return;
+    case 'runStateChanged': onRunState(m.runState); return;
+    case 'modelCallStarted':
+      run.parts.clear();
+      run.streamed = false;
+      if (run.active) out({ type: 'turn_start' });
+      return;
+    case 'ngUpdate': return onUpdate(m.update || {});
+    case 'toolCallStarted': {
+      const t = run.tools.get(m.uniqueToolCallId);
+      startTool(m.uniqueToolCallId, m.name, t && t.args);
+      return;
+    }
+    case 'toolCallFinished': {
+      const t = run.tools.get(m.uniqueToolCallId);
+      if (!t) return;
+      t.durationMs = m.durationMs;
+      t.finished = true;
+      // The tool's result entry normally arrives just before this; give it a moment if not.
+      if (t.result !== undefined) endTool(m.uniqueToolCallId, t.isError, t.result);
+      else t.timer = setTimeout(() => endTool(m.uniqueToolCallId, t.isError, t.result || ''), 1500);
+      return;
+    }
+    case 'entryAppended': return onEntry(m.entry || {});
+    default:
+  }
+}
+
+function onUpdate(u) {
+  const part = run.parts.get(u.partIndex);
+  switch (u.type) {
+    case 'ng.part.added':
+      run.parts.set(u.partIndex, { type: u.partType, uid: u.uniqueToolCallId });
+      return;
+    case 'ng.part.text.delta': return delta('text_delta', u.text);
+    case 'ng.part.reasoning.delta':
+    case 'ng.part.reasoning.summary.delta': return delta('thinking_delta', u.text);
+    case 'ng.part.toolCall.name.set':
+      if (!part || !part.uid || !run.active) return;
+      part.name = u.name;
+      if (!run.tools.has(part.uid)) run.tools.set(part.uid, { name: u.name, args: {} });
+      out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id: part.uid, contentIndex: u.partIndex, toolName: u.name } });
+      return;
+    case 'ng.part.toolCall.parametersText.delta':
+      if (part && part.name && run.active) out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_delta', contentIndex: u.partIndex, delta: u.text } });
+      return;
+    case 'ng.part.toolCall.parameters.set':
+      if (part && part.uid) {
+        const t = run.tools.get(part.uid) || { name: part.name, args: {} };
+        t.args = u.parameters || {};
+        run.tools.set(part.uid, t);
+      }
+      return;
+    case 'ng.message.completed':
+      if (u.error) fail('model', `${u.error.message || u.error.code || 'the model call failed'}`);
+      return;
+    default:
+  }
+}
+
+function onEntry(e) {
+  if (e.type !== 'message' || !e.message) return;
+  const msg = e.message;
+  if (msg.role === 'tool') {
+    for (const p of msg.parts || []) {
+      if (p.type !== 'toolCallResult') continue;
+      const t = run.tools.get(p.uniqueToolCallId) || { name: 'tool', args: {} };
+      run.tools.set(p.uniqueToolCallId, t);
+      t.result = resultText(p.result);
+      t.isError = !!(p.details && p.details.isError);
+      if (t.finished) endTool(p.uniqueToolCallId, t.isError, t.result);
+    }
+  } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
+    // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
+    for (const p of msg.parts || []) {
+      if (p.type === 'reasoning') delta('thinking_delta', p.text || (p.summary || []).join('\n'));
+      else if (p.type === 'text') delta('text_delta', p.text);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- elicitations (questions)
+
+let ask = null; // { id, requestId, steps, idx, answers, title, desc, askId, step }
+
+// Bionic messages are either rich-text part arrays or ICU-style localizable messages.
+function say(m) {
+  if (m == null) return '';
+  if (typeof m === 'string') return m;
+  if (Array.isArray(m)) return m.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+  const lm = m.localizableMessage;
+  if (!lm || !lm.descriptor) return '';
+  const values = lm.values || {};
+  const pv = m.partValues || {};
+  const arg = (name) => (pv[name] && pv[name].text != null ? pv[name].text : values[name] != null ? String(values[name]) : '');
+  const walk = (nodes) => nodes.map((n) => {
+    if (n.type === 0) return n.value;                       // literal
+    if (n.type === 1 || n.type === 2 || n.type === 3 || n.type === 4) return arg(n.value); // argument/number/date/time
+    if (n.type === 8) return walk(n.children || []);        // tag
+    if (n.options) { const o = n.options[values[n.value]] || n.options.other; return o ? walk(o.value || []) : ''; }
+    return '';
+  }).join('');
+  const dm = lm.descriptor.defaultMessage;
+  return Array.isArray(dm) ? walk(dm) : String(dm || '').replace(/\{(\w+)\}/g, (_, k) => arg(k));
+}
+
+const doc = (text) => ({ type: 'doc', content: String(text).split('\n').map((line) => ({ type: 'paragraph', ...(line ? { content: [{ type: 'text', text: line }] } : {}) })) });
+
+const SHELL_LABELS = { off: 'Off (no shell commands)', manualReview: 'Ask me before each command', autoReview: 'Auto-review commands', allowAll: 'Allow all commands' };
+const PERMISSION_LABELS = { allowOnce: 'Allow once', allowSession: 'Allow for this session', deny: 'Deny' };
+
+function onElicitation(v) {
+  if (!v) { ask = null; return; }  // answered or withdrawn (possibly in the Bionic app)
+  if (ask && ask.id === v.id) return;
+  ask = { id: v.id, requestId: v.requestId, steps: v.steps || [], idx: 0, answers: [], title: say(v.title), desc: say(v.description) };
+  if (Array.isArray(v.details)) ask.desc = [ask.desc, ...v.details.map(say)].filter(Boolean).join('\n');
+  nextStep();
+}
+
+// Turn one elicitation step into a phone question, or auto-answer it.
+function mapStep(st) {
+  const title = ask.title || 'Bionic is asking';
+  const message = [say(st.question), ask.desc].filter(Boolean).join('\n\n');
+  switch (st.type) {
+    case 'permission': {
+      const values = meta.answerEnums?.permission || Object.keys(PERMISSION_LABELS);
+      if (AUTO && values.includes('allowOnce')) return { auto: { type: 'permission', value: 'allowOnce', freeFormDocument: null } };
+      const opts = values.map((v) => ({ label: PERMISSION_LABELS[v] || v, value: v }));
+      return { kind: 'permission', opts, request: { method: 'select', title, message: message || 'Allow this?', options: opts.map((o) => o.label) } };
+    }
+    case 'choiceOrFreeForm': {
+      const choices = st.choices || [];
+      const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+      if (!opts.length) return { kind: 'choice', opts, request: { method: 'input', title, message, placeholder: '' } };
+      const fixed = opts.filter((o) => !o.freeForm);
+      if (fixed.length === 2 && /^yes\b/i.test(fixed[0].label) && /^no\b/i.test(fixed[1].label)) {
+        return { kind: 'choice', opts, yes: fixed[0], no: fixed[1], request: { method: 'confirm', title, message } };
+      }
+      return { kind: 'choice', opts, request: { method: 'select', title, message, options: opts.map((o) => o.label) } };
+    }
+    case 'firstShellWarning': {
+      const values = meta.answerEnums?.firstShellWarning || Object.keys(SHELL_LABELS);
+      const opts = values.map((v) => ({ label: SHELL_LABELS[v] || v, value: v }));
+      return { kind: 'shell', opts, request: { method: 'select', title: title || 'Shell commands', message: message || 'How should Bionic handle shell commands?', options: opts.map((o) => o.label) } };
+    }
+    case 'modelSpecifier':
+      return { kind: 'model', request: { method: 'select', title, message: `${message}\n\nPicking a model from the phone is not supported yet; choose it in the Bionic app or skip.`.trim(), options: [say(st.skipLabel) || 'Skip'] } };
+    case 'connectConnector':
+      return { kind: 'connector', request: { method: 'select', title, message: `${message}\n\nConnectors can only be connected in the Bionic app.`.trim(), options: ['Skip'] } };
+    default:
+      return null;
+  }
+}
+
+function nextStep() {
+  if (!ask) return;
+  if (ask.idx >= ask.steps.length) return submitAnswers();
+  const st = ask.steps[ask.idx];
+  const mapped = mapStep(st);
+  if (!mapped) {
+    fail('question', `Bionic asked a kind of question this bridge cannot answer yet ("${st.type}"). Answer it in the Bionic app.`);
+    ask = null;
+    return;
+  }
+  if (mapped.auto) { ask.answers.push(mapped.auto); ask.idx++; return nextStep(); }
+  ask.step = mapped;
+  ask.askId = `bionic-${ask.id}-${ask.idx}`;
+  out({ type: 'extension_ui_request', id: ask.askId, options: [], placeholder: '', ...mapped.request });
+}
+
+function answerFor(m, r) {
+  const find = (label) => (m.opts || []).find((o) => o.label.toLowerCase() === String(label).trim().toLowerCase());
+  switch (m.kind) {
+    case 'permission': {
+      if (r.cancelled) return { type: 'permission', value: 'deny', freeFormDocument: null };
+      const o = find(r.value);
+      // Free text means "no, and here is why"; Bionic passes the note to the agent.
+      return o ? { type: 'permission', value: o.value, freeFormDocument: null } : { type: 'permission', value: 'deny', freeFormDocument: doc(r.value) };
+    }
+    case 'choice': {
+      if (m.yes && 'confirmed' in r) return { type: 'choiceOrFreeForm', value: (r.confirmed ? m.yes : m.no).value, freeFormDocument: null };
+      const o = find(r.value);
+      if (o && !o.freeForm) return { type: 'choiceOrFreeForm', value: o.value, freeFormDocument: null };
+      const ff = (m.opts || []).find((x) => x.freeForm);
+      return { type: 'choiceOrFreeForm', value: ff ? ff.value : String(r.value), freeFormDocument: doc(r.value) };
+    }
+    case 'shell': {
+      const o = find(r.value) || m.opts.find((x) => x.value === r.value);
+      return { type: 'firstShellWarning', value: o ? o.value : 'manualReview', freeFormDocument: null };
+    }
+    case 'model': return { type: 'modelSpecifier', modelSpecifier: null };
+    case 'connector': return { type: 'connectConnector', connectorId: null };
+    default: return null;
+  }
+}
+
+function onAnswer(r) {
+  if (!ask || r.id !== ask.askId) { debug(`ignoring answer for ${r.id}`); return; }
+  // Cancelling a question Bionic must have answered stops the run (permissions just get denied).
+  if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return onAbort(); }
+  ask.answers.push(answerFor(ask.step, r));
+  ask.idx++;
+  nextStep();
+}
+
+async function submitAnswers() {
+  const a = ask;
+  ask = null;
+  try {
+    await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: a.answers } });
+  } catch (e) {
+    out({ type: 'response', success: false, command: 'submitElicitationResponse', error: e.message });
+  }
+}
+
+// ---------------------------------------------------------------- commands from the bridge
+
+let afterSettle = null; // a prompt to send once the interrupted run settles
+let chain = Promise.resolve();
+const queue = (fn) => { chain = chain.then(fn).catch((e) => warn(`unexpected: ${e.stack || e}`)); };
+
+async function sendPrompt(msg) {
+  const text = String(msg.message ?? '');
+  if (msg.images && msg.images.length) fail('images', 'Images are not supported in Bionic mode yet; only the text was sent.');
+  if (!text.trim()) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
+  const ok = await ensureAttached();
+  if (!ok) {
+    out({ type: 'response', success: false, command: 'prompt', error: lastAttachError || 'Bionic is not connected' });
+    if (!run.active) out({ type: 'agent_settled' }); // the bridge marked the session running; release it
+    return;
+  }
+  if (run.active) {
+    // Busy: hand it to Bionic's own queue as a steering message (delivered at the next step).
+    try {
+      const draft = doc(text);
+      await agent('rpc', 'enqueueUserTurn', { ...scope(), sessionId: bionic.sessionId, draft, isSteering: msg.streamingBehavior === 'steer' });
+    } catch (e) {
+      debug(`enqueueUserTurn failed (${e.message}); interrupting and resending`);
+      afterSettle = { message: text };
+      onAbort();
+    }
+    return;
+  }
+  try {
+    await ensureSession();
+  } catch (e) {
+    out({ type: 'response', success: false, command: 'prompt', error: `Could not open a Bionic session: ${e.message}` });
+    out({ type: 'agent_settled' });
+    return;
+  }
+  startRun();
+  appendAndRun(text, true);
+}
+
+// appendUserMessageAndRunUntilWaiting resolves when Bionic is waiting again; the run state stream
+// usually reports idle first, this is the backstop.
+function appendAndRun(text, mayRecreate) {
+  const g = run.gen;
+  const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts: [{ type: 'text', text }] } };
+  agent('rpc', 'appendUserMessageAndRunUntilWaiting', params).then(() => {
+    if (g !== run.gen) return;
+    run.rpcDone = true;
+    bionic.restored = false;
+    clearTimeout(run.idleTimer);
+    run.idleTimer = setTimeout(() => { if (g === run.gen && run.active && lastStatus !== 'running' && lastStatus !== 'retryBackoff') settle(run.interrupting); }, 1500);
+  }, async (e) => {
+    if (g !== run.gen) return;
+    if (mayRecreate && bionic.restored && !run.sawRunning && attached && /was not found|no such session|unknown session/i.test(e.message)) {
+      // The remembered Bionic session is probably gone (deleted in the app). Start a fresh one once.
+      debug(`restored session failed (${e.message}); creating a new one`);
+      bionic.sessionId = null;
+      saveMapping(null);
+      try { await ensureSession(); return appendAndRun(text, false); } catch (e2) { e = e2; }
+    }
+    if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
+    settle(run.interrupting);
+  });
+}
+
+function onAbort() {
+  ask = null;
+  // Not running: only answer if the bridge still thinks we are (keeps its abort-then-send path from waiting).
+  if (!run.active) { if (!idleAnnounced) out({ type: 'agent_settled', aborted: true }); return; }
+  if (run.interrupting) return;
+  run.interrupting = true;
+  const g = run.gen;
+  agent('rpc', 'interruptSession', { ...scope(), sessionId: bionic.sessionId }).catch((e) => {
+    if (g !== run.gen) return;
+    out({ type: 'response', success: false, command: 'abort', error: `Bionic did not accept the stop request: ${e.message}` });
+    settle(true);
+  });
+  run.abortTimer = setTimeout(() => settle(true), 20000); // never leave the phone stuck on "running"
+}
+
+function onLine(line) {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { out({ type: 'response', success: false, command: 'parse', error: 'Bad JSON on stdin' }); return; }
+  switch (msg.type) {
+    case 'prompt': queue(() => sendPrompt(msg)); return;
+    case 'abort':
+      // Ordered with prompts, so the bridge's "abort, then prompt" lands as stop-then-send.
+      queue(() => { if (run.active) afterSettle = null; onAbort(); });
+      return;
+    case 'extension_ui_response': queue(() => onAnswer(msg)); return;
+    case 'set_thinking_level': return; // Bionic keeps its own reasoning setting (phase 2)
+    default: out({ type: 'response', success: false, command: String(msg.type), error: `Bionic mode does not support "${msg.type}"` });
+  }
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+let shuttingDown = false;
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(attachTimer);
+  clearTimeout(rewatchTimer);
+  clearInterval(pingTimer);
+  if (run.active && run.interrupting) settle(true);
+  try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}
+  try { cdp.ws && cdp.ws.close(); } catch {}
+  process.exit(code);
+}
+
+let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  const lines = (buf + chunk).split('\n');
+  buf = lines.pop();
+  for (const l of lines) onLine(l.replace(/\r$/, ''));
+});
+process.stdin.on('end', () => { if (buf) onLine(buf); queue(() => shutdown(0)); });
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
+process.stdout.on('error', () => shutdown(0)); // bridge went away mid-write
+process.on('unhandledRejection', (e) => warn(`unhandled: ${(e && e.stack) || e}`));
+
+// Attach right away so problems (Bionic not running, wrong folder) show up before the first reply.
+if (typeof WebSocket === 'function') ensureAttached();

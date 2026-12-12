@@ -1,0 +1,111 @@
+[13:03:31 +   0.01s] adb: C:\Users\Kyle\AppData\Local\Microsoft\WinGet\Packages\Google.PlatformTools_Microsoft.Winget.Source_8wekyb3d8bbwe\platform-tools\adb.exe
+[13:03:31 +   0.20s] device: 56251FDCR00733  model: Pixel 10
+[13:03:31 +   0.45s] screen: 1080x2424
+[13:03:33 +   1.74s] IME: original default is com.touchtype.swiftkey/com.touchtype.KeyboardService
+[13:03:34 +   2.86s] IME: switched to org.fossify.keyboard/.services.SimpleKeyboardIME for typing
+[13:03:34 +   2.86s] PREFLIGHT: open the app and check the bridge is reachable from the phone
+[13:03:43 +  11.61s]   ok: PC online (2.5s)
+[13:03:44 +  12.86s] recorder: scrcpy.exe --no-window --no-playback --no-audio --stay-awake --record C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo\raw_phone.mkv --record-format mkv --video-bit-rate 5M --max-fps 30
+[13:03:46 +  14.86s] recorder running
+[13:03:46 +  14.86s] SCENE launch start
+[13:03:46 +  14.86s] STEP a. launch app
+[13:03:49 +  17.93s]   ok: app in foreground (2.7s)
+[13:03:52 +  20.66s] SCENE launch end (5.8s)
+[13:03:52 +  20.66s] SCENE home start
+[13:03:52 +  20.66s] STEP b. home screen, wait for the PC to show online
+[13:03:54 +  23.12s]   ok: PC row online (2.5s)
+[13:03:57 +  26.12s] SCENE home end (5.5s)
+[13:03:57 +  26.12s] SCENE chats start
+[13:03:57 +  26.12s] STEP c. open the PC
+[13:04:00 +  28.55s]   tap 'online' @(158,488) (attempt 1)
+[13:04:02 +  31.30s]   ok: c. open the PC verified (2.5s)
+[13:04:05 +  33.81s]   ok: connected (2.5s)
+[13:04:07 +  36.32s] SCENE chats end (10.2s)
+[13:04:07 +  36.32s] SCENE bionic start
+[13:04:07 +  36.32s] STEP d1. open Bionic
+[13:04:07 +  36.32s]   tap 'Bionic · desktop app chats' @(345,430) (attempt 1)
+[13:04:10 +  39.12s]   ok: d1. open Bionic verified (2.5s)
+[13:04:13 +  41.74s]   ok: Bionic projects loaded (2.6s)
+[13:04:13 +  41.74s] STEP d2. new chat in 'Orchestration'
+[13:04:13 +  41.74s]   tap 'New chat' @(929,457) (attempt 1)
+[13:04:15 +  44.36s]   ok: d2. new chat in 'Orchestration' verified (2.4s)
+[13:04:19 +  47.91s]   ok: message box (2.5s)
+[13:04:19 +  47.91s]   tap '' @(603,2266) (focus message box)
+[13:04:28 +  56.89s]   typed text verified
+[13:04:30 +  59.41s]   tap 'Send' @(996,1461) (send, attempt 1)
+[13:04:33 +  61.98s]   sent
+[13:04:34 +  62.60s]   hide keyboard
+[13:04:45 +  73.66s]   reply complete (10.4s)
+[13:04:47 +  76.16s] SCENE bionic end (39.8s)
+[13:04:47 +  76.16s] SCENE settings start
+[13:04:47 +  76.16s] STEP e1. open session settings
+[13:04:47 +  76.16s]   tap 'Bionic  ▾' @(346,284) (attempt 1)
+[13:04:50 +  78.76s]   ok: e1. open session settings verified (2.3s)
+[13:04:52 +  81.26s] STEP e2. close settings
+[13:04:52 +  81.26s]   tap 'Done' @(821,1991) (attempt 1)
+[13:04:55 +  83.99s]   ok: e2. close settings verified (2.5s)
+[13:04:56 +  84.59s] SCENE settings end (8.4s)
+[13:04:56 +  84.59s] SCENE files start
+[13:04:56 +  84.59s] STEP f1. open side panel
+[13:04:56 +  84.59s]   tap 'Chat options' @(1006,257) (attempt 1)
+[13:04:58 +  87.31s]   ok: f1. open side panel verified (2.4s)
+[13:05:01 +  89.91s]   ok: hello.txt listed (2.6s)
+[13:05:04 +  92.51s]   artifacts panel: folder C:\Users\Kyle\.lmstudio\apps\bionic\projects\635e2fda-18a1-5f72-b988-792a1a749cac\workspace; listed: ['hello.txt']
+[13:05:06 +  95.12s]   hello.txt is already saved on the phone (earlier take): opening it
+[13:05:06 +  95.12s] STEP f1b. open hello.txt
+[13:05:06 +  95.12s]   tap 'hello.txt' @(510,689) (attempt 1)
+[13:05:09 +  97.79s]   ok: f1b. open hello.txt verified (2.5s)
+[13:05:11 + 100.30s] STEP f1c. close the viewer
+[13:05:11 + 100.30s]   tap 'Close' @(995,257) (attempt 1)
+[13:05:14 + 103.12s]   ok: f1c. close the viewer verified (2.5s)
+[13:05:15 + 104.13s] STEP f2. close side panel
+[13:05:15 + 104.13s]   tap 'Close' @(1006,247) (attempt 1)
+[13:05:18 + 106.81s]   ok: f2. close side panel verified (2.4s)
+[13:05:18 + 106.81s] SCENE files end (22.2s)
+[13:05:18 + 106.81s] SCENE vibe start
+[13:05:20 + 109.39s] STEP g0. back to chat list
+[13:05:20 + 109.39s]   tap 'Back' @(74,257) (attempt 1)
+[13:05:23 + 112.23s]   ok: g0. back to chat list verified (2.6s)
+[13:05:23 + 112.23s] STEP g1. new session
+[13:05:23 + 112.23s]   tap '' @(838,2245) (attempt 1)
+[13:05:26 + 114.77s]   ok: g1. new session verified (2.3s)
+[13:05:30 + 118.71s]   tap 'Vibe (Claude API)' @(452,1489) (pick the Claude API harness)
+[13:05:37 + 126.49s]   tap 'Type a folder name or a path, e.g. C:\\Prog…' @(435,1398) (folder field)
+[13:05:43 + 132.03s]   tap 'Open this path' @(975,1399) (open the typed folder)
+[13:05:44 + 133.37s]   hide keyboard
+[13:05:48 + 136.68s]   ok: folder set to demo (2.5s)
+[13:05:54 + 143.23s]   ok: Start button enabled (2.4s)
+[13:05:54 + 143.23s] STEP g2. start the Claude API chat
+[13:05:54 + 143.23s]   tap 'Start in demo' @(540,2104) (attempt 1)
+[13:05:57 + 145.94s]   ok: g2. start the Claude API chat verified (2.5s)
+[13:05:58 + 146.94s] STEP g3. open model picker
+[13:05:58 + 146.94s]   tap 'Claude opus · effort high · spends credits  ▾' @(585,284) (attempt 1)
+[13:06:01 + 149.63s]   ok: g3. open model picker verified (2.5s)
+[13:06:04 + 153.14s]   tap 'haiku' @(264,777) (model haiku)
+[13:06:06 + 154.82s] STEP g4. close model picker
+[13:06:08 + 157.37s]   tap 'Done' @(821,1956) (attempt 1)
+[13:06:11 + 160.18s]   ok: g4. close model picker verified (2.5s)
+[13:06:14 + 162.74s]   model line: Claude haiku · effort high · spends credits  ▾
+[13:06:16 + 165.30s]   ok: message box (2.6s)
+[13:06:16 + 165.30s]   tap '' @(603,2266) (focus message box)
+[13:06:24 + 172.81s]   typed text verified
+[13:06:26 + 175.31s]   tap 'Send' @(996,1461) (send, attempt 1)
+[13:06:29 + 177.92s]   sent
+[13:06:30 + 178.58s]   hide keyboard
+[13:06:33 + 181.92s]   reply complete (2.6s)
+[13:06:35 + 184.42s] SCENE vibe end (77.6s)
+[13:06:35 + 184.42s] SCENE end start
+[13:06:38 + 187.02s] STEP h1. back to chat list
+[13:06:38 + 187.02s]   tap 'Back' @(74,257) (attempt 1)
+[13:06:41 + 189.78s]   ok: h1. back to chat list verified (2.5s)
+[13:06:42 + 190.98s] STEP h2. back to computers
+[13:06:42 + 190.98s]   tap 'Disconnect' @(74,257) (attempt 1)
+[13:06:45 + 193.74s]   ok: h2. back to computers verified (2.5s)
+[13:06:47 + 195.74s] SCENE end end (11.3s)
+[13:06:50 + 199.24s] recorder: stopping (ending the device-side stream so scrcpy finalizes the file)
+[13:06:51 + 199.70s] recorder: exited (2)
+[13:06:51 + 199.77s] recorder: raw_phone.mp4 8.3 MB
+[13:06:51 + 199.83s] sync: start-aligned; end of file is -5.17s short of the stop request
+[13:06:51 + 199.83s] scenes.json written (8 scenes, 9 blur windows, video 180.0s)
+[13:06:51 + 199.83s] done. skipped: nothing
+[13:06:52 + 200.68s] IME: restored com.touchtype.swiftkey/com.touchtype.KeyboardService
