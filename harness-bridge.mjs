@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.33';
+const VERSION = '1.5.34';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2671,6 +2671,16 @@ async function handle(c, raw) {
         pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's effort in place, so a new chat is starting with ${level} effort` });
         const ns = createBionicSession(c, { project: s.bionicProject, effort: level }, 'create-in');
         return reply({ t: 'created', session: summary(ns) });
+      }
+      case 'bionic-set-shell-mode': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic') throw new Error('This is not a Bionic chat open on the bridge');
+        const t = bionicTarget(msg, need);
+        const mode = String(msg.mode ?? '').trim();
+        if (!['off', 'manualReview', 'autoReview', 'allowAll'].includes(mode)) throw new Error(`Unknown approval method: ${mode || '(empty)'}`);
+        const r = await bionicOneShot(['--set-shell-mode', t.project, t.sessionId, mode]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', shellMode: r.shellMode });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
