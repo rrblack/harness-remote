@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.34';
+const VERSION = '1.5.35';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2681,6 +2681,12 @@ async function handle(c, raw) {
         const r = await bionicOneShot(['--set-shell-mode', t.project, t.sessionId, mode]);
         if (!r.ok) throw new Error(r.error);
         return reply({ t: 'ok', shellMode: r.shellMode });
+      }
+      case 'bionic-get-chat-status': {
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--chat-status', t.project, t.sessionId]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort: String(r.effort ?? '') });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
