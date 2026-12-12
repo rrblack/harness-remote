@@ -523,15 +523,17 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     suspend fun bionicSideChatIn(project: String, session: String): SessionSummary =
         adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("project", project); put("session", session) })
 
-    /** Bionic cannot change an existing chat's model or effort, so these start a new chat in the same project. */
+    /** Bionic cannot change an existing chat's MODEL, so a model switch starts a new chat in the same project. Effort changes in place - see bionicSetEffort below. */
     suspend fun bionicNewChatWithModel(id: String, model: String, effort: String = ""): SessionSummary =
         adopt(request("bionic-set-model", timeoutMs = 45_000) {
             put("id", id); put("model", model)
             if (effort.isNotBlank()) put("effort", effort)
         })
 
-    suspend fun bionicNewChatWithEffort(id: String, level: String): SessionSummary =
-        adopt(request("bionic-set-effort", timeoutMs = 45_000) { put("id", id); put("level", level) })
+    /** Sets this chat's effort IN PLACE (no new chat): bridge -> driver -> Bionic setSessionModel(reasoningLevel). */
+    suspend fun bionicSetEffort(id: String, level: String) {
+        request("bionic-set-effort", timeoutMs = 45_000) { put("id", id); put("level", level) }
+    }
 
     /** Streams one file from the computer to the app cache. The bridge checks the token and confines the path to its roots. */
     suspend fun downloadFile(path: String, dest: java.io.File): java.io.File = withContext(Dispatchers.IO) {

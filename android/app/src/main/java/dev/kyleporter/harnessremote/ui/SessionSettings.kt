@@ -76,6 +76,8 @@ fun SessionSettingsDialog(
     onBionicDownload: (path: String) -> Unit = {},
     /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). */
     onApprovalMode: ((mode: String) -> Unit)? = null,
+    /** Bionic chats only: sets this chat's effort IN PLACE (Bionic setSessionModel) - no new chat needed. */
+    onBionicEffort: ((level: String) -> Unit)? = null,
     /** Bionic: the chat's real current approval method as reported by the bridge ("" = unknown). */
     bionicApprovalMode: String = "",
     /** Bionic: the chat's effort as Bionic reports it ("" = default or unknown). */
@@ -88,6 +90,7 @@ fun SessionSettingsDialog(
     var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
     var approvalSel by remember { mutableStateOf<String?>(null) }
+    var bionicEffortSel by remember { mutableStateOf<String?>(null) } // optimistic highlight for the effort chips
     LaunchedEffect(Unit) {
         runCatching { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
     }
@@ -120,8 +123,24 @@ fun SessionSettingsDialog(
                         }
                     }
                     Text("How command approvals are handled for this chat. Off means the guard alone decides and no confirm card appears.", color = Gray, fontSize = 11.sp)
+                }
+                if (bionic && onBionicEffort != null) {
+                    // The chat's own effort, changed IN PLACE via Bionic setSessionModel - no new chat needed.
+                    // Same optimistic pattern as approvalSel: the tap highlights immediately, the bridge write follows.
+                    Text("EFFORT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    val currentBionicEffort = bionicEffortSel ?: bionicCurrentEffort
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        (bionicEffortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
+                            FilterChip(
+                                selected = currentBionicEffort == level,
+                                onClick = { bionicEffortSel = level; onBionicEffort(level) },
+                                label = { Text(level, fontSize = 12.sp) },
+                                colors = chipColors,
+                            )
+                        }
+                    }
                     Text(
-                        if (bionicCurrentEffort.isNotBlank()) "This chat runs at effort: ${bionicCurrentEffort}." else "This chat uses Bionic's default effort.",
+                        if (bionicCurrentEffort.isNotBlank()) "How much this chat's model thinks. Applies right away - no new chat." else "This chat uses Bionic's default effort. Tap a level to set one - it applies right away.",
                         color = Gray, fontSize = 11.sp,
                     )
                 }
@@ -264,7 +283,7 @@ private fun BionicSection(
     LaunchedEffect(levels) { if (effort.isNotEmpty() && effort !in levels) effort = "" } // never keep a level this Bionic would drop
 
     Text("NEW CHAT WITH…", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    Text("Bionic can't change this chat's model or effort. Pick them here to start a new chat in the same project; this one stays as it is.", color = Gray, fontSize = 11.sp)
+    Text("A chat's model cannot be changed in place, so picking one here starts a new chat in the same project. Effort needs no new chat - use the EFFORT chips above.", color = Gray, fontSize = 11.sp)
     when (val m = knownModels) {
         null -> Text(modelsErr ?: "Loading models…", color = Gray, fontSize = 13.sp)
         else -> if (m.isEmpty()) {
