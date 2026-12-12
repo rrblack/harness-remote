@@ -76,6 +76,10 @@ fun SessionSettingsDialog(
     onBionicDownload: (path: String) -> Unit = {},
     /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). */
     onApprovalMode: ((mode: String) -> Unit)? = null,
+    /** Bionic: the chat's real current approval method as reported by the bridge ("" = unknown). */
+    bionicApprovalMode: String = "",
+    /** Bionic: the chat's effort as Bionic reports it ("" = default or unknown). */
+    bionicCurrentEffort: String = "",
     onDismiss: () -> Unit,
     onModel: (model: String, provider: String) -> Unit,
     onEffort: (level: String) -> Unit,
@@ -105,10 +109,11 @@ fun SessionSettingsDialog(
                     // takes effect in the desktop app immediately too. Bionic does not report the current
                     // mode in its list, so the chips highlight what was picked here this session.
                     Text("APPROVAL METHOD", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    val currentApproval = approvalSel ?: bionicApprovalMode
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("off" to "Off", "manualReview" to "Manual review", "autoReview" to "Auto review", "allowAll" to "Allow all").forEach { (value, label) ->
                             FilterChip(
-                                selected = approvalSel == value,
+                                selected = currentApproval == value,
                                 onClick = { approvalSel = value; onApprovalMode(value) },
                                 label = { Text(label, fontSize = 12.sp) },
                                 colors = chipColors,
@@ -116,6 +121,10 @@ fun SessionSettingsDialog(
                         }
                     }
                     Text("How command approvals are handled for this chat. Off means the guard alone decides and no confirm card appears.", color = Gray, fontSize = 11.sp)
+                    Text(
+                        if (bionicCurrentEffort.isNotBlank()) "This chat runs at effort: ${bionicCurrentEffort}." else "This chat uses Bionic's default effort.",
+                        color = Gray, fontSize = 11.sp,
+                    )
                 }
                 if (apiModels != null) {
                     // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
