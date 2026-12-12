@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -105,7 +107,19 @@ private fun parseBlocks(md: String): List<Block> {
                 val marker = m.groupValues[2].let { if (it.first().isDigit()) it else "•" }
                 out += Block.Bullet(marker, m.groupValues[1].length / 2, m.groupValues[3])
             }
-            trimmed.startsWith(">") -> { endPara(); out += Block.Quote(trimmed.removePrefix(">").trim()) }
+            trimmed.startsWith(">") -> {
+                // A whole run of consecutive ">" lines is ONE blockquote. Empty ">" lines are paragraph
+                // breaks inside it: dropped, not rendered (they used to show as stray vertical bars).
+                endPara()
+                val sb = StringBuilder()
+                while (i < lines.size && lines[i].trim().startsWith(">")) {
+                    val t = lines[i].trim().removePrefix(">").trim()
+                    if (t.isNotEmpty()) { if (sb.isNotEmpty()) sb.append('\n'); sb.append(t) }
+                    i++
+                }
+                i-- // the loop's i++ steps past the last quote line
+                if (sb.isNotEmpty()) out += Block.Quote(sb.toString())
+            }
             startsTable(lines, i) -> {
                 endPara()
                 val header = tableCells(lines[i]).orEmpty()
@@ -211,8 +225,8 @@ fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.
                     Text(b.marker, color = Gray, fontSize = fontSize, modifier = Modifier.width(if (b.marker == "•") 16.dp else 24.dp))
                     Text(inlineMarkdown(b.text, onLink = onLink), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
                 }
-                is Block.Quote -> Row {
-                    Box(Modifier.width(3.dp).height(20.dp).background(Gray.copy(alpha = 0.5f)))
+                is Block.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
+                    Box(Modifier.width(3.dp).fillMaxHeight().background(Gray.copy(alpha = 0.5f)))
                     Text(inlineMarkdown(b.text, onLink = onLink), color = Gray, fontSize = fontSize, fontStyle = FontStyle.Italic, modifier = Modifier.padding(start = 8.dp))
                 }
                 is Block.Code -> Box(
