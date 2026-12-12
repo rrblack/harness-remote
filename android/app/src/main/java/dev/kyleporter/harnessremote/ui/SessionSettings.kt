@@ -40,6 +40,7 @@ import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
 import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.parseBionicList
+import dev.kyleporter.harnessremote.net.saneModelNames
 import kotlinx.coroutines.launch
 import dev.kyleporter.harnessremote.net.EFFORT_LEVELS
 import dev.kyleporter.harnessremote.net.ModelCatalog
@@ -278,12 +279,9 @@ private fun BionicSection(
             .onSuccess { catalog = it }
             .onFailure { modelsErr = it.message ?: "Could not read Bionic's models" }
     }
-    // Models offered as chips: every model already in use in Bionic, plus Bionic's enabled external
-    // API models (e.g. a local Basalt engine) which no existing chat shows.
-    val knownModels = catalog?.let {
-        val inUse = it.sessionsByProject.values.flatten().map { chat -> chat.model }
-        ((inUse + it.externalModels).filter { s -> s.isNotBlank() }.distinct())
-    }
+    // Models offered as chips: usable models in use in Bionic, plus Bionic's enabled external API
+    // models (e.g. a local Basalt engine) which no existing chat shows. Stale names are filtered out.
+    val knownModels = catalog?.let { saneModelNames(it.sessionsByProject.values.flatten().map { chat -> chat.model }, it.externalModels) }
     val levels = catalog?.effortLevels?.ifEmpty { null } ?: helloEffortLevels ?: BIONIC_FALLBACK_EFFORTS
     LaunchedEffect(levels) { if (effort.isNotEmpty() && effort !in levels) effort = "" } // never keep a level this Bionic would drop
 

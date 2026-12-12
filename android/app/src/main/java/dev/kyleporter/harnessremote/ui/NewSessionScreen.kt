@@ -56,7 +56,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.Route
+import dev.kyleporter.harnessremote.net.BionicCatalog
+import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.parseBionicList
+import dev.kyleporter.harnessremote.net.saneModelNames
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.ModelCatalog
 import dev.kyleporter.harnessremote.net.providerLabel
@@ -123,6 +127,23 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     }
 
     val harness = harnesses.find { it.id == harnessId }
+    val isBionic = harness?.id == "bionic"
+    var bCatalog by remember { mutableStateOf<BionicCatalog?>(null) }
+    var bProject by remember { mutableStateOf<String?>(null) }
+    var bModel by remember { mutableStateOf("") }
+    var bEffort by remember { mutableStateOf("") }
+    var bErr by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(isBionic) {
+        if (!isBionic || bCatalog != null) return@LaunchedEffect
+        runCatching { parseBionicList(client.bionicList()) }
+            .onSuccess { c -> bCatalog = c; bProject = c.projects.firstOrNull()?.id }
+            .onFailure { bErr = it.message ?: "Could not read Bionic's projects" }
+    }
+    // A level Bionic would drop for a new chat is never offered selected.
+    LaunchedEffect(bEffort, harness) {
+        val levels = harness?.effortLevels ?: BIONIC_FALLBACK_EFFORTS
+        if (bEffort.isNotEmpty() && bEffort !in levels) bEffort = ""
+    }
 
     LaunchedEffect(harnessId, catalog) {
         val providers = harness?.models ?: return@LaunchedEffect
@@ -227,7 +248,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                 )
             }
 
-            if (harness?.mode == "rpc") {
+            if (harness?.mode == "rpc" && !isBionic) {
                 Section("Permissions")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -258,6 +279,54 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                 }
             }
 
+            if (isBionic) {
+                Section("Bionic project")
+                val bc = bCatalog
+                when {
+                    bErr != null -> Text(bErr!!, color = Red, fontSize = 13.sp)
+                    bc == null -> Text("Loading Bionic's projects…", color = Gray, fontSize = 13.sp)
+                    else -> {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            bc.projects.forEach { p ->
+                                FilterChip(
+                                    selected = bProject == p.id,
+                                    onClick = { bProject = p.id },
+                                    label = { Text(p.name, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
+                                )
+                            }
+                        }
+                        Section("Model (optional)")
+                        val offered = saneModelNames(bc.sessionsByProject.values.flatten().map { it.model }, bc.externalModels)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            offered.forEach { m ->
+                                FilterChip(
+                                    selected = bModel == m,
+                                    onClick = { bModel = if (bModel == m) "" else m },
+                                    label = { Text(m, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = bModel, onValueChange = { bModel = it },
+                            label = { Text("Model name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        )
+                        Section("Effort (optional)")
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            (harness?.effortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
+                                FilterChip(
+                                    selected = bEffort == level,
+                                    onClick = { bEffort = if (bEffort == level) "" else level },
+                                    label = { Text(level, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
+                                )
+                            }
+                        }
+                        Text("A new chat's model cannot be changed in place, so picking one here is permanent for that chat. Effort can be changed later, in the chat's settings.", color = Gray, fontSize = 11.sp)
+                    }
+                }
+            } else {
             Section("Project folder")
             if (recent.isNotEmpty()) {
                 Text("Recent", color = Gray, fontSize = 12.sp)
@@ -350,6 +419,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                     }
                 }
             } ?: Text(folderError ?: "Loading…", color = if (folderError != null) Red else Gray)
+            }
 
             Section("Title (optional)")
             OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -359,17 +429,23 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
             Spacer(Modifier.height(4.dp))
             Button(
                 modifier = Modifier.fillMaxWidth().height(48.dp),
-                enabled = !busy && harness?.available == true && listing != null && (!harness.requiresModel || model.isNotBlank()),
+                enabled = !busy && harness?.available == true && (if (isBionic) bProject != null else listing != null) && (!harness.requiresModel || model.isNotBlank()),
                 onClick = {
                     val h = harness ?: return@Button
-                    val dir = listing?.path ?: return@Button
                     busy = true
                     error = null
                     scope.launch {
                         try {
-                            val s = client.create(h.id, dir, if (h.models != null) model else "", if (h.models != null) provider else "", title, askPermission, review)
-                            hub.rememberFolder(client.server.id, dir)
-                            hub.route.value = Route.Session(s.id)
+                            if (isBionic) {
+                                val proj = bProject ?: return@launch
+                                val s = client.bionicCreate(proj, bModel.trim(), bEffort, title)
+                                hub.route.value = Route.Session(s.id)
+                            } else {
+                                val dir = listing?.path ?: return@launch
+                                val s = client.create(h.id, dir, if (h.models != null) model else "", if (h.models != null) provider else "", title, askPermission, review)
+                                hub.rememberFolder(client.server.id, dir)
+                                hub.route.value = Route.Session(s.id)
+                            }
                         } catch (e: Exception) {
                             error = e.message
                         } finally {
@@ -377,7 +453,10 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                         }
                     }
                 },
-            ) { Text("Start in ${listing?.path?.let(::baseName) ?: "…"}") }
+            ) {
+                val dest = if (isBionic) bCatalog?.projects?.find { it.id == bProject }?.name else listing?.path?.let(::baseName)
+                Text(if (isBionic) "Start in $dest" else "Start in ${dest ?: "…"}")
+            }
             TextButton(onClick = { hub.route.value = Route.Sessions }, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = Gray) }
         }
     }

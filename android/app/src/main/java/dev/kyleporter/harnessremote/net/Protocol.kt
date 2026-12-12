@@ -377,6 +377,16 @@ data class BionicCatalog(
 /** Used when neither bionic-list nor hello has said which levels Bionic accepts: levels every Bionic takes. */
 val BIONIC_FALLBACK_EFFORTS = listOf("low", "medium", "high")
 
+/**
+ * Model names worth offering as chips: Bionic's enabled external API models, plus in-use names that
+ * look like indexed models ("publisher/name"). Drops stale names (external entries renamed or deleted
+ * in Bionic, which no chat can run on anymore) and file paths that got stored as a model id.
+ */
+fun saneModelNames(inUse: List<String>, external: List<String>): List<String> =
+    (inUse + external)
+        .filter { it.isNotBlank() && (it in external || ('/' in it && !it.endsWith(".gguf"))) }
+        .distinct()
+
 fun parseBionicList(o: JSONObject): BionicCatalog {
     val projects = o.optJSONArray("projects").mapObjects { BionicProject(it.str("id"), it.str("name").ifBlank { "Untitled project" }) }
     val byProject = o.optJSONObject("sessionsByProject")

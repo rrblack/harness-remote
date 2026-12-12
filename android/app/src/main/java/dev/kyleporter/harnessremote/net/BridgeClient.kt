@@ -302,7 +302,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         adopt(request("bionic-open") { put("project", project); put("session", session); put("title", title) })
 
     /** Starts a new chat in a Bionic project. */
-    suspend fun bionicCreate(project: String): SessionSummary = adopt(request("bionic-create") { put("project", project) })
+    /** New chat in a Bionic project. Model/effort are optional; a model cannot be changed in place later, effort can. */
+    suspend fun bionicCreate(project: String, model: String = "", effort: String = "", title: String = ""): SessionSummary =
+        adopt(request("bionic-create", timeoutMs = 60_000) {
+            put("project", project)
+            if (model.isNotBlank()) put("model", model)
+            if (effort.isNotBlank()) put("effort", effort)
+            if (title.isNotBlank()) put("title", title)
+        })
 
     suspend fun bionicNewProject(name: String, folder: String): JSONObject =
         request("bionic-new-project", timeoutMs = 45_000) { put("name", name); put("folder", folder) }
