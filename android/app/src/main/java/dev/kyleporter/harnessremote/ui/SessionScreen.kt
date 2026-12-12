@@ -749,14 +749,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             bionicCreating = bionicCreating,
             bionicError = bionicError,
             onBionicNewChat = { model, effort ->
-                // Its own in-flight state (not the session's busy flag): one request at a time, and a failure
-                // is shown inside the dialog. On success the new chat opens and a snackbar says what it got.
-                if (!bionicCreating) {
+                // Effort-only: Bionic CAN change this chat's effort in place (setSessionModel), so no new
+                // chat is needed - set it right here. A model choice still starts a new chat in the project.
+                if (model.isBlank()) {
+                    act { client.bionicSetEffort(id, effort); snackbar.showSnackbar("Effort set to $effort") }
+                } else if (!bionicCreating) {
                     bionicCreating = true
                     bionicError = null
                     scope.launch {
                         val r = runCatching {
-                            if (model.isNotBlank()) client.bionicNewChatWithModel(id, model, effort) else client.bionicNewChatWithEffort(id, effort)
+                            client.bionicNewChatWithModel(id, model, effort)
                         }
                         bionicCreating = false
                         r.onSuccess { ns ->
@@ -777,6 +779,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onModel = { model, provider -> act { client.setModel(id, model, provider) } },
             onEffort = { level -> act { client.setEffort(id, level) } },
             onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
+            onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated") } } else null,
             bionicApprovalMode = if (isBionic) bionicApprovalNow else "",
             bionicCurrentEffort = if (isBionic) bionicEffortNow else "",
             showReviewer = harness.mode == "rpc" && !isBionic,
