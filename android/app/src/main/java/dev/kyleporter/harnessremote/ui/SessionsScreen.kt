@@ -37,6 +37,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -57,10 +59,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.Route
+import dev.kyleporter.harnessremote.net.BionicChat
+import dev.kyleporter.harnessremote.net.BionicProject
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.SessionSummary
 import dev.kyleporter.harnessremote.net.baseName
+import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
@@ -82,6 +87,21 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
+    var tab by remember { mutableStateOf(0) } // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar)
+    var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
+    var bionicCatalog by remember { mutableStateOf<dev.kyleporter.harnessremote.net.BionicCatalog?>(null) }
+
+    // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
+    fun openDesktop(p: BionicProject, chat: BionicChat) {
+        if (busy != null) return
+        busy = "Opening ${chat.name}…"
+        scope.launch {
+            runCatching { client.bionicOpen(p.id, chat.id, chat.name) }
+                .onSuccess { hub.route.value = Route.Session(it.id) }
+                .onFailure { snackbar.showSnackbar(it.message ?: "Could not open the chat", withDismissAction = true) }
+            busy = null
+        }
+    }
 
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
@@ -94,7 +114,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         if (!bionic || conn != ConnState.Connected) return
         scope.launch { runCatching { client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", force) } } }
     }
-    LaunchedEffect(conn, bionic) { syncBionicNames() }
+    fun loadBionicCatalog() {
+        if (!bionic || conn != ConnState.Connected) return
+        scope.launch { runCatching { parseBionicList(client.bionicList()) }.onSuccess { bionicCatalog = it } }
+    }
+    LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
 
     Scaffold(
         containerColor = Black,
@@ -115,6 +139,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         if (conn == ConnState.Connected) {
                             scope.launch { runCatching { client.request("list") } }
                             syncBionicNames(force = true)
+                            loadBionicCatalog()
                         } else client.reconnectNow()
                     }) { Icon(Icons.Filled.Refresh, "Refresh") }
                 },
@@ -122,7 +147,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             )
         },
         floatingActionButton = {
-            if (conn == ConnState.Connected) {
+            if (conn == ConnState.Connected && tab == 0) {
                 ExtendedFloatingActionButton(
                     onClick = { hub.route.value = Route.NewSession },
                     icon = { Icon(Icons.Filled.Add, null) },
@@ -134,34 +159,59 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         },
     ) { pad ->
         val failed = conn as? ConnState.Failed
-        when {
-            failed != null -> Column(Modifier.fillMaxSize().padding(pad).padding(24.dp), verticalArrangement = Arrangement.Center) {
+        if (failed != null) {
+            Column(Modifier.fillMaxSize().padding(pad).padding(24.dp), verticalArrangement = Arrangement.Center) {
                 Text(failed.reason, color = Red)
                 TextButton(onClick = { hub.disconnect() }) { Text("Back to computers") }
             }
-            sessions.isEmpty() -> Column(Modifier.fillMaxSize().padding(pad).padding(24.dp), verticalArrangement = Arrangement.Center) {
-                if (bionic) {
-                    BionicCard { hub.route.value = Route.Bionic }
-                    Spacer(Modifier.height(16.dp))
+        } else {
+            // Every chat on the phone and on the PC in one flat list, newest first. Desktop-only Bionic
+            // chats (never opened through the bridge) join in; tapping one attaches it and opens it.
+            val rows = remember(sessions, bionicCatalog) {
+                val attached = sessions.filter { it.bionicSession.isNotBlank() }.map { it.bionicSession }.toSet()
+                val desktop = bionicCatalog?.projects.orEmpty().flatMap { p ->
+                    bionicCatalog?.sessionsByProject?.get(p.id).orEmpty()
+                        .filter { it.id !in attached }
+                        .map { chat ->
+                            ChatRow.Desktop(
+                                key = "d:${p.id}:${chat.id}",
+                                title = chat.name.ifBlank { "Untitled chat" },
+                                subtitle = chatSubtitle(p, chat),
+                                updatedAt = chat.updatedAt,
+                                project = p, chat = chat,
+                            )
+                        }
                 }
-                Text("No sessions yet", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Start one with New session: pick a harness, a local model and a project folder.",
-                    color = Gray,
-                )
-                hello?.let { h ->
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        h.harnesses.joinToString("\n") { "${if (it.available) "●" else "○"} ${it.name}${if (it.available) "" else "  (${it.reason ?: "not installed"})"}" },
-                        fontFamily = Mono, fontSize = 13.sp, color = Gray,
-                    )
-                }
+                (sessions.map { ChatRow.Bridge(key = it.id, s = it) } + desktop)
+                    .sortedByDescending { when (it) { is ChatRow.Bridge -> it.s.updatedAt; is ChatRow.Desktop -> it.updatedAt } }
             }
-            else -> LazyColumn(Modifier.fillMaxSize().padding(pad), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
-                if (bionic) item(key = "bionic-hub") { BionicCard { hub.route.value = Route.Bionic } }
-                items(sessions, key = { it.id }) { s ->
-                    Card(
+            Column(Modifier.fillMaxSize().padding(pad)) {
+                TabRow(selectedTabIndex = tab, containerColor = Black, contentColor = OffWhite) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Chats") })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, enabled = bionic, text = { Text("Projects") })
+                }
+                if (tab == 1 && bionic) {
+                    BionicScreen(hub, client, embedded = true)
+                } else if (rows.isEmpty()) {
+                    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+                        Text("No sessions yet", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(8.dp))
+                        Text("Start one with New session, or chat in Bionic on your PC and it shows up here.", color = Gray)
+                        hello?.let { h ->
+                            Spacer(Modifier.height(16.dp))
+                            Text(
+                                h.harnesses.joinToString("\n") { "${if (it.available) "●" else "○"} ${it.name}${if (it.available) "" else "  (${it.reason ?: "not installed"})"}" },
+                                fontFamily = Mono, fontSize = 13.sp, color = Gray,
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
+                        items(rows, key = { it.key }) { row ->
+                            when (row) {
+                                is ChatRow.Bridge -> {
+                                    val s = row.s
+                                    Card(
                         // Tap opens the chat; a long press (or the menu on the right) renames it.
                         Modifier.fillMaxWidth().padding(bottom = 10.dp).combinedClickable(
                             onClick = { hub.route.value = Route.Session(s.id) },
@@ -210,6 +260,27 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
                                 color = Gray, fontSize = 11.sp,
                             )
+                        }
+                    }
+                                }
+                                is ChatRow.Desktop -> Card(
+                                    Modifier.fillMaxWidth().padding(bottom = 10.dp).combinedClickable(
+                                        onClick = { openDesktop(row.project, row.chat) },
+                                    ),
+                                    colors = CardDefaults.cardColors(containerColor = Surface),
+                                ) {
+                                    Column(Modifier.padding(14.dp)) {
+                                        Text(row.title, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(row.subtitle, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
+                                            color = Gray, fontSize = 11.sp,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -265,20 +336,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
 }
 
-/** Entry to the Bionic hub: every project and chat of the Bionic desktop app on this computer. */
-@Composable
-private fun BionicCard(onClick: () -> Unit) {
-    Card(
-        Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(containerColor = Surface),
-        border = BorderStroke(1.dp, Red.copy(alpha = 0.6f)),
-    ) {
-        Column(Modifier.padding(14.dp)) {
-            Text("Bionic · desktop app chats", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            Spacer(Modifier.height(4.dp))
-            Text("All projects and chats on this PC", color = Gray, fontSize = 12.sp)
-        }
-    }
+/** One row of the home list: a bridge session, or a Bionic chat that never ran through the bridge. */
+private sealed interface ChatRow {
+    val key: String
+    data class Bridge(override val key: String, val s: SessionSummary) : ChatRow
+    data class Desktop(override val key: String, val title: String, val subtitle: String, val updatedAt: Long, val project: BionicProject, val chat: BionicChat) : ChatRow
 }
 
 @Composable
