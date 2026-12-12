@@ -32,6 +32,8 @@ val Black = Color(0xFF080808)
 val Surface = Color(0xFF111111)
 val SurfaceHigh = Color(0xFF1A1A1A)
 val Red = Color(0xFFE63946)
+/** Same hue, darker: large filled surfaces (FAB) where the bright red glares. */
+val RedDeep = Color(0xFFB3212B)
 val OffWhite = Color(0xFFF2EEEA)
 val Gray = Color(0xFF888888)
 val Green = Color(0xFF3DDC84)
