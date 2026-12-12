@@ -188,7 +188,12 @@ fun cleanTerminal(raw: String): String {
 
 private const val MAX_BLOCK = 6000
 
-private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+// Incremental builder: events arrive append-only (BridgeClient appends each bridge push), so the stable
+// item list, the open text buffer and the tool/ask index maps persist across builds and only the NEW
+// events are folded in each time. A full rebuild happens only when the incoming list is not a plain
+// extension of the previous one (resubscribe/resync) or the interactive mode changed. This is what
+// keeps fast streaming from re-copying the whole chat's text on every 80 ms batch.
+private class ItemBuilder(val interactive: Boolean) {
     val out = ArrayList<Item>()
     val buf = StringBuilder()
     var bufKey = ""
@@ -197,6 +202,7 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
     var part = 0
     val tools = HashMap<String, Int>()
     val asks = HashMap<String, Int>()
+    var bufStart = 0
     fun flush(nextTs: Long? = null) {
         if (buf.isEmpty()) return
         when (bufKind) {
@@ -209,12 +215,14 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
         }
         buf.setLength(0)
     }
-    for (e in events) {
+    fun runFrom(events: List<BridgeEvent>, from: Int) {
+        for (idx in from until events.size) {
+            val e = events[idx]
         if (buf.isNotEmpty() && e.kind != bufKind && bufKind == "think") flush(e.ts)
         when (e.kind) {
             "out", "err", "text", "think" -> {
                 if (buf.isNotEmpty() && e.kind != bufKind) flush()
-                if (buf.isEmpty()) { bufKey = "${e.kind}${e.seq}"; bufKind = e.kind; bufTs = e.ts }
+                if (buf.isEmpty()) { bufKey = "${e.kind}${e.seq}"; bufKind = e.kind; bufTs = e.ts; bufStart = idx }
                 buf.append(e.text)
                 if ((bufKind == "out" || bufKind == "err") && buf.length > MAX_BLOCK) {
                     val cut = buf.lastIndexOf("\n").takeIf { it > MAX_BLOCK / 2 } ?: buf.length
@@ -223,6 +231,8 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
                     flush()
                     buf.append(rest.trimStart('\n'))
                     bufKey = "$bufKind${e.seq}.${++part}"
+                    // Everything up to and including event idx is now consumed (stable item + rest in buf).
+                    bufStart = idx + 1
                 }
             }
             "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos) }
@@ -272,9 +282,49 @@ private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<It
             }
             else -> { flush(); out += Item.Note("n${e.seq}", e.text, false) }
         }
+        }
     }
-    flush()
-    return out
+    // The live view of the open buffer: same items the final flush() would publish, computed fresh
+    // each build so streaming text shows without the buffer being consumed.
+    fun partialItems(): List<Item> {
+        if (buf.isEmpty()) return emptyList()
+        return when (bufKind) {
+            "text" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { splitThinkTags(bufKey, it, bufTs) } ?: emptyList()
+            "think" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { listOf(Item.Thinking(bufKey, it, bufTs, null)) } ?: emptyList()
+            else -> {
+                val text = cleanTerminal(buf.toString()).trimEnd('\n')
+                if (text.isBlank()) emptyList() else listOf(Item.Output(bufKey, text, bufKind == "err"))
+            }
+        }
+    }
+}
+
+private class ItemsCache {
+    var prev: List<BridgeEvent>? = null
+    var size = 0
+    var builder: ItemBuilder? = null
+    fun build(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+        val p = prev
+        val b = builder
+        if (p != null && b != null && b.interactive == interactive && events.size >= size &&
+            (size == 0 || p[size - 1] == events[size - 1])) {
+            b.runFrom(events, size)
+        } else {
+            val nb = ItemBuilder(interactive)
+            nb.runFrom(events, 0)
+            builder = nb
+        }
+        prev = events
+        size = events.size
+        return builder!!.out + builder!!.partialItems()
+    }
+}
+
+// Full rebuild from scratch: same output the incremental builder produces, used for verification.
+private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+    val b = ItemBuilder(interactive)
+    b.runFrom(events, 0)
+    return b.out + b.partialItems()
 }
 
 private val thinkOpen = Regex("<(think|thinking|reasoning)>", RegexOption.IGNORE_CASE)
@@ -334,7 +384,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val harness = hello?.harnesses?.find { it.id == session?.harness }
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
-    val items = remember(events, interactive) { buildItems(events, interactive) }
+    val itemsCache = remember(id) { ItemsCache() }
+    val items = remember(events, interactive, id) { itemsCache.build(events, interactive) }
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -445,6 +496,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // frame of un-pinned content (the visible bounce). This loop pins within the frame the growth lands.
     LaunchedEffect(listState, follow, session?.busy == true) {
         if (!follow || session?.busy != true) return@LaunchedEffect
+        // Short grace before pinning: when a turn ends the live thinking block collapses to its
+        // one-line header and the list shrinks under the viewport; pinning instantly would yank
+        // the view. 250 ms lets the shrink settle, then the pin resumes.
+        delay(250)
         while (true) {
             withFrameNanos { }
             if (listState.canScrollForward) listState.scrollBy(100_000f)
@@ -988,11 +1043,20 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
                 Text(item.text, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (live) {
+            // Fixed 2-line height (minLines) so streaming never changes this block's height, and a
+            // 400 ms throttle so the preview updates in calm discrete steps instead of being
+            // rewritten on every 80 ms bridge batch. The spinner and the status line carry the
+            // live feel; the preview carries the content.
+            var shown by remember(item.key) { mutableStateOf(item.text) }
+            LaunchedEffect(item.text) {
+                delay(400)
+                shown = item.text
+            }
             Text(
-                item.text.trimEnd().lines().takeLast(2).joinToString("\n"),
+                shown.trimEnd().lines().takeLast(2).joinToString("\n"),
                 Modifier.padding(start = 18.dp),
                 color = Gray.copy(alpha = 0.8f), fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp,
-                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
         }
     }
