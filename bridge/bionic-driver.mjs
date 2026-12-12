@@ -122,7 +122,10 @@ const AGENT = String.raw`(function (ID, BINDING) {
   const enumOf = (z) => { const d = zdef(unwrap(z)); return d ? (Array.isArray(d.values) ? d.values : d.entries ? Object.keys(d.entries) : []) : []; };
   const issues = (r) => r.error.issues.slice(0, 4).map((i) => (i.path.join('.') || '(root)') + ': ' + i.message).join('; ');
 
-  // Find a module by a string in its factory source, then confirm the export really exists.
+  // Find the six pieces the driver needs by STRUCTURE, not by export name. Bionic's
+  // 1.2.x renderer bundle mangles export identifiers, so name-based discovery breaks;
+  // the shapes checked below (endpoint Maps, static methods, prototype methods) are stable.
+  // Returns shims carrying the same contract the attach() code expects.
   const discover = (tag) => {
     const chunks = window.webpackChunklm_studio;
     if (!chunks || typeof chunks.push !== 'function') return { error: 'window.webpackChunklm_studio is missing' };
@@ -132,23 +135,93 @@ const AGENT = String.raw`(function (ID, BINDING) {
     if (!req || !req.m) return { error: 'the webpack runtime did not hand over its require function' };
     const ids = Object.keys(req.m);
     const found = {}, missing = [];
-    const pick = (label, needle, check) => {
-      for (const id of ids) {
-        let src; try { src = String(req.m[id]); } catch (e) { continue; }
-        if (!src.includes(needle)) continue;
-        try { const m = req(id); if (m && check(m)) { found[label] = id; return m; } } catch (e) {}
+    const exOf = (id) => { try { return req(id); } catch (e) { return null; } };
+    const srcOf = (id) => { try { return String(req.m[id]); } catch (e) { return ''; } };
+    const mapKeys = (iface, which) => { try { const m = iface && iface[which]; return (m instanceof Map) ? [...m.keys()] : []; } catch (e) { return []; } };
+
+    // The three backend-interface factories are arity-0 exports that return an object
+    // exposing rpcEndpoints / signalEndpoints / channelEndpoints Maps. Identify each by
+    // the rpc names it must carry. First match wins.
+    let Sfn = null, Pfn = null, PLfn = null;
+    for (const id of ids) {
+      const m = exOf(id);
+      if (!m || typeof m !== 'object') continue;
+      for (const key of Object.keys(m)) {
+        let v; try { v = m[key]; } catch (e) { continue; }
+        if (typeof v !== 'function' || v.length !== 0) continue;
+        let iface; try { iface = v(); } catch (e) { continue; }
+        if (!iface || typeof iface !== 'object') continue;
+        const rpc = mapKeys(iface, 'rpcEndpoints');
+        const sig = mapKeys(iface, 'signalEndpoints');
+        const chan = mapKeys(iface, 'channelEndpoints');
+        if (!rpc.length && !sig.length && !chan.length) continue;
+        if (!Sfn && rpc.indexOf('createSession') !== -1 && rpc.indexOf('appendUserMessageAndRunUntilWaiting') !== -1 && chan.indexOf('watchSession') !== -1) { Sfn = v; found.sessions = id; }
+        if (!Pfn && rpc.indexOf('createProject') !== -1 && rpc.indexOf('deleteProject') !== -1) { Pfn = v; found.projects = id; }
+        if (!PLfn && rpc.indexOf('openProjectLauncher') !== -1 && sig.indexOf('allProjects') !== -1) { PLfn = v; found.projectLauncher = id; }
       }
-      missing.push(label);
-      return null;
+    }
+
+    // GenericClientTransport has a static createFactory; ClientPort's prototype carries
+    // callRpc + createSignal. BufferedEvent has a static create() returning an [emitter,
+    // emit] pair whose emitter owns a 'queued' field - the discriminator that separates it
+    // from the many other create()-bearing classes (Zod schemas, write-loop, etc.). First
+    // match wins for the transport pair; the highest-scoring create() pair wins for BufferedEvent.
+    let GCT = null, CP = null, BE = null, bestScore = -1;
+    const beSeen = new Map();
+    for (const id of ids) {
+      const m = exOf(id);
+      if (!m || typeof m !== 'object') continue;
+      const hasBuffered = srcOf(id).indexOf('BufferedEvent') !== -1;
+      for (const key of Object.keys(m)) {
+        let v; try { v = m[key]; } catch (e) { continue; }
+        if (typeof v !== 'function') continue;
+        if (!GCT && typeof v.createFactory === 'function') { GCT = v; found.transport = id; }
+        const proto = v.prototype;
+        if (!CP && proto && typeof proto.callRpc === 'function' && typeof proto.createSignal === 'function') { CP = v; found.clientPort = id; }
+        if (typeof v.create === 'function' && !beSeen.has(v)) {
+          beSeen.set(v, true);
+          let pair = null;
+          try { pair = v.create(); } catch (e) { pair = null; }
+          let score = 0;
+          if (Array.isArray(pair) && pair.length >= 2) {
+            const e0 = pair[0];
+            if (e0 && typeof e0 === 'object' && Object.keys(e0).indexOf('queued') !== -1) score += 2;
+            if (hasBuffered) score += 1;
+          }
+          if (score > bestScore) { bestScore = score; BE = v; found.buffered = id; }
+        }
+      }
+    }
+
+    // localDeviceLocation is the one export that is a plain object with type === 'local'.
+    // If the bundle hides it, a literal stand-in is fine; the driver only reads .type.
+    let LOC = null;
+    for (const id of ids) {
+      const m = exOf(id);
+      if (!m || typeof m !== 'object') continue;
+      for (const key of Object.keys(m)) {
+        let v; try { v = m[key]; } catch (e) { continue; }
+        if (v && typeof v === 'object' && v.type === 'local') { LOC = v; found.location = id; break; }
+      }
+      if (LOC) break;
+    }
+    if (!LOC) LOC = { type: 'local' };
+
+    if (!Sfn) missing.push('sessions');
+    if (!GCT || !CP) missing.push('transport');
+    if (!BE) missing.push('buffered');
+    if (!Pfn) missing.push('projects');
+    if (!PLfn) missing.push('projectLauncher');
+    if (missing.length) return { error: 'exports not found: ' + missing.join(', '), modules: ids.length, found };
+    return {
+      S: { createMultiplexedNGSessionsBackendInterface: Sfn },
+      T: { ClientPort: CP, GenericClientTransport: GCT },
+      B: { BufferedEvent: BE },
+      L: { localDeviceLocation: LOC },
+      P: { createProjectsBackendInterface: Pfn },
+      PL: { createProjectLauncherBackendInterface: PLfn },
+      found, modules: ids.length,
     };
-    const S = pick('sessions', 'createMultiplexedNGSessionsBackendInterface', (m) => typeof m.createMultiplexedNGSessionsBackendInterface === 'function');
-    const T = pick('transport', 'GenericClientTransport', (m) => m.ClientPort && m.GenericClientTransport);
-    const B = pick('buffered', 'BufferedEvent', (m) => m.BufferedEvent && typeof m.BufferedEvent.create === 'function');
-    const L = pick('location', 'localDeviceLocation', (m) => m.localDeviceLocation && m.localDeviceLocation.type === 'local');
-    const P = pick('projects', 'createProjectsBackendInterface', (m) => typeof m.createProjectsBackendInterface === 'function');
-    const PL = pick('projectLauncher', 'createProjectLauncherBackendInterface', (m) => typeof m.createProjectLauncherBackendInterface === 'function');
-    if (missing.length) return { error: 'exports not found: ' + missing.join(', '), modules: ids.length };
-    return { S, T, B, L, P, PL, found, modules: ids.length };
   };
 
   // What this driver relies on. Checked against the live interface at attach time.
@@ -2936,19 +3009,29 @@ async function sendPrompt(msg) {
     return;
   }
   // Attach the photos before the run starts, so a failure is visible and the model actually sees them.
-  // importImageFromBase64 returns the image descriptor; the message image part is it plus type:'image'.
+  // Bionic 1.2.6 removed importImageFromBase64. Its replacement importImage wants an internal PDS id the
+  // driver cannot produce, so write each photo to a temp file and import it by path with importImageFromPath.
+  // That returns the image descriptor; the message image part is it plus type:'image'.
   const imageParts = [];
   if (images.length) {
+    const tmpFiles = [];
     try {
       for (const img of images) {
-        const r = await agent('rpc', 'importImageFromBase64', { ...scope(), base64: img.data, ...(img.fileName ? { fileName: String(img.fileName) } : {}) });
+        const b64 = String(img.data).replace(/^data:[^;,]*;base64,/, '');
+        const ext = img.mimeType === 'image/png' ? 'png' : img.mimeType === 'image/webp' ? 'webp' : 'jpg';
+        const tmp = path.join(os.tmpdir(), `hrbionic-img-${process.pid}-${Date.now()}-${tmpFiles.length}.${ext}`);
+        await fs.promises.writeFile(tmp, Buffer.from(b64, 'base64'));
+        tmpFiles.push(tmp);
+        const r = await agent('rpc', 'importImageFromPath', { ...scope(), absoluteFilePath: tmp });
         imageParts.push({ type: 'image', ...(r && typeof r === 'object' ? r : {}) });
       }
     } catch (e) {
+      for (const f of tmpFiles) { try { await fs.promises.unlink(f); } catch {} }
       out({ type: 'response', success: false, command: 'prompt', error: `Could not attach the photo to Bionic: ${e.message}` });
       out({ type: 'agent_settled' });
       return;
     }
+    for (const f of tmpFiles) { try { await fs.promises.unlink(f); } catch {} }
   }
   startRun();
   appendAndRun(text, imageParts, true);
