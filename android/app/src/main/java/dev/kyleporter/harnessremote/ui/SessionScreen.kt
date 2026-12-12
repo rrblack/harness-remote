@@ -415,17 +415,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
     val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
     LaunchedEffect(imeBottom) { if (imeBottom > 0) follow = true }
-    val lastIndex = items.size - 1 + unsent.size + if (showWorking) 1 else 0
-    val growth = events.size + (items.lastOrNull()?.let { (it as? Item.Assistant)?.text?.length ?: (it as? Item.Thinking)?.text?.length ?: 0 } ?: 0) +
-        progress.values.sumOf { it.length }
-    LaunchedEffect(lastIndex, growth, follow, imeBottom) {
-        if (follow && lastIndex >= 0) {
-            // Only re-anchor to the last item when the viewport is far from it. scrollToItem snaps to the
-            // TOP of that item, so doing it on every delta made a tall streaming bubble jump up and back down.
-            // Near the bottom, scrollBy alone clamps at the content end and keeps growing content pinned.
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            if (lastVisible < lastIndex - 2) listState.scrollToItem(lastIndex)
-            listState.scrollBy(100_000f)
+    // Follow pinning tied to layout truth, not coroutine churn: snapshotFlow emits exactly when the
+    // list's scrollable extent changes (streamed content pushes below the viewport), so each real
+    // growth gets one clamped pin, coalesced per frame. The old growth-keyed LaunchedEffect restarted
+    // on every text delta (~12.5 Hz while a model thinks) and raced layout passes; variable-step
+    // instant pins at that cadence read as jitter in the streaming text.
+    LaunchedEffect(listState, follow) {
+        if (!follow) return@LaunchedEffect
+        snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
+            if (canScrollForward) listState.scrollBy(100_000f)
         }
     }
 
