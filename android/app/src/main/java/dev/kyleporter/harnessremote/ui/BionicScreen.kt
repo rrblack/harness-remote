@@ -83,7 +83,7 @@ import java.util.Date
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BionicScreen(hub: Hub, client: BridgeClient) {
+fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var catalog by remember { mutableStateOf<BionicCatalog?>(null) }
@@ -135,7 +135,19 @@ fun BionicScreen(hub: Hub, client: BridgeClient) {
         containerColor = Black,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            Column {
+            if (embedded) {
+                // The Projects tab lives inside the home screen's tabs: no back arrow or title here.
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { newProject = true }) {
+                        Icon(Icons.Filled.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New project")
+                    }
+                    IconButton(onClick = { refresh() }) { Icon(Icons.Filled.Refresh, "Refresh") }
+                }
+                if (busy != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Red)
+            } else Column {
                 TopAppBar(
                     navigationIcon = {
                         IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -319,7 +331,7 @@ private fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onD
 }
 
 /** "project · model · effort", as Bionic reports them for this chat. */
-private fun chatSubtitle(p: BionicProject, chat: BionicChat): String =
+internal fun chatSubtitle(p: BionicProject, chat: BionicChat): String =
     listOf(p.name, chat.model.ifBlank { "default model" }, "effort ${chat.effort.ifBlank { "default" }}").joinToString(" · ")
 
 /**
