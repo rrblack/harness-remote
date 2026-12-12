@@ -278,7 +278,12 @@ private fun BionicSection(
             .onSuccess { catalog = it }
             .onFailure { modelsErr = it.message ?: "Could not read Bionic's models" }
     }
-    val knownModels = catalog?.sessionsByProject?.values?.flatten()?.map { it.model }?.filter { it.isNotBlank() }?.distinct()
+    // Models offered as chips: every model already in use in Bionic, plus Bionic's enabled external
+    // API models (e.g. a local Basalt engine) which no existing chat shows.
+    val knownModels = catalog?.let {
+        val inUse = it.sessionsByProject.values.flatten().map { chat -> chat.model }
+        ((inUse + it.externalModels).filter { s -> s.isNotBlank() }.distinct())
+    }
     val levels = catalog?.effortLevels?.ifEmpty { null } ?: helloEffortLevels ?: BIONIC_FALLBACK_EFFORTS
     LaunchedEffect(levels) { if (effort.isNotEmpty() && effort !in levels) effort = "" } // never keep a level this Bionic would drop
 
@@ -287,7 +292,7 @@ private fun BionicSection(
     when (val m = knownModels) {
         null -> Text(modelsErr ?: "Loading models…", color = Gray, fontSize = 13.sp)
         else -> if (m.isEmpty()) {
-            Text("No model in use in Bionic yet. Type one below.", color = Gray, fontSize = 12.sp)
+            Text("No model in Bionic yet. Type one below.", color = Gray, fontSize = 12.sp)
         } else {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 m.forEach { id ->

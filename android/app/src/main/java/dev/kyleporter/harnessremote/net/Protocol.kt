@@ -362,11 +362,16 @@ data class BionicProject(val id: String, val name: String)
 /** [effort] is the chat's reasoning level as Bionic reports it; blank means Bionic's default. */
 data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "")
 
-/** [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown. */
+/**
+ * [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown.
+ * [externalModels]: names of Bionic's enabled external API models (e.g. a local Basalt engine); they
+ * are not indexed models, so the driver creates their chats with an externalApi model specifier.
+ */
 data class BionicCatalog(
     val projects: List<BionicProject>,
     val sessionsByProject: Map<String, List<BionicChat>>,
     val effortLevels: List<String> = emptyList(),
+    val externalModels: List<String> = emptyList(),
 )
 
 /** Used when neither bionic-list nor hello has said which levels Bionic accepts: levels every Bionic takes. */
@@ -380,5 +385,5 @@ fun parseBionicList(o: JSONObject): BionicCatalog {
             BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"))
         }.sortedByDescending { it.updatedAt }
     }
-    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings())
+    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings())
 }
