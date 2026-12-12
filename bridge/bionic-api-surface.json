@@ -1,5 +1,5 @@
 {
-  "_note": "Live API surface of Bionic 1.1.9+6 (2026-10-23), dumped read-only over CDP by bionic-compat-check.mjs. rpc/signals/channels = top-level field names (sorted) of each endpoint parameter.",
+  "_note": "Live API surface of Bionic 1.2.6+2 (2026-12-12), dumped read-only over CDP by bionic-compat-check.mjs. rpc/signals/channels = top-level field names (sorted) of each endpoint parameter.",
   "multiplexedNGSessions": {
     "rpc": {
       "addRoomParticipantSubscription": [
@@ -36,6 +36,7 @@
         "range",
         "sessionIds",
         "textFilters",
+        "timeZone",
         "type"
       ],
       "readMessage": [
@@ -47,19 +48,6 @@
       ],
       "getSessionQueuedInputSnapshots": [
         "device",
-        "projectIdentifier",
-        "sessionId"
-      ],
-      "readAttachment": [
-        "device",
-        "identifier",
-        "offset",
-        "projectIdentifier",
-        "sessionId"
-      ],
-      "getAttachmentImageDataUrl": [
-        "device",
-        "identifier",
         "projectIdentifier",
         "sessionId"
       ],
@@ -99,10 +87,18 @@
         "readOnly",
         "renameAfterFork",
         "sessionId",
-        "sessionName"
+        "sessionName",
+        "subSessionType"
+      ],
+      "setSideChatParent": [
+        "device",
+        "parentSessionId",
+        "projectIdentifier",
+        "sessionId"
       ],
       "createSideChat": [
         "chatEntryId",
+        "clientTimeZone",
         "device",
         "draft",
         "isTemporary",
@@ -132,6 +128,20 @@
         "sessionId",
         "sessionName"
       ],
+      "setSessionModel": [
+        "device",
+        "modelSpecifier",
+        "projectIdentifier",
+        "reasoningLevel",
+        "sessionId"
+      ],
+      "setSessionTopic": [
+        "device",
+        "projectIdentifier",
+        "sessionId",
+        "sessionName",
+        "topic"
+      ],
       "setSessionPinned": [
         "device",
         "pinned",
@@ -139,6 +149,11 @@
         "sessionId"
       ],
       "markSessionRead": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "markSessionFamilyRead": [
         "device",
         "projectIdentifier",
         "sessionId"
@@ -162,24 +177,28 @@
         "sessionId"
       ],
       "appendUserMessageAndRunUntilWaiting": [
+        "clientTimeZone",
         "device",
         "message",
         "projectIdentifier",
         "sessionId"
       ],
       "replaceLatestUserMessageAndRun": [
+        "clientTimeZone",
         "device",
         "editDraft",
         "projectIdentifier",
         "sessionId"
       ],
       "appendUserDraftAndRunUntilWaiting": [
+        "clientTimeZone",
         "device",
         "draft",
         "projectIdentifier",
         "sessionId"
       ],
       "sendUserDraft": [
+        "clientTimeZone",
         "device",
         "draft",
         "draftId",
@@ -188,39 +207,8 @@
         "sender",
         "sessionId"
       ],
-      "sendUserMessage": [
-        "attachments",
-        "device",
-        "projectIdentifier",
-        "sendPolicy",
-        "sender",
-        "sessionId",
-        "text"
-      ],
-      "importImageFromBase64": [
-        "base64",
-        "device",
-        "fileName",
-        "projectIdentifier"
-      ],
-      "importFileAttachmentFromBase64": [
-        "base64",
-        "device",
-        "fileName",
-        "projectIdentifier"
-      ],
-      "getImageDataUrl": [
-        "clipboardExport",
-        "device",
-        "fileSha256Base64",
-        "projectIdentifier"
-      ],
-      "getFileAttachmentBase64": [
-        "device",
-        "fileSha256Base64",
-        "projectIdentifier"
-      ],
       "enqueueUserTurn": [
+        "clientTimeZone",
         "device",
         "draft",
         "isSteering",
@@ -228,6 +216,7 @@
         "sessionId"
       ],
       "scheduleUserTurn": [
+        "clientTimeZone",
         "device",
         "draft",
         "draftId",
@@ -290,6 +279,20 @@
         "response",
         "sessionId"
       ],
+      "connectElicitation": [
+        "device",
+        "label",
+        "permissions",
+        "projectIdentifier",
+        "requestId",
+        "sessionId"
+      ],
+      "moveQueuedUserTurnToDraft": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
       "removeQueuedUserTurn": [
         "device",
         "projectIdentifier",
@@ -316,6 +319,7 @@
         "sessionId"
       ],
       "saveQueuedUserTurnEditDraft": [
+        "clientTimeZone",
         "device",
         "projectIdentifier",
         "sessionId"
@@ -357,10 +361,52 @@
         "sessionId"
       ],
       "clearSessionNotificationInterest": [],
+      "readFileStoreEntry": [
+        "device",
+        "fileSha256Base64",
+        "projectIdentifier"
+      ],
+      "readSessionAttachment": [
+        "device",
+        "identifier",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "importImage": [
+        "device",
+        "fileName",
+        "projectIdentifier",
+        "stream"
+      ],
+      "importFileAttachment": [
+        "device",
+        "fileName",
+        "projectIdentifier",
+        "stream"
+      ],
       "importImageFromPath": [
         "absoluteFilePath",
         "device",
         "projectIdentifier"
+      ],
+      "importFileAttachmentFromPath": [
+        "absoluteFilePath",
+        "device",
+        "projectIdentifier"
+      ],
+      "pullComputerControlLive": [
+        "after",
+        "device",
+        "fresh",
+        "projectIdentifier",
+        "sessionId",
+        "videoID"
+      ],
+      "readComputerControlLiveIcon": [
+        "applicationPath",
+        "device",
+        "projectIdentifier",
+        "sessionId"
       ]
     },
     "signals": {
@@ -387,6 +433,7 @@
         "ancestorSessionId",
         "archived",
         "device",
+        "familyActivity",
         "includeAncestor",
         "includeTemporary",
         "includeTransient",
@@ -394,8 +441,10 @@
         "page",
         "parentSessionId",
         "prioritizePinned",
+        "prioritizeScheduledAutomations",
         "projectIdentifier",
         "query",
+        "recursiveChildren",
         "sideChats"
       ],
       "sessionListItem": [
@@ -457,17 +506,21 @@
         "projectIdentifier",
         "sessionId"
       ],
-      "imageDataUrl": [
-        "device",
-        "fileSha256Base64",
-        "projectIdentifier"
-      ],
       "userDraftIds": [
         "device",
         "projectIdentifier",
         "sessionId"
       ],
+      "availablePrograms": [
+        "device"
+      ],
+      "computerControlLive": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
       "paletteSessionSearch": [
+        "includeTopics",
         "query",
         "windowKey"
       ]
@@ -495,9 +548,9 @@
         "projectIdentifier",
         "sessionId"
       ],
-      "downloadFileReference": [
+      "moveSessionToProjectWithProgress": [
+        "destinationProjectIdentifier",
         "device",
-        "fileReferenceEntryId",
         "projectIdentifier",
         "sessionId"
       ]
@@ -505,128 +558,97 @@
   },
   "projects": {
     "rpc": {
+      "setProjectName": [
+        "device",
+        "projectIdentifier",
+        "projectName"
+      ],
+      "deleteProject": [
+        "device",
+        "projectIdentifier"
+      ],
+      "setProjectOrder": [
+        "device",
+        "projectIdentifiers"
+      ],
       "createProject": [
+        "device",
         "name",
         "projectWorkingDirectoryPath"
       ],
-      "readProjectWorkingDirectoryFilePreview": [
-        "officeRevisionDisplayMode",
-        "previewId",
-        "projectIdentifier",
-        "projectWorkingDirectoryPath",
-        "relativePath",
-        "requestId",
-        "skipPartialPdf"
-      ],
-      "cancelProjectWorkingDirectoryFilePreview": [
-        "projectIdentifier",
-        "requestId"
-      ],
-      "saveProjectFileEdits": [
-        "contents",
-        "expectedContents",
+      "resolveProjectFileLocation": [
+        "device",
         "projectIdentifier",
         "projectWorkingDirectoryPath",
         "relativePath"
       ],
       "resolveProjectFileNativeActionPath": [
+        "device",
         "projectIdentifier",
         "projectWorkingDirectoryPath",
         "relativePath"
-      ],
-      "resolveProjectFileLocation": [
-        "projectIdentifier",
-        "projectWorkingDirectoryPath",
-        "relativePath"
-      ],
-      "importProjectWorkingDirectoryFiles": [
-        "projectIdentifier",
-        "projectWorkingDirectoryPath",
-        "relativePath",
-        "sourcePaths"
-      ],
-      "respondToUnsavedProjectSaveRequest": [
-        "requestId",
-        "response",
-        "windowKey"
-      ],
-      "markProjectChanged": [
-        "projectIdentifier"
-      ],
-      "setWorkspaceActiveProject": [
-        "projectIdentifier",
-        "recordOpen",
-        "windowKey"
-      ],
-      "setWorkspaceProjectOrder": [
-        "projectIdentifiers",
-        "windowKey"
-      ],
-      "requestProjectRename": [
-        "projectIdentifier",
-        "windowKey"
       ],
       "setProjectWorkingDirectoryPath": [
+        "device",
         "projectIdentifier",
         "projectWorkingDirectoryPath"
       ],
       "addProjectFileLink": [
         "access",
+        "device",
         "expectedKind",
         "path",
         "projectIdentifier"
       ],
       "setProjectFileLinkAccess": [
         "access",
+        "device",
         "path",
         "projectIdentifier"
       ],
       "removeProjectFileLink": [
+        "device",
         "path",
         "projectIdentifier"
       ]
     },
     "signals": {
-      "projectState": [
-        "windowKey"
-      ],
-      "projectStateForProject": [
-        "projectIdentifier"
-      ],
-      "unsavedProjectSaveRequest": [
-        "windowKey"
-      ],
+      "allProjects": [],
       "projectWorkingDirectoryIndex": [
+        "device",
         "projectIdentifier"
       ],
       "projectFileEntry": [
+        "device",
         "isEnabled",
         "projectIdentifier",
         "projectWorkingDirectoryPath",
         "relativePath"
       ],
       "projectFileLinks": [
+        "device",
         "projectIdentifier"
       ],
       "projectFileLinkDirectoryIndex": [
+        "device",
         "path",
         "projectIdentifier"
       ],
       "projectWorkingDirectoryPath": [
+        "device",
+        "projectIdentifier"
+      ],
+      "projectFileSystemInfo": [
+        "device",
         "projectIdentifier"
       ],
       "projectWorkingDirectoryEntrySearch": [
+        "device",
         "includedExtensions",
         "isEnabled",
         "limit",
         "projectIdentifier",
         "query"
-      ],
-      "projectWorkingDirectoryFileRead": [
-        "isEnabled",
-        "projectIdentifier",
-        "projectWorkingDirectoryPath",
-        "relativePath"
       ]
     },
     "channels": {}
@@ -657,6 +679,7 @@
         "sourceWindowKey"
       ],
       "createNewProject": [
+        "initialDeviceIdentifier",
         "sourceWindowKey"
       ]
     },
