@@ -82,7 +82,6 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
-    var approvalTarget by remember { mutableStateOf<SessionSummary?>(null) }
 
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
@@ -185,7 +184,6 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                     }
                                     DropdownMenu(expanded = menuFor == s.id, onDismissRequest = { menuFor = null }) {
                                         DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { menuFor = null; renameTarget = s })
-                                        if (s.harness == "bionic") DropdownMenuItem(text = { Text("Approval method\u2026") }, onClick = { menuFor = null; approvalTarget = s })
                                         DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { menuFor = null; deleteTarget = s })
                                     }
                                 }
@@ -217,35 +215,6 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 }
             }
         }
-    }
-
-    // Per-chat approval method (Bionic shell mode), mirroring the desktop composer's dropdown: off,
-    // manual review, auto review, allow all. The bridge forwards to the driver, which writes Bionic's
-    // own sessionConfig, so the change takes effect in the desktop app immediately.
-    approvalTarget?.let { s ->
-        val modes = listOf("off" to "Off", "manualReview" to "Manual review", "autoReview" to "Auto review", "allowAll" to "Allow all")
-        AlertDialog(
-            onDismissRequest = { approvalTarget = null },
-            containerColor = Surface,
-            title = { Text("Approval method") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("How command approvals are handled for this chat.", color = Gray, fontSize = 12.sp)
-                    modes.forEach { (value, label) ->
-                        TextButton(onClick = {
-                            approvalTarget = null
-                            scope.launch {
-                                runCatching { client.bionicSetShellMode(s.id, value) }
-                                    .onSuccess { say("Approval method: $label") }
-                                    .onFailure { say(it.message ?: "Could not change the approval method") }
-                            }
-                        }) { Text(label) }
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { approvalTarget = null }) { Text("Cancel") } },
-        )
     }
 
     // A Bionic chat is renamed in Bionic itself (the bridge then updates every copy of it); any other
