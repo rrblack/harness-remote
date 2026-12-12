@@ -1022,6 +1022,21 @@ private fun ReviewLine(item: Item.Review) {
 private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
+    // One throttled view of the text for both the expanded body and the collapsed preview: while a
+    // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
+    // up/down jitter of an expanded thinking block. Time-based throttle: each change waits out the
+    // remainder of a 400 ms window, so updates are calm steps that never stall during a continuous
+    // stream (a plain delay(400) per change would be cancelled by the next batch and freeze). When
+    // the block is done the text snaps through at once.
+    var shown by remember(item.key) { mutableStateOf(item.text) }
+    var lastShownAt by remember(item.key) { mutableStateOf(0L) }
+    LaunchedEffect(item.text, live) {
+        if (!live) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
+        val wait = 400L - (System.currentTimeMillis() - lastShownAt)
+        if (wait > 0) delay(wait)
+        shown = item.text
+        lastShownAt = System.currentTimeMillis()
+    }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1043,18 +1058,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
         }
         if (expanded) {
             SelectionContainer {
-                Text(item.text, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+                Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (live) {
-            // Fixed 2-line height (minLines) so streaming never changes this block's height, and a
-            // 400 ms throttle so the preview updates in calm discrete steps instead of being
-            // rewritten on every 80 ms bridge batch. The spinner and the status line carry the
-            // live feel; the preview carries the content.
-            var shown by remember(item.key) { mutableStateOf(item.text) }
-            LaunchedEffect(item.text) {
-                delay(400)
-                shown = item.text
-            }
+            // Fixed 2-line height (minLines) so streaming never changes this block's height. The
+            // spinner and the status line carry the live feel; the preview carries the content.
             Text(
                 shown.trimEnd().lines().takeLast(2).joinToString("\n"),
                 Modifier.padding(start = 18.dp),
