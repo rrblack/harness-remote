@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.33';
+const VERSION = '1.5.37';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2664,13 +2664,28 @@ async function handle(c, raw) {
         return reply({ t: 'created', session: summary(ns) });
       }
       case 'bionic-set-effort': {
-        const s = need(msg.id);
-        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const t = bionicTarget(msg, need);
         const level = String(msg.level ?? '').trim();
         if (!level) throw new Error('Pick an effort level');
-        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's effort in place, so a new chat is starting with ${level} effort` });
-        const ns = createBionicSession(c, { project: s.bionicProject, effort: level }, 'create-in');
-        return reply({ t: 'created', session: summary(ns) });
+        const r = await bionicOneShot(['--set-effort', t.project, t.sessionId, level]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', effort: String(r.effortSet ?? '') });
+      }
+      case 'bionic-set-shell-mode': {
+        const s = need(msg.id);
+        if (s.harness !== 'bionic') throw new Error('This is not a Bionic chat open on the bridge');
+        const t = bionicTarget(msg, need);
+        const mode = String(msg.mode ?? '').trim();
+        if (!['off', 'manualReview', 'autoReview', 'allowAll'].includes(mode)) throw new Error(`Unknown approval method: ${mode || '(empty)'}`);
+        const r = await bionicOneShot(['--set-shell-mode', t.project, t.sessionId, mode]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', shellMode: r.shellMode });
+      }
+      case 'bionic-get-chat-status': {
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--chat-status', t.project, t.sessionId]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort: String(r.effort ?? '') });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
@@ -2809,7 +2824,8 @@ function fileScopeDirs() {
 // first, capped in count and depth so a big tree stays cheap. Same limits as GET /file: never a drive root
 // or the user folder (a Bionic chat whose project folder is missing falls back to home).
 const FILES_SKIP_DIRS = new Set(['.git', '.gradle', '.kotlin', '.idea', 'node_modules', '__pycache__', '.venv', 'venv']);
-const FILES_MAX = 500;
+const FILES_MAX = 500; // what the phone shows: the FILES_MAX NEWEST files, whatever folder they live in
+const FILES_WALK_MAX = 20000; // safety net while collecting, so a pathological tree cannot exhaust memory
 const FILES_DEPTH = 6;
 const FILE_DOWNLOAD_MAX = 256 * 1024 * 1024; // keep in step with the GET /file cap
 function listSessionFiles(s) {
@@ -2831,7 +2847,7 @@ function listSessionFiles(s) {
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
-      if (files.length >= FILES_MAX) return;
+      if (files.length >= FILES_WALK_MAX) return;
       if (e.name.startsWith('.')) continue; // also covers .git, .gradle, .kotlin, .idea, .venv
       const full = path.join(dir, e.name);
       if (e.isDirectory()) {
@@ -2846,7 +2862,7 @@ function listSessionFiles(s) {
   };
   walk(root, 1);
   files.sort((a, b) => b.mtime - a.mtime);
-  return { root, files };
+  return { root, files: files.slice(0, FILES_MAX) };
 }
 
 async function routeRequest(req, res) {
