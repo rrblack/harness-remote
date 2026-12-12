@@ -152,7 +152,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     onClick = { hub.route.value = Route.NewSession },
                     icon = { Icon(Icons.Filled.Add, null) },
                     text = { Text("New session") },
-                    containerColor = Red,
+                    containerColor = RedDeep,
                     contentColor = OffWhite,
                 )
             }

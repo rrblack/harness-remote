@@ -109,7 +109,8 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
             do {
                 again = false
                 runCatching { parseBionicList(client.bionicList()) }
-                    .onSuccess { catalog = it; loadFailed = false }
+                    // "No Project" sorts last; every named project keeps the bridge's recency order.
+                    .onSuccess { catalog = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }); loadFailed = false }
                     .onFailure { loadFailed = true; say(it.message ?: "Could not read Bionic's chats") }
             } while (again)
             loading = false

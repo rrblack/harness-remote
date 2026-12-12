@@ -100,6 +100,29 @@ object DownloadManager {
     private const val NOTIFY_STEP_MS = 500L // Android drops notification updates posted faster than a few per second
     private const val READ_TIMEOUT_S = 60L
 
+    private fun prefs(app: Context) = app.getSharedPreferences("saved-downloads", Context.MODE_PRIVATE)
+
+    /** Bring the "Saved" badges back across app restarts: Done states are persisted in prefs and
+     *  re-injected into [states] when a panel opens. The uri (when we kept one) still opens the file. */
+    fun restoreSaved(app: Context) {
+        val saved = prefs(app).all
+        if (saved.isEmpty()) return
+        states.update { m ->
+            var next = m
+            for ((path, v) in saved) {
+                if (next.containsKey(path)) continue
+                val name = path.substringAfterLast('/').substringAfterLast('\\')
+                val uri = (v as? String).orEmpty().takeIf { it.startsWith("content://") }?.let { Uri.parse(it) }
+                next = next + (path to DownloadState(
+                    name = name, path = path, received = 0, total = 0,
+                    phase = DownloadPhase.Done, error = null, savedUri = uri,
+                    isApk = name.endsWith(".apk", true), startedAt = 0,
+                ))
+            }
+            next
+        }
+    }
+
     private val runs = AtomicInteger()
     private val calls = ConcurrentHashMap<String, Call>() // the in-flight request per path, for pause and cancel
     private val jobs = ConcurrentHashMap<String, Job>()
@@ -266,6 +289,7 @@ object DownloadManager {
                 done = c != null && c.run == run && c.phase == DownloadPhase.Saving
                 if (done && c != null) m + (path to c.copy(phase = DownloadPhase.Done, savedUri = uri, error = null)) else m
             }
+            if (done) prefs(app).edit().putString(path, uri?.toString().orEmpty()).apply()
             if (!done) {
                 // Cancelled while it was being copied: take the copy back out of Downloads.
                 runCatching { app.contentResolver.delete(uri, null, null) }

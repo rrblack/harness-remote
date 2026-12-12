@@ -140,6 +140,7 @@ fun ChatSidePanel(
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
+    LaunchedEffect(Unit) { DownloadManager.restoreSaved(context) }
     val scope = rememberCoroutineScope()
     var root by remember(sessionId) { mutableStateOf("") }
     var files by remember(sessionId) { mutableStateOf<List<FileEntry>>(emptyList()) }
@@ -256,7 +257,7 @@ fun ChatSidePanel(
                     files.isEmpty() -> Text("No files yet in this folder.", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     else -> LazyColumn(Modifier.fillMaxSize()) {
                         items(files, key = { it.path }) { f ->
-                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt, state = downloads[f.path]) { onRowTap(f) }
+                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt && downloads[f.path] == null, state = downloads[f.path]) { onRowTap(f) }
                         }
                     }
                 }
