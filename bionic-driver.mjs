@@ -6,6 +6,7 @@
 //   node bionic-driver.mjs --create-in <projectId>                   new chat in that project, then like the above
 //                                                                    (unnamed: Bionic names it from the first message)
 //   node bionic-driver.mjs --list                                    one-shot: all projects and their chats
+//   node bionic-driver.mjs --watch-states <projectId>...             long-lived: run states + updatedAt of every chat of those projects
 //   node bionic-driver.mjs --create-project <name> <folder>          one-shot: new Bionic project
 //   node bionic-driver.mjs --delete-session <projectId> <sessionId>  one-shot: delete a chat in Bionic
 //   node bionic-driver.mjs --rename <projectId> <sessionId> <name>   one-shot: rename a chat
@@ -62,7 +63,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
@@ -361,8 +362,26 @@ const AGENT = String.raw`(function (ID, BINDING) {
   // One page of a chat's history, trimmed so huge tool outputs don't bloat the CDP reply.
   A.entriesPage = async (scope, sessionId, entryId, count) => {
     const res = await nsRpc('sessions', 'getChatEntriesPage', { ...scope, sessionId, ...(entryId ? { entryId } : {}), limit: { type: 'limitEntry', entryCount: count } });
-    const clip = (k, v) => (typeof v === 'string' && v.length > 8000 ? v.slice(0, 8000) + '\n… (' + (v.length - 8000) + ' more characters)' : v);
-    return JSON.parse(JSON.stringify({ entries: (res && res.entries) || [], hasMoreBefore: !!(res && res.hasMoreBefore) }, clip));
+    const CLIP = 8000;
+    const clipStr = (v) => (typeof v === 'string' && v.length > CLIP ? v.slice(0, CLIP) + '\n… (' + (v.length - CLIP) + ' more characters)' : v);
+    const clipDeep = (o, d) => { if (!o || typeof o !== 'object' || d > 4) return; for (const k of Object.keys(o)) { const v = o[k]; if (typeof v === 'string') o[k] = clipStr(v); else if (v && typeof v === 'object') clipDeep(v, d + 1); } };
+    const entries = (res && res.entries) || [];
+    for (const e of entries) { // trim tool output/args only: a long assistant reply must reach the phone whole
+      const m = e && e.message;
+      if (!m || !Array.isArray(m.parts)) continue;
+      for (const p of m.parts) {
+        if (!p) continue;
+        const t = String(p.type || '');
+        if (p.type === 'toolCallResult' || (/result/i.test(t) && (p.uniqueToolCallId || p.toolCallId))) {
+          if (typeof p.result === 'string') p.result = clipStr(p.result);
+          for (const arr of [p.result, p.content]) if (Array.isArray(arr)) for (const c of arr) if (c && typeof c.text === 'string') c.text = clipStr(c.text);
+          if (p.details) clipDeep(p.details, 0);
+        } else if (!/result/i.test(t) && (/tool/i.test(t) || ((p.uniqueToolCallId || p.toolCallId) && (p.name || p.toolName)))) {
+          for (const k of ['parameters', 'args', 'arguments', 'input']) { const v = p[k]; if (typeof v === 'string') p[k] = clipStr(v); else if (v && typeof v === 'object') clipDeep(v, 0); }
+        }
+      }
+    }
+    return { entries, hasMoreBefore: !!(res && res.hasMoreBefore) };
   };
 
   // Read-only live API surface, for bionic-compat-check.mjs (same shape as bionic-api-surface.json).
@@ -619,6 +638,7 @@ function ensureAttached() {
 let attachTries = 0;
 async function doAttach() {
   if (MODE === 'guard') return guardAttach();
+  if (MODE === 'watch-states') return watchAttach();
   clearTimeout(attachTimer);
   try {
     if (!project) project = resolveProject(CWD);
@@ -1220,6 +1240,7 @@ const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.te
 
 function onAgentEvent(o) {
   if (MODE === 'guard') return guardEvent(o);
+  if (MODE === 'watch-states') return watchEvent(o);
   if (o.sid && o.sid !== bionic.sessionId) return;
   if (o.k === 'ws') return onPacket(o.m);
   if (o.k === 'elic') return onElicitation(o.v);
@@ -2953,6 +2974,65 @@ function guardEvent(o) {
   }
 }
 
+
+// ---------------------------------------------------------------- run-state watcher (--watch-states)
+
+// The bridge revives a chat's driver only when the phone opens it, so after a bridge restart every
+// other chat reads idle on the phone even while it keeps running in Bionic. The watcher holds one
+// CDP connection for a list of projects and reports on stdout as JSON lines: run states whenever
+// they change ({type:'states', project, runs:[[sessionId, status],...]}) and every chat's
+// updatedAt on each poll ({type:'updates', project, chats:[{id, updatedAt},...]}).
+const watchState = { projects: [], timer: null };
+
+function watchMain() {
+  watchState.projects = MARG.map((p) => String(p)).filter(Boolean);
+  if (!watchState.projects.length) { fail('startup', 'Usage: --watch-states <projectId>...'); process.exit(1); }
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+  process.stdout.on('error', () => process.exit(0)); // bridge went away mid-write
+  ensureAttached();
+}
+
+async function watchAttach() {
+  clearTimeout(attachTimer);
+  try {
+    const r = await attachAgent();
+    attached = true;
+    lastAttachError = '';
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    warn('watcher attached (pid ' + process.pid + '), projects ' + watchState.projects.length);
+    for (const id of watchState.projects) {
+      try { await agent('guardRuns', gscope(id)); } catch (e) { out({ type: 'watch_error', project: id, error: String((e && e.message) || e) }); }
+    }
+    clearInterval(watchState.timer);
+    watchState.timer = setInterval(() => watchPoll().catch((e) => out({ type: 'watch_error', project: '', error: String((e && e.message) || e) })), 12000);
+    watchPoll().catch(() => {});
+    return true;
+  } catch (e) {
+    const msg = e.message || String(e);
+    out({ type: 'watch_error', project: '', error: msg });
+    attached = false;
+    scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
+    return false;
+  }
+}
+
+async function watchPoll() {
+  if (!attached) return;
+  const device = meta.device || { type: 'local' };
+  for (const id of watchState.projects) {
+    try {
+      const items = await agent('sessionsList', { device, projectIdentifier: id }, 10000);
+      out({ type: 'updates', project: id, chats: (Array.isArray(items) ? items : []).map((s) => ({ id: s.id, updatedAt: s.updatedAt })) });
+    } catch (e) { out({ type: 'watch_error', project: id, error: String((e && e.message) || e) }); }
+  }
+}
+
+function watchEvent(o) {
+  if (o.k === 'gRuns') out({ type: 'states', project: o.p, runs: runEntries(o.v) });
+}
+
 function guardMain() {
   try { fs.mkdirSync(path.dirname(GUARD_LOG), { recursive: true }); if (fs.statSync(GUARD_LOG).size > 1048576) fs.renameSync(GUARD_LOG, `${GUARD_LOG}.old`); } catch {}
   // One guard at a time: the pipe name is the lock (released by Windows when the process ends).
@@ -3275,6 +3355,8 @@ if (ONE_SHOT) {
   runOneShot();
 } else if (MODE === 'guard') {
   guardMain();
+} else if (MODE === 'watch-states') {
+  watchMain();
 } else if ((MODE === 'attach' && (!project || !bionic.sessionId)) || (MODE === 'create-in' && !project)) {
   fail('startup', `Usage: --attach <projectId> <sessionId> | --create-in <projectId> (missing ${project ? 'session' : 'project'} id)`);
   process.stdout.write('', () => process.exit(1));

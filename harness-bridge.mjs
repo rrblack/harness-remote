@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.37';
+const VERSION = '1.5.38';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1694,6 +1694,100 @@ function reviveBionic(s) {
   try { h = bionicHarness(); } catch { return; } // not configured or not available: the next message says why
   startProcess(s, h, null);
 }
+// ---------------------------------------------------------------- bionic run-state watcher
+
+// A Bionic chat is only live on the phone while its driver runs, and drivers die with the bridge
+// (they come back only when the phone opens the chat). So after any bridge restart every chat
+// reads idle until opened, and its updatedAt freezes: the list shows the wrong state and the
+// wrong order. One long-lived watcher driver (--watch-states) covers all projects of the bridge's
+// Bionic chats: it reports run-state changes and updatedAt polls, and this applies them to every
+// Bionic session that has NO live driver (a session with one owns its own state through events).
+const IDLE_RUN_RE = /^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i;
+const watcher = { child: null, key: '', timer: null, backoffUntil: 0, runState: new Map(), updated: new Map() };
+
+function watcherProjects() {
+  const set = new Set();
+  for (const s of sessions.values()) {
+    if (s.harness !== 'bionic' || (s.bionicMode !== 'attach' && s.bionicMode !== 'create-in')) continue;
+    const b = resolveBionicSession(s);
+    if (b && b.project) set.add(b.project);
+  }
+  return [...set].sort();
+}
+
+function watcherEnsure() {
+  const projects = watcherProjects();
+  const key = projects.join(',');
+  if (watcher.child) {
+    if (key === watcher.key) return; // same set: keep it
+    try { watcher.child.kill(); } catch {}
+    watcher.child = null;
+  }
+  if (!projects.length || Date.now() < watcher.backoffUntil) return;
+  let h;
+  try { h = bionicHarness(); } catch { return; } // bionic not configured: nothing to watch
+  const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
+  let child;
+  try {
+    child = spawn(process.execPath, [driver, '--watch-states', ...projects], { env: buildEnv(h, {}), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  } catch {
+    watcher.backoffUntil = Date.now() + 60000;
+    return;
+  }
+  watcher.child = child;
+  watcher.key = key;
+  let buf = '';
+  child.stdout.on('data', (d) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      try { watcherLine(JSON.parse(line)); } catch {}
+    }
+  });
+  child.stderr.on('data', () => {}); // watcher diagnostics, not for the phone
+  child.on('exit', () => {
+    if (watcher.child !== child) return;
+    watcher.child = null;
+    watcher.backoffUntil = Date.now() + (child.exitCode === 0 ? 5000 : 30000); // Bionic down: back off
+  });
+}
+
+function watcherLine(o) {
+  if (o.type === 'states') {
+    for (const [sid, st] of o.runs || []) watcher.runState.set(sid, st);
+  } else if (o.type === 'updates') {
+    for (const c of o.chats || []) if (c && c.id && c.updatedAt) watcher.updated.set(c.id, c.updatedAt);
+  } else return; // watch_error and anything else: ignore
+  applyWatchStates();
+}
+
+function applyWatchStates() {
+  let changed = false;
+  for (const s of sessions.values()) {
+    if (s.harness !== 'bionic' || procs.get(s.id)) continue; // a live driver owns this session's state
+    const b = resolveBionicSession(s);
+    if (!b) continue;
+    const st = watcher.runState.get(b.sessionId);
+    if (st !== undefined && (s.state === 'idle' || s.state === 'running')) {
+      const want = IDLE_RUN_RE.test(st) ? 'idle' : 'running';
+      if (s.state !== want) { setState(s, want); changed = true; }
+    }
+    const up = watcher.updated.get(b.sessionId);
+    if (up && up > (s.updatedAt || 0)) { s.updatedAt = up; changed = true; }
+  }
+  if (changed) { broadcastSessions(); scheduleSave(); }
+}
+
+function watcherStop() {
+  clearTimeout(watcher.timer);
+  watcher.timer = null;
+  if (watcher.child) { try { watcher.child.kill(); } catch {} watcher.child = null; }
+  watcher.key = '';
+}
+
 
 // Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
 function bionicOneShot(args, timeoutMs = 30000) {
@@ -3095,6 +3189,7 @@ server.on('error', async (e) => {
 });
 
 function shutdown() {
+  watcherStop();
   for (const s of sessions.values()) stopSession(s, 'SIGTERM');
   clearTimeout(saveTimer);
   saveTimer = null;
@@ -3125,6 +3220,10 @@ function reapIdleWorkers() {
   }
 }
 setInterval(reapIdleWorkers, 60 * 1000);
+
+// Keep the run-state watcher alive: pick up new projects (a chat opened on the PC), retry after Bionic was down.
+watcherEnsure();
+setInterval(watcherEnsure, 30 * 1000).unref();
 
 // If the bridge died hard (crash, kill, reboot) its workers survive on Windows. Sweep them at
 // startup: anything whose session finished (or was deleted) is an orphan; a session that was busy
