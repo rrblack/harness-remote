@@ -78,7 +78,9 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     val hello by client.hello.collectAsState()
     val scope = rememberCoroutineScope()
     val harnesses = hello?.harnesses.orEmpty()
-    var harnessId by remember { mutableStateOf(harnesses.firstOrNull { it.available }?.id) }
+    // Bionic first when it is available: it is the harness Kyle starts chats from, and the others
+    // (pi, claude-ollama) are fallbacks.
+    var harnessId by remember { mutableStateOf(harnesses.firstOrNull { it.id == "bionic" && it.available }?.id ?: harnesses.firstOrNull { it.available }?.id) }
     var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
     var model by remember { mutableStateOf("") }
     var provider by remember { mutableStateOf("") }
@@ -119,7 +121,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     }
 
     LaunchedEffect(hello) {
-        if (harnessId == null) harnessId = hello?.harnesses?.firstOrNull { it.available }?.id
+        if (harnessId == null) harnessId = hello?.harnesses?.firstOrNull { it.id == "bionic" && it.available }?.id ?: hello?.harnesses?.firstOrNull { it.available }?.id
     }
     LaunchedEffect(Unit) {
         browse(recent.firstOrNull(), fallback = true)
