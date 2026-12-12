@@ -62,10 +62,10 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts', 'guard'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'chat-status', 'parts', 'guard'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -3218,6 +3218,21 @@ async function oneShotWork() {
     // 'from' lists every mode so the switch applies whichever mode the chat is currently in.
     const r = await agent('setShellMode', { device, projectIdentifier }, sessionId, mode, ['off', 'manualReview', 'autoReview', 'allowAll']);
     return { shellMode: r || null };
+  }
+  if (MODE === 'chat-status') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --chat-status <projectId> <sessionId>');
+    const sc = { device, projectIdentifier };
+    // Reading the shell mode: setShellMode with an EMPTY 'from' list resolves on the first signal emission
+    // with the chat's current mode and never writes (the from-check fails closed). Effort comes from the
+    // chat list. Both are best-effort: a failure yields '' rather than an error the phone would show.
+    const [shellMode, effort] = await Promise.all([
+      agent('setShellMode', sc, sessionId, '', []).then((r) => String((r && r.from) || '')).catch(() => ''),
+      agent('sessionsList', sc, 10000).then((list) => {
+        const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
+        return s ? String(s.effort || '') : '';
+      }).catch(() => ''),
+    ]);
+    return { shellMode, effort };
   }
   throw new Error(`Unknown one-shot mode: ${MODE}`);
 }
