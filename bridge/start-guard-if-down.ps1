@@ -6,6 +6,11 @@
 $base = Split-Path -Parent $MyInvocation.MyCommand.Path
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 $driver = Join-Path $base 'bionic-driver.mjs'
+$injector = Join-Path $base 'hide-confirm-card.mjs'
+# The confirm-card injector is idempotent too: one instance hides the per-command card; extra instances would just idle.
+$injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
+if (-not $injUp.Count) { if ($node -and (Test-Path $injector)) { Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden } }
 $guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'bionic-driver\.mjs' } |
   Where-Object { $_.CommandLine -match '--guard' })
