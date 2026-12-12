@@ -1,0 +1,693 @@
+{
+  "_note": "Live API surface of Bionic 1.2.6+2 (2026-12-12), dumped read-only over CDP by bionic-compat-check.mjs. rpc/signals/channels = top-level field names (sorted) of each endpoint parameter.",
+  "multiplexedNGSessions": {
+    "rpc": {
+      "addRoomParticipantSubscription": [
+        "device",
+        "projectIdentifier",
+        "sessionId",
+        "subscription"
+      ],
+      "removeRoomParticipantSubscription": [
+        "device",
+        "projectIdentifier",
+        "sessionId",
+        "subscription"
+      ],
+      "findSessions": [
+        "archived",
+        "currentSessionId",
+        "device",
+        "identifiers",
+        "limit",
+        "page",
+        "projectIdentifier",
+        "query"
+      ],
+      "readSessionTranscript": [
+        "device",
+        "limit",
+        "limitAfter",
+        "limitBefore",
+        "messageAnchor",
+        "page",
+        "projectIdentifier",
+        "queuedMessageToolName",
+        "range",
+        "sessionIds",
+        "textFilters",
+        "timeZone",
+        "type"
+      ],
+      "readMessage": [
+        "device",
+        "limit",
+        "message",
+        "offset",
+        "projectIdentifier"
+      ],
+      "getSessionQueuedInputSnapshots": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "pushUserDraft": [
+        "device",
+        "draft",
+        "draftId",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "createSession": [
+        "device",
+        "initialBionicComposerDraftDocument",
+        "projectIdentifier",
+        "request"
+      ],
+      "setBionicComposerDraftDocument": [
+        "device",
+        "draftDocument",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "setBionicComposerDraftDocumentIfEmpty": [
+        "device",
+        "draftDocument",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "forkSession": [
+        "chatEntryId",
+        "device",
+        "inferenceConfig",
+        "initialBionicComposerDraftDocument",
+        "isTransient",
+        "messageIdentifier",
+        "projectIdentifier",
+        "readOnly",
+        "renameAfterFork",
+        "sessionId",
+        "sessionName",
+        "subSessionType"
+      ],
+      "setSideChatParent": [
+        "device",
+        "parentSessionId",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "createSideChat": [
+        "chatEntryId",
+        "clientTimeZone",
+        "device",
+        "draft",
+        "isTemporary",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "copySessionToProject": [
+        "destinationProjectIdentifier",
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "moveSessionToProject": [
+        "destinationProjectIdentifier",
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "deleteSession": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "renameSession": [
+        "device",
+        "projectIdentifier",
+        "sessionId",
+        "sessionName"
+      ],
+      "setSessionModel": [
+        "device",
+        "modelSpecifier",
+        "projectIdentifier",
+        "reasoningLevel",
+        "sessionId"
+      ],
+      "setSessionTopic": [
+        "device",
+        "projectIdentifier",
+        "sessionId",
+        "sessionName",
+        "topic"
+      ],
+      "setSessionPinned": [
+        "device",
+        "pinned",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "markSessionRead": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "markSessionFamilyRead": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "setSessionArchived": [
+        "device",
+        "isArchived",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "getCurrentHeadEntryId": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "getChatEntriesPage": [
+        "device",
+        "entryId",
+        "limit",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "appendUserMessageAndRunUntilWaiting": [
+        "clientTimeZone",
+        "device",
+        "message",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "replaceLatestUserMessageAndRun": [
+        "clientTimeZone",
+        "device",
+        "editDraft",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "appendUserDraftAndRunUntilWaiting": [
+        "clientTimeZone",
+        "device",
+        "draft",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "sendUserDraft": [
+        "clientTimeZone",
+        "device",
+        "draft",
+        "draftId",
+        "projectIdentifier",
+        "sendPolicy",
+        "sender",
+        "sessionId"
+      ],
+      "enqueueUserTurn": [
+        "clientTimeZone",
+        "device",
+        "draft",
+        "isSteering",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "scheduleUserTurn": [
+        "clientTimeZone",
+        "device",
+        "draft",
+        "draftId",
+        "projectIdentifier",
+        "scheduledForTimestamp",
+        "sessionId"
+      ],
+      "setQueuedUserTurnSchedule": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "scheduledForTimestamp",
+        "sessionId"
+      ],
+      "enqueueModuleSlashCommand": [
+        "device",
+        "isSteering",
+        "projectIdentifier",
+        "resolvedSlashCommandId",
+        "sessionId"
+      ],
+      "runModuleSlashCommand": [
+        "device",
+        "draftId",
+        "projectIdentifier",
+        "resolvedSlashCommandId",
+        "sendPolicy",
+        "sessionId"
+      ],
+      "updateModuleSlashCommandInitialElicitationDraft": [
+        "device",
+        "draft",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "submitModuleSlashCommandInitialElicitationResponse": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "response",
+        "sendPolicy",
+        "sessionId"
+      ],
+      "cancelModuleSlashCommandInitialElicitationEdit": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "reopenModuleSlashCommandInitialElicitation": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "submitElicitationResponse": [
+        "device",
+        "projectIdentifier",
+        "response",
+        "sessionId"
+      ],
+      "connectElicitation": [
+        "device",
+        "label",
+        "permissions",
+        "projectIdentifier",
+        "requestId",
+        "sessionId"
+      ],
+      "moveQueuedUserTurnToDraft": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "removeQueuedUserTurn": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "setQueuedUserTurnSteering": [
+        "device",
+        "isSteering",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "markQueuedUserTurnBeingEdited": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "unmarkQueuedUserTurnBeingEdited": [
+        "device",
+        "projectIdentifier",
+        "queuedUserTurnId",
+        "sessionId"
+      ],
+      "saveQueuedUserTurnEditDraft": [
+        "clientTimeZone",
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "ensureRunningUntilWaiting": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "interruptSession": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "retrySessionNow": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "promoteTemporarySession": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "rollbackSession": [
+        "allowDiscardingAssistantResponse",
+        "device",
+        "entryId",
+        "projectIdentifier",
+        "restoreToNewComposerIfOccupied",
+        "restoredUserDraft",
+        "sessionId",
+        "userMessageEntryId"
+      ],
+      "setSessionPresentationStyle": [
+        "device",
+        "presentationStyle",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "clearSessionNotificationInterest": [],
+      "readFileStoreEntry": [
+        "device",
+        "fileSha256Base64",
+        "projectIdentifier"
+      ],
+      "readSessionAttachment": [
+        "device",
+        "identifier",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "importImage": [
+        "device",
+        "fileName",
+        "projectIdentifier",
+        "stream"
+      ],
+      "importFileAttachment": [
+        "device",
+        "fileName",
+        "projectIdentifier",
+        "stream"
+      ],
+      "importImageFromPath": [
+        "absoluteFilePath",
+        "device",
+        "projectIdentifier"
+      ],
+      "importFileAttachmentFromPath": [
+        "absoluteFilePath",
+        "device",
+        "projectIdentifier"
+      ],
+      "pullComputerControlLive": [
+        "after",
+        "device",
+        "fresh",
+        "projectIdentifier",
+        "sessionId",
+        "videoID"
+      ],
+      "readComputerControlLiveIcon": [
+        "applicationPath",
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ]
+    },
+    "signals": {
+      "composerSearch": [
+        "device",
+        "projectEntrySearchEnabled",
+        "projectIdentifier",
+        "query",
+        "searchWorkspace",
+        "sessionId",
+        "skillResourceSource",
+        "skillSuggestionsEnabled"
+      ],
+      "querySessions": [
+        "archived",
+        "device",
+        "limit",
+        "page",
+        "prioritizePinned",
+        "projectIdentifier",
+        "query"
+      ],
+      "querySessionsMapped": [
+        "ancestorSessionId",
+        "archived",
+        "device",
+        "familyActivity",
+        "includeAncestor",
+        "includeTemporary",
+        "includeTransient",
+        "limit",
+        "page",
+        "parentSessionId",
+        "prioritizePinned",
+        "prioritizeScheduledAutomations",
+        "projectIdentifier",
+        "query",
+        "recursiveChildren",
+        "sideChats"
+      ],
+      "sessionListItem": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "sessionsList": [
+        "device",
+        "projectIdentifier"
+      ],
+      "sessionDetails": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "registeredModules": [
+        "device",
+        "projectIdentifier"
+      ],
+      "createSessionProgramResolution": [
+        "device",
+        "manualProgramId",
+        "modelSpecifier",
+        "projectIdentifier",
+        "resolutionRequestKey"
+      ],
+      "sessionRunState": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "sessionRunStates": [
+        "device",
+        "projectIdentifier"
+      ],
+      "sessionLiveState": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "contextEstimation": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "sessionResources": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "queuedUserTurns": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "activeElicitation": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "userDraftIds": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "availablePrograms": [
+        "device"
+      ],
+      "computerControlLive": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "paletteSessionSearch": [
+        "includeTopics",
+        "query",
+        "windowKey"
+      ]
+    },
+    "channels": {
+      "watchSessionObservationOutbox": [
+        "device",
+        "recipientDeviceIdentifier"
+      ],
+      "removeUserDraft": [
+        "device",
+        "draft",
+        "draftId",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "watchSession": [
+        "device",
+        "includeStreamingUpdates",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "followSessionTranscript": [
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ],
+      "moveSessionToProjectWithProgress": [
+        "destinationProjectIdentifier",
+        "device",
+        "projectIdentifier",
+        "sessionId"
+      ]
+    }
+  },
+  "projects": {
+    "rpc": {
+      "setProjectName": [
+        "device",
+        "projectIdentifier",
+        "projectName"
+      ],
+      "deleteProject": [
+        "device",
+        "projectIdentifier"
+      ],
+      "setProjectOrder": [
+        "device",
+        "projectIdentifiers"
+      ],
+      "createProject": [
+        "device",
+        "name",
+        "projectWorkingDirectoryPath"
+      ],
+      "resolveProjectFileLocation": [
+        "device",
+        "projectIdentifier",
+        "projectWorkingDirectoryPath",
+        "relativePath"
+      ],
+      "resolveProjectFileNativeActionPath": [
+        "device",
+        "projectIdentifier",
+        "projectWorkingDirectoryPath",
+        "relativePath"
+      ],
+      "setProjectWorkingDirectoryPath": [
+        "device",
+        "projectIdentifier",
+        "projectWorkingDirectoryPath"
+      ],
+      "addProjectFileLink": [
+        "access",
+        "device",
+        "expectedKind",
+        "path",
+        "projectIdentifier"
+      ],
+      "setProjectFileLinkAccess": [
+        "access",
+        "device",
+        "path",
+        "projectIdentifier"
+      ],
+      "removeProjectFileLink": [
+        "device",
+        "path",
+        "projectIdentifier"
+      ]
+    },
+    "signals": {
+      "allProjects": [],
+      "projectWorkingDirectoryIndex": [
+        "device",
+        "projectIdentifier"
+      ],
+      "projectFileEntry": [
+        "device",
+        "isEnabled",
+        "projectIdentifier",
+        "projectWorkingDirectoryPath",
+        "relativePath"
+      ],
+      "projectFileLinks": [
+        "device",
+        "projectIdentifier"
+      ],
+      "projectFileLinkDirectoryIndex": [
+        "device",
+        "path",
+        "projectIdentifier"
+      ],
+      "projectWorkingDirectoryPath": [
+        "device",
+        "projectIdentifier"
+      ],
+      "projectFileSystemInfo": [
+        "device",
+        "projectIdentifier"
+      ],
+      "projectWorkingDirectoryEntrySearch": [
+        "device",
+        "includedExtensions",
+        "isEnabled",
+        "limit",
+        "projectIdentifier",
+        "query"
+      ]
+    },
+    "channels": {}
+  },
+  "projectLauncher": {
+    "rpc": {
+      "openProjectLauncher": [
+        "selectedSection",
+        "sourceWindowKey"
+      ],
+      "openProject": [
+        "closeSourceWindowAfterOpen",
+        "projectIdentifier",
+        "sourceWindowKey",
+        "target"
+      ],
+      "openProjectInNewWindow": [
+        "projectIdentifier",
+        "sourceWindowKey"
+      ],
+      "detachProjectFromWorkspace": [
+        "projectIdentifier",
+        "sourceWindowKey"
+      ],
+      "moveProjectToTrash": [
+        "projectIdentifier",
+        "projectName",
+        "sourceWindowKey"
+      ],
+      "createNewProject": [
+        "initialDeviceIdentifier",
+        "sourceWindowKey"
+      ]
+    },
+    "signals": {
+      "recentProjects": [],
+      "allProjects": [],
+      "workspaceWindowIsOpen": []
+    },
+    "channels": {}
+  }
+}
