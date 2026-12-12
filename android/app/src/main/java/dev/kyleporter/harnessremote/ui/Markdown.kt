@@ -38,10 +38,35 @@ private sealed interface Block {
     data class Quote(val text: String) : Block
     data class Code(val text: String) : Block
     data object Rule : Block
+    /** GFM pipe table: header cells + body rows (cells are padded to a common width at render time). */
+    data class Table(val header: List<String>, val rows: List<List<String>>) : Block
 }
 
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
+
+/** Splits a GFM table row on unescaped pipes into trimmed cells; edge pipes are structural and \\| is a literal pipe. Null when the line has no unescaped pipe at all. */
+private fun tableCells(line: String): List<String>? {
+    val t = line.trim()
+    if (!t.contains('|')) return null
+    val parts = t.split(Regex("(?<!\\\\)\\|"))
+    var from = 0
+    var to = parts.size
+    if (t.startsWith("|")) from = 1
+    if (t.endsWith("|") && !t.endsWith("\\|")) to = parts.size - 1
+    if (to <= from) return emptyList()
+    return parts.subList(from, to).map { it.trim().replace("\\|", "|") }
+}
+
+/** A GFM delimiter row: every cell is dashes with optional alignment colons (:---:, ---, :--). */
+private fun isDelimiterRow(cells: List<String>): Boolean = cells.isNotEmpty() && cells.all { it.matches(Regex("^:?-+:?$")) }
+
+/** True when line i opens a GFM table: a non-empty pipe row immediately followed by a delimiter row. */
+private fun startsTable(lines: List<String>, i: Int): Boolean {
+    val header = tableCells(lines[i])
+    if (header.isNullOrEmpty()) return false
+    return i + 1 < lines.size && isDelimiterRow(tableCells(lines[i + 1]).orEmpty())
+}
 
 private fun parseBlocks(md: String): List<Block> {
     val out = ArrayList<Block>()
@@ -81,6 +106,20 @@ private fun parseBlocks(md: String): List<Block> {
                 out += Block.Bullet(marker, m.groupValues[1].length / 2, m.groupValues[3])
             }
             trimmed.startsWith(">") -> { endPara(); out += Block.Quote(trimmed.removePrefix(">").trim()) }
+            startsTable(lines, i) -> {
+                endPara()
+                val header = tableCells(lines[i]).orEmpty()
+                var j = i + 1
+                val rows = ArrayList<List<String>>()
+                while (j < lines.size) {
+                    val c = tableCells(lines[j]) ?: break
+                    if (isDelimiterRow(c)) { j++; continue } // tolerate stray repeated delimiter rows
+                    rows += c
+                    j++
+                }
+                out += Block.Table(header, rows)
+                i = j - 1 // the loop's i++ steps past the last table line
+            }
             else -> {
                 if (para.isNotEmpty()) para.append('\n')
                 para.append(line)
@@ -181,6 +220,28 @@ fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.
                         .horizontalScroll(rememberScrollState()).padding(10.dp),
                 ) {
                     Text(b.text, color = color, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false)
+                }
+                is Block.Table -> {
+                    val cols = maxOf(b.header.size, b.rows.maxOfOrNull { it.size } ?: 0, 1)
+                    fun padded(cells: List<String>): List<String> = if (cells.size == cols) cells else cells + List(cols - cells.size) { "" }
+                    Column(Modifier.fillMaxWidth().background(Color(0xFF161616), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 4.dp)) {
+                        if (b.header.isNotEmpty()) {
+                            Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                padded(b.header).forEach { cell ->
+                                    Text(inlineMarkdown(cell, onLink = onLink), color = color, fontWeight = FontWeight.Bold, fontSize = fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp))
+                                }
+                            }
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Gray.copy(alpha = 0.35f)))
+                        }
+                        b.rows.forEachIndexed { idx, r ->
+                            if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Gray.copy(alpha = 0.12f)))
+                            Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                padded(r).forEach { cell ->
+                                    Text(inlineMarkdown(cell, onLink = onLink), color = color, fontSize = fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp))
+                                }
+                            }
+                        }
+                    }
                 }
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
