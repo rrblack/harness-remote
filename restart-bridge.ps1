@@ -50,6 +50,17 @@ if (-not $guardUp.Count) {
   }
 }
 
+# 5b. Bring the confirm-card injector back (same idempotent pattern as the guard).
+$injector = Join-Path $base 'hide-confirm-card.mjs'
+$injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
+if (-not $injUp.Count) {
+  if ($node -and (Test-Path $injector)) {
+    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden
+    Log 'confirm-card injector restarted'
+  }
+}
+
 # 6. Verify.
 Start-Sleep -Seconds 2
 $ok = $false
