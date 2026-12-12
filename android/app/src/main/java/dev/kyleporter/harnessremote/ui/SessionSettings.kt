@@ -102,12 +102,11 @@ fun SessionSettingsDialog(
                 Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
                 if (bionic && onApprovalMode != null) {
                     // Per-chat approval method (Bionic shell mode), the phone-side twin of the desktop
                     // composer's dropdown. The write goes bridge -> driver -> Bionic sessionConfig, so it
-                    // takes effect in the desktop app immediately too. Bionic does not report the current
-                    // mode in its list, so the chips highlight what was picked here this session.
+                    // takes effect in the desktop app immediately too. The dialog fetches the chat's real
+                    // mode when it opens (driver chat-status probe), so the current chip is highlighted.
                     Text("APPROVAL METHOD", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     val currentApproval = approvalSel ?: bionicApprovalMode
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -126,6 +125,7 @@ fun SessionSettingsDialog(
                         color = Gray, fontSize = 11.sp,
                     )
                 }
+                if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
                 if (apiModels != null) {
                     // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -287,7 +287,7 @@ private fun BionicSection(
         value = model, onValueChange = { model = it }, label = { Text("Model id (publisher/name)") },
         singleLine = true, enabled = !creating, modifier = Modifier.fillMaxWidth(),
     )
-    Text("EFFORT", color = Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Text("EFFORT (NEW CHAT)", color = Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         levels.forEach { level ->
             FilterChip(
