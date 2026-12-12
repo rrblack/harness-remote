@@ -74,6 +74,8 @@ fun SessionSettingsDialog(
     bionicError: String? = null,
     onBionicNewChat: (model: String, effort: String) -> Unit = { _, _ -> },
     onBionicDownload: (path: String) -> Unit = {},
+    /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). */
+    onApprovalMode: ((mode: String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onModel: (model: String, provider: String) -> Unit,
     onEffort: (level: String) -> Unit,
@@ -81,6 +83,7 @@ fun SessionSettingsDialog(
 ) {
     var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
+    var approvalSel by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         runCatching { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
     }
@@ -96,6 +99,24 @@ fun SessionSettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
+                if (bionic && onApprovalMode != null) {
+                    // Per-chat approval method (Bionic shell mode), the phone-side twin of the desktop
+                    // composer's dropdown. The write goes bridge -> driver -> Bionic sessionConfig, so it
+                    // takes effect in the desktop app immediately too. Bionic does not report the current
+                    // mode in its list, so the chips highlight what was picked here this session.
+                    Text("APPROVAL METHOD", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("off" to "Off", "manualReview" to "Manual review", "autoReview" to "Auto review", "allowAll" to "Allow all").forEach { (value, label) ->
+                            FilterChip(
+                                selected = approvalSel == value,
+                                onClick = { approvalSel = value; onApprovalMode(value) },
+                                label = { Text(label, fontSize = 12.sp) },
+                                colors = chipColors,
+                            )
+                        }
+                    }
+                    Text("How command approvals are handled for this chat. Off means the guard alone decides and no confirm card appears.", color = Gray, fontSize = 11.sp)
+                }
                 if (apiModels != null) {
                     // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)

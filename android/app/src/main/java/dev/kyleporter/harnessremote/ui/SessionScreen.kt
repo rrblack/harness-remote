@@ -752,6 +752,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onDismiss = { showSettings = false; bionicError = null },
             onModel = { model, provider -> act { client.setModel(id, model, provider) } },
             onEffort = { level -> act { client.setEffort(id, level) } },
+            onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
             showReviewer = harness.mode == "rpc" && !isBionic,
             reviewOn = session.review,
             reviewModel = session.reviewModel,
