@@ -65,7 +65,7 @@ if ($node -and (Test-Path $driver)) {
   Log 'guard not started: node or bionic-driver.mjs missing'
 }
 
-# Window watcher (v5): minimize -> hide (off the taskbar); X -> window stays gone until the icon
+# Window watcher (v6): minimize -> hide (off the taskbar); X -> window stays gone until the icon
 # is clicked (bionic-show.exe rebuilds it). Polling only, no hooks. Single-instance mutex.
 $watch = Join-Path $dir 'bionic-watch.exe'
 if (Test-Path $watch) {
