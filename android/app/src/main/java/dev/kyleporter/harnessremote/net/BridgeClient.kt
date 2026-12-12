@@ -227,8 +227,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     private fun setSessions(list: List<SessionSummary>) {
         val old = sessions.value
-        sessions.value = list
-        onSessions?.invoke(old, list)
+        // Newest first: the bridge's list order is not guaranteed, and the newest chat belongs on top.
+        sessions.value = list.sortedByDescending { it.updatedAt }
+        onSessions?.invoke(old, sessions.value)
     }
 
     suspend fun request(type: String, timeoutMs: Long = 20_000, build: JSONObject.() -> Unit = {}): JSONObject {
@@ -481,6 +482,11 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     suspend fun bionicRename(id: String, name: String) {
         request("bionic-rename", timeoutMs = 45_000) { put("id", id); put("name", name) }
+    }
+
+    /** Per-chat approval method (Bionic shell mode): off | manualReview | autoReview | allowAll. */
+    suspend fun bionicSetShellMode(id: String, mode: String) {
+        request("bionic-set-shell-mode", timeoutMs = 45_000) { put("id", id); put("mode", mode) }
     }
 
     suspend fun bionicRenameChat(project: String, session: String, name: String) {
