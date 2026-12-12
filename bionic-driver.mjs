@@ -62,10 +62,10 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'chat-status', 'parts', 'guard'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'chat-status', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -3218,6 +3218,25 @@ async function oneShotWork() {
     // 'from' lists every mode so the switch applies whichever mode the chat is currently in.
     const r = await agent('setShellMode', { device, projectIdentifier }, sessionId, mode, ['off', 'manualReview', 'autoReview', 'allowAll']);
     return { shellMode: r || null };
+  }
+  if (MODE === 'set-effort') {
+    const level = String(extra || '').trim();
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --set-effort <projectId> <sessionId> <level>');
+    if (!level) throw new Error('Missing effort level');
+    // setSessionModel's zod schema requires modelSpecifier to be an object, but sessionsList exposes the
+    // model as a plain "provider/model" string. Passing that string fails validation, so we omit the field
+    // unless it is already an object: omitting is verified safe (Bionic treats a missing modelSpecifier
+    // as "keep the chat's current model"), so changing effort in place can never clobber the model.
+    let modelSpecifier;
+    try {
+      const list = await agent('sessionsList', { device, projectIdentifier }, 10000);
+      const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
+      if (s && s.model && typeof s.model === 'object') modelSpecifier = s.model;
+    } catch { /* no model to preserve */ }
+    const params = { device, projectIdentifier, sessionId, reasoningLevel: level };
+    if (modelSpecifier !== undefined) params.modelSpecifier = modelSpecifier;
+    const r = await agent('rpc', 'setSessionModel', params);
+    return { effortSet: level, modelKept: modelSpecifier === undefined ? null : modelSpecifier, result: r === undefined ? null : r };
   }
   if (MODE === 'chat-status') {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --chat-status <projectId> <sessionId>');

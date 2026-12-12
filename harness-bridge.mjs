@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.35';
+const VERSION = '1.5.36';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2664,13 +2664,12 @@ async function handle(c, raw) {
         return reply({ t: 'created', session: summary(ns) });
       }
       case 'bionic-set-effort': {
-        const s = need(msg.id);
-        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const t = bionicTarget(msg, need);
         const level = String(msg.level ?? '').trim();
         if (!level) throw new Error('Pick an effort level');
-        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's effort in place, so a new chat is starting with ${level} effort` });
-        const ns = createBionicSession(c, { project: s.bionicProject, effort: level }, 'create-in');
-        return reply({ t: 'created', session: summary(ns) });
+        const r = await bionicOneShot(['--set-effort', t.project, t.sessionId, level]);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', effort: String(r.effortSet ?? '') });
       }
       case 'bionic-set-shell-mode': {
         const s = need(msg.id);
