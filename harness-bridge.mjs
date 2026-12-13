@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.42';
+const VERSION = '1.5.43';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2743,6 +2743,10 @@ async function handle(c, raw) {
       case 'bionic-delete-project': {
         const project = String(msg.project ?? '').trim();
         if (!project) throw new Error('Which project?');
+        // Same ids the driver hides: Bionic refuses to trash its built-in projects, so fail
+        // here with a plain sentence instead of letting the RPC die on Bionic's assert.
+        const BUILTIN = new Set(['default-project-identifier', 'd49037d8-47f4-5808-9028-c707de117f8f', '635e2fda-18a1-5f72-b988-792a1a749cac']);
+        if (BUILTIN.has(project)) throw new Error('Bionic does not allow deleting its built-in projects ("No Project" and "Orchestration"). Delete the individual chats inside them instead.');
         // Bionic asks on the desktop before trashing a project; trash-clicker.ps1 clicks that
         // confirm while the driver waits, so the whole delete happens from the phone.
         try {
