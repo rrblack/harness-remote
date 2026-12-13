@@ -5,6 +5,15 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -70,6 +79,7 @@ import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.DateFormat
 import java.util.Date
 
@@ -87,6 +97,8 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
+    var holdPreview by remember { mutableStateOf<HoldPreviewData?>(null) } // chat shown while a row is held (LINE style)
+    val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
     val bionicCatalog by hub.bionicCatalog.collectAsState()
@@ -212,11 +224,22 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 is ChatRow.Bridge -> {
                                     val s = row.s
                                     Card(
-                        // Tap opens the chat; a long press (or the menu on the right) renames it.
-                        Modifier.fillMaxWidth().padding(bottom = 10.dp).combinedClickable(
-                            onClick = { hub.route.value = Route.Session(s.id) },
-                            onLongClick = { renameTarget = s },
-                            onLongClickLabel = "Rename",
+                        // Tap opens the chat; holding shows a quick preview of it (rename and delete live in the menu).
+                        Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
+                            onTap = { hub.route.value = Route.Session(s.id) },
+                            onHoldStart = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                holdPreview = HoldPreviewData(
+                                    title = s.title,
+                                    subtitle = paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
+                                        ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
+                                            .joinToString(" · "),
+                                    stateLabel = s.state,
+                                    previewLines = if (s.preview.isNotBlank()) plainText(s.preview).trim().lines().takeLast(3) else emptyList(),
+                                    updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
+                                )
+                            },
+                            onHoldEnd = { holdPreview = null },
                         ),
                         colors = CardDefaults.cardColors(containerColor = Surface),
                     ) {
@@ -264,8 +287,19 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     }
                                 }
                                 is ChatRow.Desktop -> Card(
-                                    Modifier.fillMaxWidth().padding(bottom = 10.dp).combinedClickable(
-                                        onClick = { openDesktop(row.project, row.chat) },
+                                    Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
+                                        onTap = { openDesktop(row.project, row.chat) },
+                                        onHoldStart = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            holdPreview = HoldPreviewData(
+                                                title = row.title,
+                                                subtitle = row.subtitle,
+                                                stateLabel = if (row.chat.running) "running" else "idle",
+                                                previewLines = emptyList(),
+                                                updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
+                                            )
+                                        },
+                                        onHoldEnd = { holdPreview = null },
                                     ),
                                     colors = CardDefaults.cardColors(containerColor = Surface),
                                 ) {
@@ -357,4 +391,87 @@ fun ConnLine(conn: ConnState, bridgeVersion: String? = null) {
         ConnState.Closed -> "Disconnected" to Gray
     }
     Text(text, color = color, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+// ---------------------------------------------------------------- hold-to-preview
+
+private data class HoldPreviewData(
+    val title: String,
+    val subtitle: String,
+    val stateLabel: String,
+    val previewLines: List<String>,
+    val updatedText: String,
+)
+
+private const val HOLD_TIMEOUT_MS = 420L
+private const val HOLD_SLOP_PX = 24f
+
+/**
+ * Tap fires onTap once the finger lifts quickly. Holding about 400 ms without moving fires
+ * onHoldStart once and keeps firing onHoldEnd when the finger lifts, so the caller can show a
+ * LINE-style preview for exactly as long as the row is held. Scrolling or dragging cancels both.
+ * Events after the hold starts are consumed so an inner clickable cannot also fire a tap.
+ */
+private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onHoldEnd: () -> Unit): Modifier =
+    pointerInput(onTap, onHoldStart, onHoldEnd) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val start = down.position
+            var result = 0 // 0 pending, 1 quick lift (tap), 2 moved or taken over (cancel)
+            withTimeoutOrNull(HOLD_TIMEOUT_MS) {
+                while (result == 0) {
+                    val ev = awaitPointerEvent()
+                    val ch = ev.changes.firstOrNull() ?: continue
+                    when {
+                        ev.type == PointerEventType.Release -> result = 1
+                        ch.isConsumed || (ch.position - start).getDistance() > HOLD_SLOP_PX -> result = 2
+                    }
+                }
+            }
+            if (result == 1) { onTap(); return@awaitEachGesture }
+            if (result != 0) return@awaitEachGesture
+            onHoldStart()
+            while (true) {
+                val ev = awaitPointerEvent()
+                val ch = ev.changes.firstOrNull() ?: continue
+                ev.changes.forEach { it.consume() }
+                if (ev.type == PointerEventType.Release || (ch.position - start).getDistance() > HOLD_SLOP_PX * 3) break
+            }
+            onHoldEnd()
+        }
+    }
+
+/** The small floating card shown while a chat row is held: title, state, where it lives, last lines, time. */
+@Composable
+private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
+    Popup(
+        alignment = Alignment.Center,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = false, dismissOnBackPress = true, dismissOnClickOutside = true),
+    ) {
+        Card(colors = CardDefaults.cardColors(containerColor = Surface)) {
+            Column(Modifier.widthIn(max = 320.dp).padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(data.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(8.dp))
+                    StateChip(data.stateLabel)
+                }
+                if (data.subtitle.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(data.subtitle, color = Gray, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                if (data.previewLines.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        data.previewLines.joinToString("\n"),
+                        Modifier.fillMaxWidth().background(Black).padding(8.dp),
+                        fontFamily = Mono, fontSize = 11.sp, color = OffWhite.copy(alpha = 0.75f),
+                        maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(data.updatedText, color = Gray, fontSize = 11.sp)
+            }
+        }
+    }
 }
