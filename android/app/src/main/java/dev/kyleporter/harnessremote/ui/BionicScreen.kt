@@ -97,6 +97,8 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
     var renameChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var moveChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var deleteChat by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var projectMenuFor by remember { mutableStateOf<String?>(null) } // project id whose dropdown is open
+    var deleteProject by remember { mutableStateOf<BionicProject?>(null) }
 
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
@@ -196,6 +198,14 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                         item(key = "p:${p.id}") {
                             Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text(p.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Box {
+                                    IconButton(onClick = { projectMenuFor = p.id }, enabled = busy == null) {
+                                        Icon(Icons.Filled.MoreVert, "Project options", tint = Gray)
+                                    }
+                                    DropdownMenu(expanded = projectMenuFor == p.id, onDismissRequest = { projectMenuFor = null }) {
+                                        DropdownMenuItem(text = { Text("Delete project…", color = Red) }, onClick = { projectMenuFor = null; deleteProject = p })
+                                    }
+                                }
                                 TextButton(onClick = { open("Starting a new chat in ${p.name}…") { client.bionicCreate(p.id) } }, enabled = busy == null) {
                                     Text("New chat")
                                 }
@@ -295,6 +305,18 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
             )
         }
     }
+
+    deleteProject?.let { p ->
+        key(p.id) {
+            DeleteProjectDialog(
+                project = p,
+                chatCount = catalog?.sessionsByProject[p.id].orEmpty().size,
+                onDelete = { client.bionicDeleteProject(p.id) },
+                onDone = { deleteProject = null; say("Deleted \u201c${p.name}\u201d and its chats"); refresh() },
+                onDismiss = { deleteProject = null },
+            )
+        }
+    }
 }
 
 /** Confirm, then delete the chat in Bionic. A failure shows Bionic's error as it came back. */
@@ -323,6 +345,45 @@ private fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onD
                     runCatching { onDelete() }
                         .onSuccess { onDone() }
                         .onFailure { error = it.message ?: "Bionic could not delete the chat"; busy = false }
+                }
+            }) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Delete", color = Red)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+/** Confirm, then delete the project in Bionic together with every chat inside it. */
+@Composable
+private fun DeleteProjectDialog(project: BionicProject, chatCount: Int, onDelete: suspend () -> Unit, onDone: () -> Unit, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        containerColor = Surface,
+        title = { Text("Delete project?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Delete \u201c${project.name}\u201d? The project is removed from Bionic on the PC.", maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (chatCount > 0) "All $chatCount chat${if (chatCount == 1) "" else "s"} in it are deleted too. This cannot be undone."
+                    else "There are no chats in it. This cannot be undone.",
+                    color = Gray, fontSize = 13.sp,
+                )
+                error?.let { Text(it, color = Red, fontSize = 13.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                error = null
+                scope.launch {
+                    runCatching { onDelete() }
+                        .onSuccess { onDone() }
+                        .onFailure { error = it.message ?: "Bionic could not delete the project"; busy = false }
                 }
             }) {
                 if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = OffWhite) else Text("Delete", color = Red)

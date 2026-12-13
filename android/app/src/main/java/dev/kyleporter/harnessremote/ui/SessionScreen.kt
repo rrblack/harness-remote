@@ -467,6 +467,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // Follow mode keeps the newest output in view. Only the user dragging back through history turns it
     // off; reaching the bottom, focusing the input, the keyboard opening or sending turns it back on.
     var follow by rememberSaveable(id) { mutableStateOf(true) }
+    // Expanding or collapsing a thinking/tool block changes the list height without new content
+    // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
+    // timestamp pauses every pin loop while the change settles.
+    val suppressPin = remember { mutableStateOf(0L) }
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -491,7 +495,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             // Pin in steps until the list truly cannot scroll further: one big scrollBy lands mid-list when
             // the extent is still growing (lazy items compose below the viewport), and the collector only
             // wakes on transitions, so a chat opened on a long history used to sit mid-message.
-            if (canScrollForward) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
+            if (canScrollForward && System.currentTimeMillis() >= suppressPin.value) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
         }
     }
     // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
@@ -505,7 +509,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         delay(250)
         while (true) {
             withFrameNanos { }
-            if (listState.canScrollForward) listState.scrollBy(100_000f)
+            if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) listState.scrollBy(100_000f)
         }
     }
 
@@ -607,6 +611,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         answerable = session?.state == "waiting",
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
+                        onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
@@ -950,7 +955,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -982,8 +987,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             SelectionContainer { MarkdownText(item.text, onLink = onLink) }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive)
-        is Item.Tool -> ToolBlock(item, progress)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
         is Item.Output -> if (item.err) WarningBlock(item) else SelectionContainer {
@@ -1019,8 +1024,18 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    // When a live block finishes, its two-line preview vanishes at once and the list shrinks
+    // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
+    // a moment so the height change lands after the next content, not on the same frame.
+    var previewKept by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(live) {
+        if (live) { previewKept = false; return@LaunchedEffect }
+        previewKept = true
+        delay(1100)
+        previewKept = false
+    }
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One throttled view of the text for both the expanded body and the collapsed preview: while a
     // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
@@ -1038,7 +1053,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
         lastShownAt = System.currentTimeMillis()
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
-    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange() }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)
@@ -1060,7 +1075,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean) {
             SelectionContainer {
                 Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
-        } else if (live) {
+        } else if (live || previewKept) {
             // Fixed 2-line height (minLines) so streaming never changes this block's height. The
             // spinner and the status line carry the live feel; the preview carries the content.
             Text(
@@ -1078,7 +1093,7 @@ private const val TOOL_PREVIEW_CHARS = 500
 private const val LIVE_LINES = 8
 
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val running = item.result == null
     val dot = when {
@@ -1092,7 +1107,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?) {
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded }) {
+    Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
         Row {
             Dot(dot, Modifier.padding(top = 6.dp))
             Text(
