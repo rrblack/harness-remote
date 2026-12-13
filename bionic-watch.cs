@@ -1,4 +1,4 @@
-// bionic-watch.cs: background window manager for Bionic.  v6
+// bionic-watch.cs: background window manager for Bionic.  v7
 //
 // SAFE by design: plain polling + standard cross-process Win32 window calls.
 // NO hooks, NO code injection into Bionic.
@@ -38,6 +38,19 @@
 //      run and is never cleared. The boot hide rule fires only for a GENUINELY
 //      new handle (real boot / X-rebuild). A window that flaps out of view and
 //      back with the same handle is the same window: it is left alone.
+//
+// v7 FIXES (2026-12-13). Two more "closing when clicking chats" events
+// (bionic-watch.log 11:41:33 and 11:42:22) exposed two remaining holes:
+//   a. FindMain still matched by exact title "Bionic", but the title is
+//      dynamic ("LM Studio" during boot, "Bionic - <chat>" with a chat open).
+//      The watcher went blind during a cold start, lost the live window, and
+//      hid it as "new without an open request" (the 11:42:22 incident).
+//   b. The boot-hide branch had no foreground check: a genuinely new window
+//      that the user was ALREADY IN got hidden (the 11:41:33 incident, where
+//      450912 was the foreground window when it was hidden).
+// v7: identify by process + class only, never by title; prefer the tracked
+// handle so a transient second Chrome_WidgetWin_1 window can never steal
+// tracking; and never hide the foreground window.
 //
 // Logs to %USERPROFILE%\.harness-remote\bionic-watch.log (self-trimming).
 // Build:
@@ -79,6 +92,7 @@ class BionicWatch
   [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
   [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
 
   // True only for windows owned by Bionic.exe. Matching on the title alone also
   // caught other windows titled "Bionic" (e.g. File Explorer open on the Bionic
@@ -157,28 +171,34 @@ class BionicWatch
     catch { }
   }
 
-  // v6: `known` is the last handle this watcher saw (may be Zero). Exact
-  // title match still wins; if no window reads as "Bionic" this poll, the
-  // known handle is revalidated structurally instead of being declared gone.
+  // v7: identify by process + class, never by title. Bionic's title is
+  // dynamic ("LM Studio" at boot, "Bionic - <chat>" with a chat open), so the
+  // old exact-title match went blind, the watcher lost the live window, then
+  // hid it as "new without an open request" (the "closing when clicking
+  // chats" bug, logs 11:41:33 and 11:42:22 on 2026-12-13). The tracked
+  // handle is preferred so a transient popup can never steal tracking;
+  // enumeration (visible first, then hidden/iconic) discovers new windows.
   static IntPtr FindMain(IntPtr known)
   {
-    IntPtr exact = IntPtr.Zero;
-    EnumWindows((h, l) =>
-    {
-      var sb = new StringBuilder(256);
-      GetWindowText(h, sb, 256);
-      if (sb.ToString() == "Bionic" && IsBionicProcess(h)) exact = h;
-      return true;
-    }, IntPtr.Zero);
-    if (exact != IntPtr.Zero) return exact;
-
     if (known != IntPtr.Zero && IsWindow(known) && IsBionicProcess(known))
     {
       var cb = new StringBuilder(256);
       GetClassName(known, cb, 256);
       if (cb.ToString() == ElectronClass) return known;
     }
-    return IntPtr.Zero;
+    IntPtr visible = IntPtr.Zero, any = IntPtr.Zero;
+    EnumWindows((h, l) =>
+    {
+      var cb = new StringBuilder(256);
+      GetClassName(h, cb, 256);
+      if (cb.ToString() != ElectronClass) return true;
+      if (!IsBionicProcess(h)) return true;
+      if (IsWindowVisible(h) && !IsIconic(h)) visible = h;
+      else if (any == IntPtr.Zero) any = h;
+      return true;
+    }, IntPtr.Zero);
+    if (visible != IntPtr.Zero) return visible;
+    return any;
   }
 
   // True while bionic-show.exe is (or was just) working on an open.
@@ -250,7 +270,7 @@ class BionicWatch
       // v6: consecutive polls without the window. Only a sustained absence
       // counts as gone; a busy-thread title-read blip must not reset state.
       int missStreak = 0;
-      Log("watcher v6 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
+      Log("watcher v7 started (pid=" + Process.GetCurrentProcess().Id + ") existing window=" + (lastHwnd == IntPtr.Zero ? "none" : lastHwnd.ToInt64().ToString("X")));
 
       DateTime lastHideAttempt = DateTime.MinValue;
       DateTime hideBackoffUntil = DateTime.MinValue;
@@ -304,12 +324,22 @@ class BionicWatch
               }
               else if (IsWindowVisible(h))
               {
-                // Boot case (or any GENUINELY new window that appeared without
-                // an open request): keep it out of the taskbar instead of
-                // popping it open in full.
-                RecordMaximized(stickyMaximized);
-                bool ok = HideWindow(h);
-                Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> " + (ok ? "hidden (atomic, no flash)" : "HIDE FAILED"));
+                // v7: never hide the window the user is IN. 450912 was hidden
+                // at 11:41:33 while it was the foreground window; hiding what
+                // the user is looking at IS the bug.
+                if (GetForegroundWindow() == h)
+                {
+                  Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request but is FOREGROUND -> leaving it alone");
+                }
+                else
+                {
+                  // Boot case (or any GENUINELY new window that appeared without
+                  // an open request): keep it out of the taskbar instead of
+                  // popping it open in full.
+                  RecordMaximized(stickyMaximized);
+                  bool ok = HideWindow(h);
+                  Log("new window " + h.ToInt64().ToString("X") + " appeared without an open request -> " + (ok ? "hidden (atomic, no flash)" : "HIDE FAILED"));
+                }
               }
             }
             else if (IsIconic(h) && IsWindowVisible(h) && !openInProgress)
