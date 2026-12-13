@@ -17,7 +17,7 @@ foreach ($p in $shortcuts) {
   }
 }
 Write-Host '--- exe file ---'
-$exe = 'C:\Users\Kyle\Documents\Claude Projects\Remote Access App\bionic-show.exe'
+$exe = 'C:\Users\Kyle\Documents\AI Projects\Remote Access App\bionic-show.exe'
 if (Test-Path $exe) { $f = Get-Item $exe; Write-Host ('   exists, size=' + $f.Length + ', mtime=' + $f.LastWriteTime) } else { Write-Host '   MISSING' }
 Write-Host '--- bionic process ---'
 $bp = Get-Process Bionic -ErrorAction SilentlyContinue

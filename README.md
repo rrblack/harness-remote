@@ -1,5 +1,7 @@
 # Harness Remote
 
+> **Local location (2026-12-13):** this folder lives at `C:\Users\Kyle\Documents\AI Projects\Remote Access App`. See [SCRIPTS.md](SCRIPTS.md) for exactly which scripts exist and what they do.
+
 Control your agent harnesses (Pi, Aider, OpenCode, Codex, Goose, Claude Code, or any CLI) from an Android phone, running against **your own local models** in LM Studio or Ollama. There's no cloud relay and no account. Your phone talks straight to your computer over your LAN or Tailscale.
 
 ```

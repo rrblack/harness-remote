@@ -13,7 +13,7 @@ Read this first. The previous opus session (a90e19445342) is bloated (340+ messa
 - Push to rrblack/harness-remote (origin, main) and rrblack/vibe (upstream).
 
 ## Current state (verified, shipped as v1.5.3)
-- PRODUCTION (CRLF, not a repo): C:\Users\Kyle\Documents\Claude Projects\Remote Access App\
+- PRODUCTION (CRLF, not a repo): C:\Users\Kyle\Documents\AI Projects\Remote Access App\
   - bionic-driver.mjs (guard + phone driver, ~161 KB), harness-bridge.mjs (bridge, VERSION const line 17), delegate.mjs, DELEGATE.md, start-bridge-hidden.ps1, start-bionic-hidden.ps1 (also starts guard)
 - REPO (LF): C:\Users\Kyle\Downloads\harness-remote (bridge/ mirror, android/ app v1.5.0 build versionCode 23). HEAD 422db64 = tag v1.5.3.
 - RUNTIME: %USERPROFILE%\.harness-remote\ (config.json port 8787 + token, sessions.json, bionic-guard.log, approvals.json, transcripts/). Bridge on 8787 (hidden), guard = single node --guard instance with PID lock, Bionic CDP on 9222, LM Studio API on 1234 (qwen/qwen3.8-27b loaded), Bionic API 54056.
@@ -21,7 +21,7 @@ Read this first. The previous opus session (a90e19445342) is bloated (340+ messa
 
 ## Guard decision matrix (as shipped)
 - Read-only/normal (cd, ls, grep, cat, git, builds) -> run instantly
-- Destructive in SAFE ZONES (C:\Users\Kyle\.lmstudio\scratchpads\*, %TEMP%, .lmstudio\apps\bionic\projects\*, C:\Users\Kyle\Documents\Claude Projects\*, C:\Users\Kyle\Downloads\harness-remote) -> instant allow. Pattern globs (*.log, hr_*.mjs) count as files inside; bare rm -rf * still reviews.
+- Destructive in SAFE ZONES (C:\Users\Kyle\.lmstudio\scratchpads\*, %TEMP%, .lmstudio\apps\bionic\projects\*, C:\Users\Kyle\Documents\Claude Projects\*, C:\Users\Kyle\Documents\AI Projects\*, C:\Users\Kyle\Downloads\harness-remote) -> instant allow. Pattern globs (*.log, hr_*.mjs) count as files inside; bare rm -rf * still reviews.
 - OWN-REPO SHIPPING (github.com/rrblack: push incl force, tags, releases, assets) -> normal
 - VERIFIED BRIDGE RESTART (kill of port 8787 owner / harness-bridge cmdline / live listener PID + relaunch via start-bridge-hidden.ps1/start-bridge.cmd/run-hidden.vbs) -> normal
 - CATASTROPHIC (disk wipe tools, protected roots) -> instant deny
