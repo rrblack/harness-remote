@@ -96,7 +96,10 @@ class BionicShow
 
   static readonly string ExePath  = @"C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe";
   static readonly string AppDir   = @"C:\Users\Kyle\Documents\AI Projects\Remote Access App";
-  static readonly string Launcher = AppDir + @"\launch-bionic-hidden.vbs";
+  // The helper VBS moved into scripts\ in the 2026-12-13 repo reorg (commit
+  // 810f1b3). Point there; the cold-start path (Bionic not running at all)
+  // used to look for it in the repo root and would fail to find it.
+  static readonly string Launcher = AppDir + @"\scripts\launch-bionic-hidden.vbs";
   static readonly string LogPath  = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-show.log");
   static readonly string FlagPath = Path.Combine(
