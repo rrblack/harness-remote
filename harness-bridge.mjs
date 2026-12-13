@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.40';
+const VERSION = '1.5.41';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2739,6 +2739,26 @@ async function handle(c, raw) {
         if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
         for (const x of onChat) deleteSession(x);
         return reply({ t: 'ok', removed: onChat.map((x) => x.id) });
+      }
+      case 'bionic-delete-project': {
+        const project = String(msg.project ?? '').trim();
+        if (!project) throw new Error('Which project?');
+        // Bionic asks on the desktop before trashing a project; trash-clicker.ps1 clicks that
+        // confirm while the driver waits, so the whole delete happens from the phone.
+        try {
+          const clicker = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(path.dirname(fileURLToPath(import.meta.url)), 'trash-clicker.ps1'), '50'], { windowsHide: true, stdio: 'ignore', detached: true });
+          clicker.unref();
+        } catch {}
+        const r = await bionicOneShot(['--delete-project', project], 75000);
+        if (!r.ok) throw new Error(r.error);
+        // Every chat in the project is gone; close and remove the bridge sessions that were on them.
+        const onProject = [...sessions.values()].filter((x) => {
+          if (x.harness !== 'bionic') return false;
+          const b = resolveBionicSession(x);
+          return !!b && b.project === project;
+        });
+        for (const x of onProject) deleteSession(x);
+        return reply({ t: 'ok', removed: onProject.map((x) => x.id), deletedSessions: r.deletedSessions });
       }
       case 'bionic-side-chat': {
         const t = bionicTarget(msg, need);
