@@ -87,7 +87,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
-    var tab by remember { mutableStateOf(0) } // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar)
+    val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
     var bionicCatalog by remember { mutableStateOf<dev.kyleporter.harnessremote.net.BionicCatalog?>(null) }
 
@@ -187,8 +187,8 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             }
             Column(Modifier.fillMaxSize().padding(pad)) {
                 TabRow(selectedTabIndex = tab, containerColor = Black, contentColor = OffWhite) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Chats") })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, enabled = bionic, text = { Text("Projects") })
+                    Tab(selected = tab == 0, onClick = { hub.homeTab.value = 0 }, text = { Text("Chats") })
+                    Tab(selected = tab == 1, onClick = { hub.homeTab.value = 1 }, enabled = bionic, text = { Text("Projects") })
                 }
                 if (tab == 1 && bionic) {
                     BionicScreen(hub, client, embedded = true)

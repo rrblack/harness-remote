@@ -74,6 +74,8 @@ class Hub(private val app: Application) {
     val servers = MutableStateFlow(loadServers())
     val client = MutableStateFlow<BridgeClient?>(null)
     val route = MutableStateFlow<Route>(Route.Servers)
+    /** Which home tab (0 Chats, 1 Projects) was open, so going back from a chat lands on the tab it came from. */
+    val homeTab = MutableStateFlow(0)
 
     @Volatile var foreground = false
 
