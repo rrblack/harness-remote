@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.41';
+const VERSION = '1.5.42';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2746,8 +2746,10 @@ async function handle(c, raw) {
         // Bionic asks on the desktop before trashing a project; trash-clicker.ps1 clicks that
         // confirm while the driver waits, so the whole delete happens from the phone.
         try {
-          const clicker = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(path.dirname(fileURLToPath(import.meta.url)), 'trash-clicker.ps1'), '50'], { windowsHide: true, stdio: 'ignore', detached: true });
-          clicker.unref();
+          // Do NOT add detached:true here: a detached child with ignored stdio never runs at
+          // all (the clicker silently died and every delete timed out at 30s).
+          const clicker = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(path.dirname(fileURLToPath(import.meta.url)), 'trash-clicker.ps1'), '50'], { windowsHide: true, stdio: 'ignore' });
+          clicker.on('error', () => {});
         } catch {}
         const r = await bionicOneShot(['--delete-project', project], 75000);
         if (!r.ok) throw new Error(r.error);
