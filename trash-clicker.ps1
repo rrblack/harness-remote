@@ -1,7 +1,8 @@
-# Clicks Bionic's native "Move Project to Trash?" confirm dialog so project deletes
-# started from the phone can finish without anyone touching the PC. The dialog only
-# exists while the bridge's moveProjectToTrash call is pending, so this waits for it.
-# Win32 (EnumWindows/EnumChildWindows + BM_CLICK): UIAutomation does not see the dialog.
+# Clicks Bionic's native dialogs during a phone-initiated project delete:
+# - "Move Project to Trash?" confirm: clicks the "Move to Trash" button.
+# - "Delete Failed": dismisses it (clicks OK/Close) so the bridge's RPC never hangs
+#   on an unanswered error dialog. The dialog only exists while the call is pending.
+# Win32 (EnumWindows/EnumChildWindows + BM_CLICK): UIAutomation cannot see these dialogs.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File trash-clicker.ps1 [waitSeconds]
 param([int]$WaitSeconds = 45)
 
@@ -27,14 +28,15 @@ function Find-Dialogs {
     param($hWnd, $lParam)
     $sb = New-Object System.Text.StringBuilder 256
     [TrashClick]::GetWindowText($hWnd, $sb, 256) | Out-Null
-    if ($sb.ToString() -eq "Move Project to Trash?" -and [TrashClick]::IsWindowVisible($hWnd)) { $script:dialogs += $hWnd }
+    $t = $sb.ToString()
+    if ((($t -eq "Move Project to Trash?") -or ($t -eq "Delete Failed")) -and [TrashClick]::IsWindowVisible($hWnd)) { $script:dialogs += $hWnd }
     return $true
   }
   [TrashClick]::EnumWindows($cb, [IntPtr]::Zero) | Out-Null
   return $script:dialogs
 }
 
-function Click-Trash([IntPtr]$dlg) {
+function Click-Dialog([IntPtr]$dlg) {
   $script:kids = @()
   $ccb = [TrashClick+EnumProc]{
     param($hWnd, $lParam)
@@ -45,7 +47,7 @@ function Click-Trash([IntPtr]$dlg) {
   }
   [TrashClick]::EnumChildWindows($dlg, $ccb, [IntPtr]::Zero) | Out-Null
   foreach ($k in $script:kids) {
-    if ($k[1] -match "Trash") {
+    if ($k[1] -match "Trash|OK|Close|Cancel") {
       [TrashClick]::SendMessage($k[0], [TrashClick]::BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
       return $true
     }
@@ -57,7 +59,7 @@ $deadline = (Get-Date).AddSeconds($WaitSeconds)
 while ((Get-Date) -lt $deadline) {
   $dialogs = Find-Dialogs
   if ($dialogs.Count -gt 0) {
-    foreach ($d in $dialogs) { Click-Trash $d | Out-Null }
+    foreach ($d in $dialogs) { Click-Dialog $d | Out-Null }
     Start-Sleep -Milliseconds 600
     if ((Find-Dialogs).Count -eq 0) { exit 0 }
   }
