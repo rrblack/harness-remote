@@ -3,7 +3,7 @@
 # command line), refuses to run while a live vibe/Claude session is running (a restart would kill it),
 # waits for port 8787 to free, starts the bridge hidden, brings the Bionic guard back, and verifies.
 $ErrorActionPreference = 'Stop'
-$base = Split-Path -Parent $MyInvocation.MyCommand.Path
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path; $root = Split-Path -Parent $base
 $logDir = Join-Path $env:USERPROFILE '.harness-remote'
 function Log($m) { try { Add-Content -Path (Join-Path $logDir 'startup.log') -Value ("{0} restart-bridge: {1}" -f (Get-Date -Format s), $m) } catch {} }
 function Port8787 { [bool](Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue) }
@@ -38,7 +38,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $base 'start-brid
 
 # 5. Bring the Bionic guard back (it died with the node processes; Bionic itself is untouched).
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-$driver = Join-Path $base 'bionic-driver.mjs'
+$driver = Join-Path $root 'bionic-driver.mjs'
 Start-Sleep -Seconds 1
 $guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'bionic-driver\.mjs' } |
@@ -51,7 +51,7 @@ if (-not $guardUp.Count) {
 }
 
 # 5b. Bring the confirm-card injector back (same idempotent pattern as the guard).
-$injector = Join-Path $base 'hide-confirm-card.mjs'
+$injector = Join-Path $root 'hide-confirm-card.mjs'
 $injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
 if (-not $injUp.Count) {

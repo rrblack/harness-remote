@@ -6,7 +6,7 @@
 #   (window is in the foreground).
 # - Clicking the desktop Bionic icon (bionic-show.ps1) brings the window up on demand.
 $exe = 'C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe'
-$dir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$dir = Split-Path -Parent $MyInvocation.MyCommand.Path; $root = Split-Path -Parent $dir
 $launcher = Join-Path $dir 'launch-bionic-hidden.vbs'
 $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
 $log = Join-Path $env:USERPROFILE '.harness-remote\startup.log'
@@ -57,7 +57,7 @@ if ($existing) {
 # Bionic guard (bionic-driver.mjs --guard): chats used in the Bionic window get the same command policy as
 # phone chats (normal commands run at once; only risky or destructive ones ask). One instance; waits for Bionic.
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-$driver = Join-Path $dir 'bionic-driver.mjs'
+$driver = Join-Path $root 'bionic-driver.mjs'
 if ($node -and (Test-Path $driver)) {
   Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden
   Log 'guard started (log: bionic-guard.log)'
@@ -67,7 +67,7 @@ if ($node -and (Test-Path $driver)) {
 
 # Window watcher (v6): minimize -> hide (off the taskbar); X -> window stays gone until the icon
 # is clicked (bionic-show.exe rebuilds it). Polling only, no hooks. Single-instance mutex.
-$watch = Join-Path $dir 'bionic-watch.exe'
+$watch = Join-Path $root 'bionic-watch.exe'
 if (Test-Path $watch) {
   Start-Process -FilePath $watch
   Log 'window watcher started (log: bionic-watch.log)'
@@ -78,7 +78,7 @@ if (Test-Path $watch) {
 # Renderer warmer: Bionic boots with a hidden window and never paints its first frame, so the first
 # open is slow. This forces the first paint via CDP (port 9222) while hidden and keeps it warm,
 # so every open is instant. Single-instance; safe to start again.
-$warm = Join-Path $dir 'bionic-warm.mjs'
+$warm = Join-Path $root 'bionic-warm.mjs'
 if ($node -and (Test-Path $warm)) {
   $warmErr = Join-Path $env:USERPROFILE '.harness-remote\bionic-warm-stderr.log'
   Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $warm) -WindowStyle Hidden -RedirectStandardError $warmErr

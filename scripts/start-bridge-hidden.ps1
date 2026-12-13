@@ -1,7 +1,7 @@
 # start-bridge-hidden.ps1
 # Startup helper: run the Harness Bridge with no console window, logging to
 # %USERPROFILE%\.harness-remote\bridge.log (+ bridge.err). For manual use keep start-bridge.cmd.
-$base = Split-Path -Parent $MyInvocation.MyCommand.Path
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path; $root = Split-Path -Parent $base
 $logDir = Join-Path $env:USERPROFILE '.harness-remote'
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $startup = Join-Path $logDir 'startup.log'
@@ -18,7 +18,7 @@ $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'
 $env:TMP = $env:TEMP
 Start-Process -FilePath $node `
   -ArgumentList 'harness-bridge.mjs' `
-  -WorkingDirectory $base `
+  -WorkingDirectory $root `
   -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $logDir 'bridge.log') `
   -RedirectStandardError (Join-Path $logDir 'bridge.err')

@@ -1,55 +1,43 @@
 # Harness Remote: scripts you can run
 
-Folder moved 2026-12-13: this project now lives at `C:\Users\Kyle\Documents\AI Projects\Remote Access App` (was `Documents\Claude Projects\Remote Access App`). The Coding Harness / vibe delegate project moved next to it: `Documents\AI Projects\Coding Harness`. Shortcuts (Startup: "Harness Bridge", "Bionic (harness port)"; Desktop: "Bionic", "Bionic Quit") all point at the new location.
+**Every script you might run by hand lives in `scripts/`.** The RAA root holds the daemons, binaries, docs and data; you normally never run those directly.
 
-Everything below runs from this folder. Daemons are normally left alone; the rest are safe to run by hand.
+Folder moved 2026-12-13: this project lives at `C:\Users\Kyle\Documents\AI Projects\Remote Access App` (was `Documents\Claude Projects\Remote Access App`). The Coding Harness / vibe delegate project sits next to it at `Documents\AI Projects\Coding Harness`.
 
-## Daily drivers (usually already running)
+## scripts/ (the runnable stuff)
 
-| What | How | Notes |
+### Daily drivers (usually already running; safe to run by hand)
+
+| What | Script | Notes |
 |---|---|---|
-| Bridge (the server the phone talks to, port 8787) | `restart-bridge.ps1` | Stops bridge + drivers, starts fresh hidden, restarts the guard, waits for 8787, logs to `~\.harness-remote\startup.log`. Refuses while a live vibe (claude_cli.py) session runs. Always use this instead of killing node by hand. |
-| Bridge, visible console | `start-bridge.cmd` | Foreground window, Ctrl+C to stop. `start-bridge-hidden.cmd` / `start-bridge-hidden.ps1` = same without a window. |
-| Bionic with the debug port (hidden) | `start-bionic-hidden.ps1` | Quits nothing; starts Bionic hidden with `--remote-debugging-port=9222`, plus guard, window watcher, renderer warmer. This is what the Startup shortcut runs. |
-| Bring the Bionic window up | Desktop "Bionic" icon (`bionic-show.exe`, source `bionic-show.ps1`/`.cs`) | Un-hides the window the hidden launcher started. |
-| Quit Bionic cleanly | Desktop "Bionic Quit" icon (`bionic-quit.exe`) | Graceful quit the restart scripts use. |
-| Guard up-check | `start-guard-if-down.ps1` | Idempotent: starts `bionic-driver.mjs --guard` and `hide-confirm-card.mjs` only if not already running. Called by the bridge start scripts. |
+| Restart the bridge (server the phone talks to, port 8787) + guard + injector | `restart-bridge.ps1` | Scoped kill, starts fresh hidden, waits for 8787, logs to `~\.harness-remote\startup.log`. Refuses while a live vibe (claude_cli.py) session runs. Always use this instead of killing node by hand. |
+| Same, hidden + logged | `restart-bridge.cmd` | Wraps `restart-bridge-logged.ps1` with no window. |
+| Start the bridge with a visible console | `start-bridge.cmd` | Foreground, Ctrl+C to stop. |
+| Start the bridge hidden | `start-bridge-hidden.cmd` | What the Startup shortcut runs (via `run-hidden.vbs`). |
+| Start Bionic hidden with debug port 9222 | `start-bionic-hidden.ps1` | Also starts guard, window watcher, renderer warmer. Startup shortcut "Bionic (harness port)" runs this. |
+| Bring the hidden Bionic window up | `bionic-show.ps1` | Desktop "Bionic" icon runs the compiled `bionic-show.exe` instead. |
+| Guard/injector up-check | `start-guard-if-down.ps1` | Idempotent; called by the bridge start scripts. |
 
-## Support daemons (started automatically, listed so you recognize them)
+### One-offs and fixups
 
-- `bionic-driver.mjs` — the CDP driver. Modes: attach (live chat), one-shots (`--list`, `--delete-project`, `--rename`, `--move`, `--side-chat`, `--set-effort`, `--set-shell-mode`, probes...), `--guard`, `--watch-states`. Do not run by hand unless debugging.
-- `bionic-watch.exe` — window watcher (keeps the hidden Bionic window hidden unless asked).
-- `bionic-warm.mjs` — renderer warmer (keeps Bionic's renderer hot).
-- `hide-confirm-card.mjs` — hides Bionic's per-command confirm card.
-- `trash-clicker.ps1` — clicks Bionic's native "Move to Trash?" confirm dialog during phone-initiated project deletes. Started by the bridge, not by hand.
-
-## Vibe / Claude delegation
-
-- `delegate.mjs` — the vibe session CLI (`node delegate.mjs start|wait|result ...`). Details in `DELEGATE.md`. The python side lives in `Documents\AI Projects\Coding Harness` (`claude_cli.py`, wrapper `vibe.cmd`).
-- `verify-delegate.cmd` — checks the delegate wiring end to end.
-
-## One-offs / dev tools
-
-- `install-hidden-startup.cmd` / `.ps1` — recreates the two Startup shortcuts (hidden launchers) and removes stray Bionic startup entries. Backs up old shortcuts into `_archive`.
-- `_shortcuts.ps1`, `_quit_shortcut.ps1`, `_fix_icons.ps1` — shortcut/tray icon fixups.
+- `install-hidden-startup.cmd` / `.ps1` — recreates the two Startup shortcuts and removes stray Bionic startup entries (backs up old ones to `_archive`).
+- `_shortcuts.ps1`, `_quit_shortcut.ps1`, `_fix_icons.ps1` — shortcut / tray icon fixups.
 - `state-check.ps1` — dumps bridge/guard/Bionic state for debugging.
-- `close-behavior.ps1` — window close-behavior probe.
-- `restore-window.ps1` — restores a Bionic window that went missing.
-- `bionic-compat-check.mjs` — checks this Bionic build against the driver's expectations.
-- `bionic-cdp-test.cmd`, `bionic-app-e2e.mjs`, `bionic-e2e.mjs`, `phase2-e2e.mjs`, `e2e-cleanup.mjs` — E2E test harnesses (use the throwaway "Harness Remote E2E" project).
+- `close-behavior.ps1`, `restore-window.ps1` — window behavior probes / recovery.
+- `bionic-cdp-test.cmd` — quick CDP connectivity test against Bionic.
+- `verify-delegate.cmd` — vibe delegate smoke test.
 - `attach-apk-to-release.cmd` — attaches a built APK to the GitHub release (no gh CLI; token via git credential fill).
-- `harness-release.keystore` — the app's signing key. Never move or delete.
+- `run-hidden.vbs`, `launch-bionic-hidden.vbs` — windowless launchers used by the shortcuts; not meant to be run directly.
 
-## Docs and data
+## RAA root (do not run by hand unless debugging)
 
-- `README.md` — the public project README.
-- `HANDOFF.md` — agent handoff notes (guard decision matrix, conventions).
-- `DELEGATE.md` — how vibe delegation works.
-- `bionic-api-surface-1.2.6+2.json` — captured RPC surface of the current Bionic build.
-- `bionic-*-spec.md`, `bionic-task-spec.md`, `bionic-cdp-driver-spec.md` — design specs.
-- `demo/`, `demo-brief.txt` — demo material.
-- `_archive/` — old backups, `.bak` files, probe tools, profiling leftovers. Nothing there is needed to run anything.
+- `harness-bridge.mjs` — the bridge daemon. `bionic-driver.mjs` — the CDP driver (attach / one-shots / `--guard` / `--watch-states`). `bionic-warm.mjs` — renderer warmer. `hide-confirm-card.mjs` — hides Bionic's per-command confirm card. `trash-clicker.ps1` — clicks Bionic's native trash-confirm dialog during phone deletes (spawned by the bridge).
+- Binaries: `bionic-show.exe`, `bionic-quit.exe`, `bionic-watch.exe` (desktop icons point at the first two). `harness-release.keystore` — app signing key; never move or delete.
+- `delegate.mjs` — vibe session CLI (`node delegate.mjs start|wait|result ...`), details in `DELEGATE.md`. Python side: `Documents\AI Projects\Coding Harness` (`claude_cli.py`, `vibe.cmd`).
+- Docs: `README.md` (public), `HANDOFF.md` (agent notes), `DELEGATE.md`, specs (`bionic-*-spec.md`, `bionic-task-spec.md`, `phase2-task-spec.md`, `bionic-app-task-spec.md`), `bionic-api-surface-1.2.6+2.json`, `demo/`.
+- E2E tools (run with node from the root): `bionic-app-e2e.mjs`, `bionic-e2e.mjs`, `phase2-e2e.mjs`, `e2e-cleanup.mjs`, `bionic-compat-check.mjs`. Use the throwaway "Harness Remote E2E" project.
+- `_archive/` — old backups, `.bak` files, probe tools, profiling leftovers. Nothing there is needed.
 
 ## Runtime state (outside this folder)
 
-`C:\Users\Kyle\.harness-remote\` holds config, tokens, logs (startup.log, bridge.log, bionic-guard.log), approvals, transcripts. Moving this folder does not affect it.
+`C:\Users\Kyle\.harness-remote\` holds config, tokens, logs (startup.log, bridge.log, bionic-guard.log), approvals, transcripts. Moving the RAA folder does not affect it.
