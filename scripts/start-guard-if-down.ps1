@@ -3,10 +3,10 @@
 # pipe name is a lock, so a second instance exits by itself; this script also
 # checks for an existing --guard process first. Call it from any bridge start
 # script so manual restarts do not leave the permission guard down.
-$base = Split-Path -Parent $MyInvocation.MyCommand.Path
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path; $root = Split-Path -Parent $base
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-$driver = Join-Path $base 'bionic-driver.mjs'
-$injector = Join-Path $base 'hide-confirm-card.mjs'
+$driver = Join-Path $root 'bionic-driver.mjs'
+$injector = Join-Path $root 'hide-confirm-card.mjs'
 # The confirm-card injector is idempotent too: one instance hides the per-command card; extra instances would just idle.
 $injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
