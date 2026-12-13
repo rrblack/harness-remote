@@ -3255,13 +3255,22 @@ async function shutdown(code = 0) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Bionic hardcodes three built-in project ids in its main process and refuses to trash them
+// (assertProjectCanBeRemovedLocked throws "This project cannot be removed."): the compatibility
+// default, the project-less "No Project" bucket, and its built-in "Orchestration" project where
+// Bionic keeps its own agent sessions. The launcher's allProjects signal lists them anyway.
+const BIONIC_BUILTIN_PROJECTS = new Set(['default-project-identifier', 'd49037d8-47f4-5808-9028-c707de117f8f', '635e2fda-18a1-5f72-b988-792a1a749cac']);
+// The project-less bucket stays listed (the app shows it as "No Project" and its chats are real);
+// these two are hidden from the phone entirely because they can never be deleted and hold no user chats.
+const BIONIC_HIDDEN_PROJECTS = new Set(['default-project-identifier', '635e2fda-18a1-5f72-b988-792a1a749cac']);
+
 async function oneShotWork() {
   if (typeof WebSocket !== 'function') throw new Error(NEEDS_NODE);
   await attachAgent();
   const device = meta.device || { type: 'local' };
   if (MODE === 'list') {
     const all = await agent('launcherSignal', 'allProjects', 10000);
-    const projects = (Array.isArray(all) ? all : []).filter((p) => p && p.projectIdentifier);
+    const projects = (Array.isArray(all) ? all : []).filter((p) => p && p.projectIdentifier && !BIONIC_HIDDEN_PROJECTS.has(p.projectIdentifier));
     const sessionsByProject = {};
     await Promise.all(projects.map(async (p) => {
       try { sessionsByProject[p.projectIdentifier] = await agent('sessionsList', { device, projectIdentifier: p.projectIdentifier }, 10000); } catch (e) {
@@ -3337,6 +3346,7 @@ async function oneShotWork() {
   }
   if (MODE === 'delete-project') {
     if (!projectIdentifier) throw new Error('Usage: --delete-project <projectId>');
+    if (BIONIC_BUILTIN_PROJECTS.has(projectIdentifier)) throw new Error('Bionic does not allow deleting its built-in projects ("No Project" and "Orchestration"). Delete the individual chats inside them instead.');
     // deleteProject only removes the project itself; delete every chat inside first so one
     // action takes the whole project away, the way the phone app promises it does.
     let sessions = [];
