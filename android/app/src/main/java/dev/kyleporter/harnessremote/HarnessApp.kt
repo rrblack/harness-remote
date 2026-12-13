@@ -76,6 +76,8 @@ class Hub(private val app: Application) {
     val route = MutableStateFlow<Route>(Route.Servers)
     /** Which home tab (0 Chats, 1 Projects) was open, so going back from a chat lands on the tab it came from. */
     val homeTab = MutableStateFlow(0)
+    /** The Bionic project/chat catalog, shared by the Chats flat list and the Projects tab so neither refetches on every visit. */
+    val bionicCatalog = MutableStateFlow<dev.kyleporter.harnessremote.net.BionicCatalog?>(null)
 
     @Volatile var foreground = false
 
