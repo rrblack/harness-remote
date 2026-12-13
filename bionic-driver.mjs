@@ -9,6 +9,7 @@
 //   node bionic-driver.mjs --watch-states <projectId>...             long-lived: run states + updatedAt of every chat of those projects
 //   node bionic-driver.mjs --create-project <name> <folder>          one-shot: new Bionic project
 //   node bionic-driver.mjs --delete-session <projectId> <sessionId>  one-shot: delete a chat in Bionic
+//   node bionic-driver.mjs --delete-project <projectId>       one-shot: delete a project and every chat in it
 //   node bionic-driver.mjs --rename <projectId> <sessionId> <name>   one-shot: rename a chat
 //   node bionic-driver.mjs --move <projectId> <sessionId> <destId>   one-shot: move a chat to another project
 //   node bionic-driver.mjs --side-chat <projectId> <sessionId> [entryId]  one-shot: branch a side chat
@@ -63,7 +64,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -76,7 +77,7 @@ function externalApiModelNames() {
     return Object.entries(j.models || {}).filter(([, c]) => c && c.enabled === true).map(([name]) => name);
   } catch { return []; }
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -510,6 +511,27 @@ const AGENT = String.raw`(function (ID, BINDING) {
     return true;
   };
 
+  A.paramKeys = (ns, name) => { try { const ep = A.ns[ns].iface.rpcEndpoints.get(name); return Object.keys(shapeOf(ep.parameter)); } catch (e) { return ['err: ' + e.message]; } };
+  A.probeDialog = () => {
+    const hits = [];
+    try {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let n;
+      while ((n = walker.nextNode())) { if (/trash/i.test(n.textContent || '')) hits.push((n.textContent || '').trim().slice(0, 120)); }
+    } catch (e) { return ['err: ' + e.message]; }
+    return hits;
+  };
+  A.probeEnv = () => {
+    const env = window.lmsHostedEnv || {};
+    const ls = {};
+    try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (/window|key/i.test(k)) ls[k] = String(localStorage.getItem(k)).slice(0, 120); } } catch (e) {}
+    return { envKeys: Object.keys(env), ls };
+  };
+  A.tryDel = async (params) => {
+    try { const r = await A.projectRpc('deleteProject', params); return { ok: true, r: r === undefined ? null : r }; }
+    catch (e) { return { ok: false, msg: String(e && e.message), stack: String(e && e.stack).slice(0, 900) }; }
+  };
+  A.rpcNames = (ns) => { try { return Array.from(A.ns[ns].iface.rpcEndpoints.keys()); } catch (e) { return ['err: ' + e.message]; } };
   A.dispose = () => {
     A.unwatch();
     for (const u of [...A.g.runs.values(), ...A.g.elic.values()]) u();
@@ -3268,6 +3290,31 @@ async function oneShotWork() {
       externalModels: externalApiModelNames(), // enabled entries of Bionic's external API model settings (e.g. Basalt)
     };
   }
+  if (MODE === 'probe-del') {
+    const device = meta.device || { type: 'local' };
+    return await agent('tryDel', { device, projectIdentifier: MARG[0] });
+  }
+  if (MODE === 'probe-dialog') {
+
+    return { hits: await agent('probeDialog') };
+  }
+  if (MODE === 'probe-env') {
+    return await agent('probeEnv');
+  }
+  if (MODE === 'probe-raw') {
+    const all = await agent('launcherSignal', 'allProjects', 10000);
+    const one = (Array.isArray(all) ? all : []).find((x) => x && String(x.projectIdentifier).startsWith(MARG[0] || ''));
+    return { keys: one ? Object.keys(one) : null, item: one || null, count: Array.isArray(all) ? all.length : -1 };
+  }
+  if (MODE === 'probe-shape') {
+
+    const out = {};
+    for (const [ns, name] of [['projects', 'deleteProject'], ['launcher', 'moveProjectToTrash'], ['launcher', 'detachProjectFromWorkspace']]) out[ns + '.' + name] = await agent('paramKeys', ns, name);
+    return out;
+  }
+  if (MODE === 'probe-rpc') {
+    return { sessions: await agent('rpcNames', 'sessions'), projects: await agent('rpcNames', 'projects'), launcher: await agent('rpcNames', 'launcher') };
+  }
   if (MODE === 'surface') {
     return { surface: await agent('surface') };
   }
@@ -3275,7 +3322,7 @@ async function oneShotWork() {
     const [name, folder] = MARG;
     if (!name || !String(name).trim() || !folder) throw new Error('Usage: --create-project <name> <folder>');
     // path.resolve gives normal single backslashes; Bionic checks the folder itself (exists, not in LM Studio home).
-    const r = await agent('projectRpc', 'createProject', { name: String(name).trim(), projectWorkingDirectoryPath: path.resolve(folder) });
+    const r = await agent('projectRpc', 'createProject', { device, name: String(name).trim(), projectWorkingDirectoryPath: path.resolve(folder) });
     return { project: { id: r.projectIdentifier, name: r.projectName } };
   }
   const [projectIdentifier, sessionId, extra] = MARG;
@@ -3283,6 +3330,26 @@ async function oneShotWork() {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --delete-session <projectId> <sessionId>');
     await agent('rpc', 'deleteSession', { device, projectIdentifier, sessionId });
     return {};
+  }
+  if (MODE === 'delete-project') {
+    if (!projectIdentifier) throw new Error('Usage: --delete-project <projectId>');
+    // deleteProject only removes the project itself; delete every chat inside first so one
+    // action takes the whole project away, the way the phone app promises it does.
+    let sessions = [];
+    try { sessions = (await agent('sessionsList', { device, projectIdentifier }, 10000)) || []; } catch (e) { debug(`delete-project sessionsList: ${e.message}`); }
+    for (const s of sessions) {
+      try { await agent('rpc', 'deleteSession', { device, projectIdentifier, sessionId: s.id }); } catch (e) { debug(`delete-project deleteSession ${s.id}: ${e.message}`); }
+    }
+    // Bionic's own UI deletes a project by moving it to the trash. The projects-namespace
+    // deleteProject stub is on the client interface but the backend rejects it ('Unknown RPC endpoint'),
+    // so go through the launcher's moveProjectToTrash, the endpoint the UI actually calls.
+    const all = await agent('launcherSignal', 'allProjects', 10000);
+    const raw = (Array.isArray(all) ? all : []).find((x) => x && x.projectIdentifier === projectIdentifier);
+    const projectName = (raw && raw.projectName) || 'project';
+    // Bionic shows a native 'Move Project to Trash?' confirm dialog and waits for the click;
+    // the bridge clicks it with UI Automation while this call is pending (see trash-clicker.ps1).
+    const r = await agent('launcherRpc', 'moveProjectToTrash', { projectIdentifier, projectName, sourceWindowKey: (raw && raw.sourceWindowKey) || 'window-1' });
+    return { deletedSessions: sessions.length, project: { id: projectIdentifier, name: projectName }, trashed: r === undefined ? null : r };
   }
   if (MODE === 'rename') {
     if (!projectIdentifier || !sessionId || !String(extra || '').trim()) throw new Error('Usage: --rename <projectId> <sessionId> <name>');
@@ -3369,7 +3436,8 @@ async function oneShotWork() {
 async function runOneShot() {
   shuttingDown = true; // no reconnect timers in one-shot mode
   let timer;
-  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, error: 'Bionic did not answer within 25s. Is Bionic busy or showing a dialog on the PC?' }), 25000); });
+  const delBudget = MODE === 'delete-project' ? 60000 : 25000;
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ ok: false, error: `Bionic did not answer within ${delBudget / 1000}s. Is Bionic busy or showing a dialog on the PC?` }), delBudget); });
   const r = await Promise.race([oneShotWork().then((v) => ({ ok: true, ...v }), (e) => ({ ok: false, error: e.message || String(e) })), timeout]);
   clearTimeout(timer);
   try { await Promise.race([agent('dispose'), sleep(1500)]); } catch {}
