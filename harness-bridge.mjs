@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.39';
+const VERSION = '1.5.40';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1314,12 +1314,16 @@ function clipText(text, max, fromEnd) {
 function summary(s) {
   const last = lastMessage(s);
   const ask = s.state === 'waiting' ? [...s.events].reverse().find((e) => e.kind === 'ask') : null;
+  // The phone de-duplicates its flat chat list against Bionic's own chat list with these two ids;
+  // a create-in session only learns its chat id through the driver's mapping file.
+  const b = resolveBionicSession(s);
   return {
     id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model, provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
     createdAt: s.createdAt, updatedAt: s.updatedAt, turns: s.turns, state: s.state, seq: s.seq,
     preview: clipText(last.text, 160, true),
     reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
     ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
+    bionicProject: b?.project || '', bionicSession: b?.sessionId || '',
   };
 }
 
