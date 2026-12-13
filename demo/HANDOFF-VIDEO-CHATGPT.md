@@ -4,7 +4,7 @@ You are finishing a product demo video. The phone footage is ALREADY RECORDED an
 Your ONLY job is the final edit + delivery. Do NOT re-record, do NOT touch the phone, the
 bridge, or any git repo unless told to at the very end.
 
-## 1. What exists (all under this folder: C:\Users\Kyle\Documents\Claude Projects\Remote Access App\demo)
+## 1. What exists (all under this folder: C:\Users\Kyle\Documents\AI Projects\Remote Access App\demo)
 
 | file | what it is |
 |---|---|

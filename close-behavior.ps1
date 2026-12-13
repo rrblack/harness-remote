@@ -57,7 +57,7 @@ foreach ($s in @(1, 3, 5, 8)) {
 if (-not [C]::AnyBionicWindow()) {
   Write-Host 'window destroyed. timing the real exe to recreate it...'
   $t0 = Get-Date
-  $p = Start-Process -FilePath 'C:\Users\Kyle\Documents\Claude Projects\Remote Access App\bionic-show.exe' -PassThru -Wait
+  $p = Start-Process -FilePath 'C:\Users\Kyle\Documents\AI Projects\Remote Access App\bionic-show.exe' -PassThru -Wait
   $ms = [int]((Get-Date) - $t0).TotalMilliseconds
   Write-Host ('  exe exit=' + $p.ExitCode + ' wall=' + $ms + 'ms')
   Start-Sleep -Seconds 2

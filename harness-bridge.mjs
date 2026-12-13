@@ -131,7 +131,7 @@ const LMSTUDIO = 'lmstudio';
 const OLLAMA = 'ollama';
 const PROVIDERS = [LMSTUDIO, OLLAMA];
 // Kyle's Claude API harness. Override with VIBE_SCRIPT if it moves.
-const VIBE_SCRIPT = process.env.VIBE_SCRIPT || 'C:\\Users\\Kyle\\Documents\\Claude Projects\\Coding Harness\\claude_cli.py';
+const VIBE_SCRIPT = process.env.VIBE_SCRIPT || 'C:\\Users\\Kyle\\Documents\\AI Projects\\Coding Harness\\claude_cli.py';
 
 const PRESETS = [
   {

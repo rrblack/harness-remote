@@ -8,7 +8,7 @@ The harness now blocks `--json` itself (it refuses with a pointer here; `VIBE_AL
 for debugging only), so the invisible path is closed at the harness level too.
 
 ```
-cd "C:\Users\Kyle\Documents\Claude Projects\Remote Access App"
+cd "C:\Users\Kyle\Documents\AI Projects\Remote Access App"
 node delegate.mjs start --cwd "<folder Claude works in>" --prompt-file "<prompt.txt>" --model opus --effort high --title "<short title>"
    -> SESSION <id>
 node delegate.mjs wait <id>          # blocks up to 100 s, prints what is new

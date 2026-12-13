@@ -38,7 +38,7 @@ the existing presets and both E2Es passing.
 
 ## Part A — vibe harness (the Claude API caller) as a bridge harness
 
-`C:\Users\Kyle\Documents\Claude Projects\Coding Harness\claude_cli.py` is
+`C:\Users\Kyle\Documents\AI Projects\Coding Harness\claude_cli.py` is
 Kyle's stdlib-only agentic harness (tools, subagents, prompt caching, effort).
 Make the phone able to talk to it, i.e. to the Claude API directly.
 
@@ -149,7 +149,7 @@ RPCs) + small bridge messages in harness-bridge.mjs + app wiring.
 - Bionic running, port 9222. Do not kill it or launch a second instance.
 - Throwaway project for tests: "Harness Remote E2E" (92e1c081-21ac-4a5c-
   8cc8-21660c684e19). Create new chats there; do not touch Kyle's real chats.
-- Claude key: C:\Users\Kyle\Documents\Claude Projects\Coding
+- Claude key: C:\Users\Kyle\Documents\AI Projects\Coding
   Harness\anthropic_key.txt (still needs rotation — remind Kyle).
 
 ## Code style

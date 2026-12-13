@@ -95,7 +95,7 @@ class BionicShow
   const int REBUILD_HOLD_MS = 4000;
 
   static readonly string ExePath  = @"C:\Users\Kyle\AppData\Local\Programs\Bionic\Bionic.exe";
-  static readonly string AppDir   = @"C:\Users\Kyle\Documents\Claude Projects\Remote Access App";
+  static readonly string AppDir   = @"C:\Users\Kyle\Documents\AI Projects\Remote Access App";
   static readonly string Launcher = AppDir + @"\launch-bionic-hidden.vbs";
   static readonly string LogPath  = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), @".harness-remote\bionic-show.log");

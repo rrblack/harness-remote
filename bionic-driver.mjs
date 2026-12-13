@@ -37,7 +37,7 @@
 // kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
 //
 // Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), VIBE_HOME (folder of claude_cli.py, for the live
-// Claude work log; default ~/Documents/Claude Projects/Coding Harness), BIONIC_PROJECTS_DIR
+// Claude work log; default ~/Documents/AI Projects/Coding Harness), BIONIC_PROJECTS_DIR
 // (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
 // HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
 // Bionic session so a restarted driver continues the same Bionic chat), BIONIC_ATTACH_PROJECT /
@@ -1134,7 +1134,7 @@ async function setBridgeTitle(name) {
 // tail that file and send it as the running tool's live output (the phone shows it under the tool card,
 // like pi's bash output). A detached run (Start-Process, nohup, &) keeps feeding whichever tool runs
 // next (the model's poll calls) until its vibe_result.json appears or the Bionic run ends.
-const VIBE_HOME = process.env.VIBE_HOME || path.join(os.homedir(), 'Documents', 'Claude Projects', 'Coding Harness');
+const VIBE_HOME = process.env.VIBE_HOME || path.join(os.homedir(), 'Documents', 'AI Projects', 'Coding Harness');
 const VIBE_LIVE_MAX = 6000;
 // Runs claude_cli.py (py/python, or Start-Process ... -ArgumentList 'claude_cli.py ...'), not just names it (git add, grep, cat).
 const VIBE_RUNS = /(^|[\s"'&|;(\\/])(py|python[\d.]*)(\.exe)?["']?\s+[^\n;|]*?claude_cli\.py|-ArgumentList\s+[^\n]*?claude_cli\.py/i;
@@ -1830,7 +1830,7 @@ function saveApproval(command) {
 
 // ---- Destructive commands: where they act decides, not a person.
 //   catastrophic (disk tools; deleting a drive, the user folder, Windows, Program Files, ~/.lmstudio itself): denied
-//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, Claude Projects, harness-remote): allowed
+//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, Claude Projects, AI Projects, harness-remote): allowed
 //   anything else (rest of ~/.lmstudio, system folders, other places, unclear targets, git reset/clean, shutdown,
 //   download-and-run): a reviewer model decides (same for risky system changes not on the approved list)
 // No person is asked. If the reviewer is unavailable the guard denies (the agent is told why); a phone chat with
@@ -1840,7 +1840,8 @@ const TEMP_DIR = process.env.TEMP || process.env.TMP || os.tmpdir();
 const LMS_DIR = path.join(HOME_DIR, '.lmstudio');
 const BIONIC_PROJECTS = path.join(LMS_DIR, 'apps', 'bionic', 'projects');
 const CLAUDE_PROJECTS = path.join(HOME_DIR, 'Documents', 'Claude Projects');
-const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, CLAUDE_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
+const AI_PROJECTS = path.join(HOME_DIR, 'Documents', 'AI Projects');
+const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, CLAUDE_PROJECTS, AI_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
 const SYS_DRIVE = (process.env.SystemDrive || 'C:') + '\\';
 const WIN_DIR = process.env.SystemRoot || path.join(SYS_DRIVE, 'Windows');
 const SENSITIVE_ZONES = [LMS_DIR, WIN_DIR, path.join(SYS_DRIVE, 'Program Files'), path.join(SYS_DRIVE, 'Program Files (x86)'), path.join(SYS_DRIVE, 'ProgramData')];
@@ -2547,6 +2548,7 @@ function folderLabel(dir) {
   if (inside(path.join(LMS_DIR, 'scratchpads'))) return 'a scratchpad';
   if (inside(BIONIC_PROJECTS)) return 'a Bionic project';
   if (inside(CLAUDE_PROJECTS)) return first(CLAUDE_PROJECTS) || 'Claude Projects';
+  if (inside(AI_PROJECTS)) return first(AI_PROJECTS) || 'AI Projects';
   if (inside(path.join(HOME_DIR, 'Downloads', 'harness-remote'))) return 'harness-remote';
   if (inside(LMS_DIR)) return first(LMS_DIR) ? `.lmstudio/${first(LMS_DIR)}` : '.lmstudio';
   if (inside(HOME_DIR)) return first(HOME_DIR) ? `~/${first(HOME_DIR)}` : 'your user folder';
