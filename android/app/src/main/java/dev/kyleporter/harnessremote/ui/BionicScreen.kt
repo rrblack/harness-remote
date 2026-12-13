@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -86,7 +87,7 @@ import java.util.Date
 fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-    var catalog by remember { mutableStateOf<BionicCatalog?>(null) }
+    val catalog by hub.bionicCatalog.collectAsState()
     var loading by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf<String?>(null) }
@@ -110,7 +111,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                 again = false
                 runCatching { parseBionicList(client.bionicList()) }
                     // "No Project" sorts last; every named project keeps the bridge's recency order.
-                    .onSuccess { catalog = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }); loadFailed = false }
+                    .onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }); loadFailed = false }
                     .onFailure { loadFailed = true; say(it.message ?: "Could not read Bionic's chats") }
             } while (again)
             loading = false
@@ -130,7 +131,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    LaunchedEffect(Unit) { if (hub.bionicCatalog.value == null) refresh() } // cached catalog shows instantly on return
 
     Scaffold(
         containerColor = Black,

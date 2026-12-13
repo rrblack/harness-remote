@@ -89,7 +89,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
-    var bionicCatalog by remember { mutableStateOf<dev.kyleporter.harnessremote.net.BionicCatalog?>(null) }
+    val bionicCatalog by hub.bionicCatalog.collectAsState()
 
     // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
     fun openDesktop(p: BionicProject, chat: BionicChat) {
@@ -116,7 +116,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
     fun loadBionicCatalog() {
         if (!bionic || conn != ConnState.Connected) return
-        scope.launch { runCatching { parseBionicList(client.bionicList()) }.onSuccess { bionicCatalog = it } }
+        scope.launch { runCatching { parseBionicList(client.bionicList()) }.onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }) } }
     }
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
 
