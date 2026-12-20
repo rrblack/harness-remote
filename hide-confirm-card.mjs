@@ -8,7 +8,9 @@
 //
 // How: attach to Bionic's CDP endpoint, register an observer that runs in every new document
 // (Page.addScriptToEvaluateOnNewDocument, so it survives renderer reloads) and hide, by content, any added
-// node whose h2 reads "Confirm shell command": walk up to the nearest .z-50 wrapper and set display:none.
+// node whose h2 reads "Confirm shell command": walk up to the nearest .z-50 wrapper and set display:none,
+// then hand focus back to the composer (Bionic focuses the card button on mount; hiding it would
+// otherwise blur to body and interrupt typing).
 // Content-based on purpose: the same wrapper class is used by popper menus, so a blanket CSS rule would
 // hide dropdowns; matching on the card's own title text keeps menus untouched.
 //
@@ -23,9 +25,48 @@ function log(m) { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}
 
 // Runs inside Bionic's renderer. Idempotent per document via a window flag.
 const OBSERVER_SRC = `(() => {
-  if (window.__kyleHideConfirmCard) return;
-  window.__kyleHideConfirmCard = true;
+  if (window.__kyleHideConfirmCard3) return;
+  window.__kyleHideConfirmCard3 = true;
   const NEEDLE = 'Confirm shell command';
+  let lastHideAt = 0;
+  let lastComposer = null;
+  const usable = (el) => {
+    if (!el || !document.contains(el)) return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== 'hidden' && cs.display !== 'none' && !el.closest('[inert]');
+  };
+  // The visible-looking first match is not enough: stacked/inactive panes keep offsetParent.
+  // Prefer the composer the person was last in; else the largest genuinely usable one.
+  const composer = () => {
+    if (usable(lastComposer)) return lastComposer;
+    let best = null, bestArea = 0;
+    for (const el of document.querySelectorAll('div.ProseMirror[contenteditable="true"]')) {
+      const cs = getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || el.closest('[inert]')) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 20) continue;
+      const a = r.width * r.height;
+      if (a > bestArea) { best = el; bestArea = a; }
+    }
+    if (best) lastComposer = best;
+    return best;
+  };
+  const focusComposer = () => { const c = composer(); if (c) { try { c.focus({ preventScroll: true }); } catch (e) {} } };
+  const inDyingCard = (el) => { const z = el && el.closest ? el.closest('.z-50') : null; return !!(z && z.style.display === 'none'); };
+  const needsReturn = () => { const ae = document.activeElement; return ae === document.body || inDyingCard(ae); };
+  const maybeReturn = () => { if (Date.now() - lastHideAt <= 250 && needsReturn()) focusComposer(); };
+  document.addEventListener('focusin', (e) => {
+    const t = e.target;
+    if (t && t.classList && t.classList.contains('ProseMirror')) lastComposer = t;
+  }, true);
+  document.addEventListener('focusout', (e) => {
+    const t = e.target;
+    const wasComposer = !!(t && t.classList && t.classList.contains('ProseMirror'));
+    if (wasComposer || inDyingCard(t) || inDyingCard(e.relatedTarget) || e.relatedTarget === null) {
+      requestAnimationFrame(maybeReturn);
+      setTimeout(maybeReturn, 60);
+    }
+  }, true);
   const mo = new MutationObserver((muts) => {
     for (const m of muts) for (const n of m.addedNodes) {
       try {
@@ -34,7 +75,13 @@ const OBSERVER_SRC = `(() => {
         if (!h || !(h.textContent || '').includes(NEEDLE)) continue;
         let el = n;
         while (el && el.parentElement) {
-          if (el.classList && el.classList.contains('z-50')) { el.style.display = 'none'; break; }
+          if (el.classList && el.classList.contains('z-50')) {
+            const ae = document.activeElement;
+            el.style.display = 'none';
+            lastHideAt = Date.now();
+            if (ae === document.body || el.contains(ae)) { focusComposer(); requestAnimationFrame(maybeReturn); }
+            break;
+          }
           el = el.parentElement;
         }
       } catch (e) {}
