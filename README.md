@@ -174,7 +174,7 @@ Notes:
 - The driver needs Node.js 22+ (built-in WebSocket); the bridge still runs on Node 18.
 - A restarted bridge reconnects each phone session to the same Bionic chat (`~/.harness-remote/bionic-sessions.json`).
 - **Bionic updates can break this.** The integration uses Bionic internals, not a public API. Verify a new version read-only with `node bionic-compat-check.mjs` (prints `COMPATIBLE`, `COMPATIBLE-WITH-CHANGES` or `INCOMPATIBLE` and diffs against the saved snapshot). Full working checks: `bionic-e2e.mjs`, `bionic-app-e2e.mjs`, `phase2-e2e.mjs`. The driver also has manual modes: `--list`, `--surface`, `--attach`, `--create-in`, `--create-project`, `--delete-session`.
-- Known gotcha: the auto-updater restarts Bionic *without* the debug-port flag, so after an update relaunch it via `scriptsaunch-bionic-hidden.vbs` (or the `bionic-show.exe` launcher), then re-run the compat check.
+- Known gotcha: the auto-updater restarts Bionic *without* the debug-port flag, so after an update relaunch it via `scripts\launch-bionic-hidden.vbs` (or the `bionic-show.exe` launcher), then re-run the compat check.
 - The debug port only listens on `127.0.0.1`; don't forward it.
 
 Bionic's models run on the LM Studio runtime, so any model its server lists also shows up in the app's LM Studio list.
