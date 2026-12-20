@@ -18,6 +18,11 @@
 // holds focus for seconds, which steals typing; those are grabbed back too (the person's
 // own clicks and text selections are still never fought). Also restores the composer when
 // focus falls to body because the focused node was removed mid-run (no focusin fires then).
+// v6: rAF sweep backstop. The observer only sees childList mutations, so a React re-render that
+// patches the wrapper's style attribute (re-showing a hidden wrapper, or remounting the card into
+// a container without z-50) left the card visible for the life of a slow or denied review: that
+// dark panel over the composer is the grey box-dim and the brief flash. The sweep hides any
+// visibly pending needle card before paint, whichever wrapper it lives in.
 // Content-based on purpose: the same wrapper class is used by popper menus, so a blanket CSS rule would
 // hide dropdowns; matching on the card's own title text keeps menus untouched.
 //
@@ -32,8 +37,8 @@ function log(m) { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}
 
 // Runs inside Bionic's renderer. Idempotent per document via a window flag.
 const OBSERVER_SRC = `(() => {
-  if (window.__kyleHideConfirmCard5) return;
-  window.__kyleHideConfirmCard5 = true;
+  if (window.__kyleHideConfirmCard6) return;
+  window.__kyleHideConfirmCard6 = true;
   const NEEDLE = 'Confirm shell command';
   let lastHideAt = 0;
   let lastComposer = null;
@@ -78,7 +83,7 @@ const OBSERVER_SRC = `(() => {
     for (const m of muts) for (const n of m.addedNodes) {
       try {
         if (n.nodeType !== 1 || !n.querySelector) continue;
-        const h = n.querySelector('h2');
+        const h = n.querySelector('h2') || (n.tagName === 'H2' ? n : null);
         if (!h || !(h.textContent || '').includes(NEEDLE)) continue;
         let el = n;
         while (el && el.parentElement) {
@@ -95,6 +100,38 @@ const OBSERVER_SRC = `(() => {
     }
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
+  // v6 sweep: see header. Runs every frame before paint; the needle text is the safety gate,
+  // popper menus and dropdowns never contain it.
+  const panelFor = (h) => {
+    let el = h;
+    for (let i = 0; i < 6 && el && el.parentElement; i++) {
+      const cls = typeof el.className === 'string' ? el.className : '';
+      const role = el.getAttribute ? el.getAttribute('role') : null;
+      let pos = '';
+      try { pos = getComputedStyle(el).position; } catch (e) {}
+      if (cls.includes('z-50') || role === 'dialog' || role === 'alertdialog') return el;
+      if (i < 3 && (pos === 'fixed' || pos === 'absolute')) return el;
+      el = el.parentElement;
+    }
+    return null;
+  };
+  const sweep = () => {
+    try {
+      for (const h of document.querySelectorAll('h2')) {
+        if (!(h.textContent || '').includes(NEEDLE)) continue;
+        const z = panelFor(h);
+        if (!z) continue;
+        if (z.getBoundingClientRect().height > 0) {
+          const ae = document.activeElement;
+          z.style.display = 'none';
+          lastHideAt = Date.now();
+          if (ae === document.body || z.contains(ae)) { focusComposer(); requestAnimationFrame(maybeReturn); }
+        }
+      }
+    } catch (e) {}
+    requestAnimationFrame(sweep);
+  };
+  requestAnimationFrame(sweep);
   // v5 grab: hand focus back when it lands somewhere the person did not point at.
   // Covers body, plain containers, and the transcript pane with its tool chips. Real
   // controls outside the transcript and the person's own clicks/selections are never
