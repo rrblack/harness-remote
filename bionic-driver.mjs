@@ -2484,7 +2484,8 @@ function lmBase() {
   return 'http://127.0.0.1:1234';
 }
 // -> { base, model }: LM Studio's loaded chat model when there is one; otherwise the Basalt fallback
-// (OpenAI-compatible, lazy-loads on first request), so the reviewer survives Basalt owning the GPU.
+// (OpenAI-compatible) but only when the model is already resident: the guard never cold-loads
+// anything just to review, so reviewing costs no GPU churn; not resident = review fails closed.
 async function reviewTarget(ms = 5000) {
   if (process.env.BIONIC_GUARD_REVIEW_MODEL) {
     return { base: process.env.BIONIC_GUARD_REVIEW_URL || lmBase(), model: process.env.BIONIC_GUARD_REVIEW_MODEL };
@@ -2500,8 +2501,11 @@ async function reviewTarget(ms = 5000) {
   const fb = (process.env.BIONIC_GUARD_REVIEW_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
   const r2 = await fetch(`${fb}/v1/models`, { signal: AbortSignal.timeout(ms) });
   if (!r2.ok) throw new Error(`no reviewer model: LM Studio has none loaded and ${fb} answered HTTP ${r2.status}`);
-  const m2 = ((await r2.json()).data || [])[0];
+  const list = ((await r2.json()).data || []);
+  const m2 = list.find((x) => x.status && (x.status.value === 'loaded' || x.status.value === 'loading')) || list[0];
   if (!m2 || !m2.id) throw new Error(`no reviewer model at ${fb}`);
+  const st = m2.status && m2.status.value;
+  if (st && st !== 'loaded' && st !== 'loading') throw new Error(`reviewer unavailable: ${m2.id} is ${st}; the guard never loads a model just to review`);
   return { base: fb, model: m2.id };
 }
 // -> { verdict: 'allow' | 'deny' | 'error', reason }
