@@ -2,18 +2,17 @@
 
 > **Local location (2026-12-13):** this folder lives at `C:\Users\Kyle\Documents\AI Projects\Remote Access App`. See [SCRIPTS.md](SCRIPTS.md) for exactly which scripts exist and what they do.
 
-Control your agent harnesses (Pi, Aider, OpenCode, Codex, Goose, Claude Code, or any CLI) from an Android phone, running against **your own local models** in LM Studio or Ollama. There's no cloud relay and no account. Your phone talks straight to your computer over your LAN or Tailscale.
+Control your agent harnesses (Pi, Aider, OpenCode, Codex, Goose, Claude Code, or any CLI) from an Android phone, running against **your own local models** in LM Studio or Ollama, or your own Bionic desktop app. No cloud relay, no account: your phone talks straight to your computer over your LAN or Tailscale.
 
 ```
  Android phone                          Your computer
 ┌──────────────────┐   WebSocket      ┌───────────────────────────────┐
 │ Harness Remote   │◄────────────────►│ harness-bridge.mjs (Node)     │
 │  • sessions      │  token auth      │   spawns harness CLIs ──────► │ pi / aider / opencode / codex
-│  • live output   │  LAN/Tailscale   │   streams stdout/stderr       │ --oss / goose / claude / …
-│  • y/n/Enter     │                  │   lists Ollama + LM Studio    │        │
-│  • notifications │                  │   models                      │        ▼
-└──────────────────┘                  └───────────────────────────────┘   Ollama :11434
-                                                                          LM Studio :1234
+│  • live output   │  LAN/Tailscale   │   streams stdout/stderr       │ goose / claude / bionic …
+│  • approvals     │                  │   drives LM Studio Bionic     │        │
+└──────────────────┘                  └───────────────────────────────┘        ▼
+                                                                          Ollama :11434 / LM Studio :1234
 ```
 
 ## Why this exists
@@ -24,11 +23,10 @@ As of October 2026, the closest existing options each miss one or more of *Andro
 |---|---|---|---|---|
 | Claude Code Remote Control | Claude Code only | yes | Anthropic relay | Claude models only |
 | Happy (slopus/happy) | Claude Code, Codex, a few others | yes | Happy server (self-hostable) | MIT, no local-model docs |
-| OpenCode Android clients (OpenCode Mobile, P4OC, AndCode…) | OpenCode only | yes | direct to `opencode serve` | Good choice if you only use OpenCode |
+| OpenCode Android clients | OpenCode only | yes | direct to `opencode serve` | Good if you only use OpenCode |
 | PhoneCMD | many CLIs | yes | direct | closed source |
 | AgentsRoom / CodeAgent Mobile | many CLIs | yes | vendor relay | commercial |
-| Ciao, Grass, Cursor Mobile | varies | no (iOS) | varies | |
-| LM Studio Bionic | its own agent | no (desktop only) | n/a | No remote control; Harness Remote uses the same LM Studio models through pi and the other harnesses instead |
+| LM Studio Bionic | its own agent | no (desktop only) | n/a | Harness Remote drives it from the phone |
 
 Harness Remote is a small open option: one dependency-free Node script on the computer and a native Kotlin/Compose app on the phone.
 
@@ -36,20 +34,17 @@ Harness Remote is a small open option: one dependency-free Node script on the co
 
 ### 1. Computer (Windows, macOS or Linux)
 
-Requires Node.js 18+ ([nodejs.org](https://nodejs.org), LTS) and at least one harness on your `PATH`.
+Requires Node.js 18+ and at least one harness on your `PATH`.
 
-- **Windows:** double-click `bridge/start-bridge.cmd`, or open a terminal in the folder that contains `harness-bridge.mjs` and run `node harness-bridge.mjs`.
-- **macOS / Linux:** `node harness-remote/bridge/harness-bridge.mjs`
+- **Windows:** double-click `scripts/start-bridge.cmd`, or run `node harness-bridge.mjs` in the folder that contains it.
+- **macOS / Linux:** `node harness-bridge.mjs`
 
-Leave the window open while you use the app. The bridge is a server: after the startup text it just waits for your phone.
-
-It prints something like:
+Leave the window open while you use the app. It prints the pairing code:
 
 ```
-Harness Bridge 0.2.0 listening on http://0.0.0.0:8787
+Harness Bridge 1.2.0 listening on http://0.0.0.0:8787
 Harnesses:
   ✓ Pi
-  ✓ Aider
   ✗ OpenCode  (opencode was not found on PATH)
 Reachable at:
   http://192.168.1.20:8787  (wlan0)
@@ -60,57 +55,144 @@ Pairing code: 482913   (valid 10 minutes, one use)
 
 ### 2. Phone
 
-Install the APK (`android/app/build/outputs/apk/debug/app-debug.apk` after building, see below). Then:
+Install the APK (from the GitHub **Releases** page, or build it, see below). Then:
 
-1. Tap **Add computer**, enter `192.168.1.20` (or the Tailscale `100.x` address) and the 6-digit code.
-2. Tap **New session**, pick a harness, a local model (listed live from LM Studio and Ollama) and a project folder. If LM Studio's server is off, the app offers a **Start LM Studio server** button, which runs `lms server start` on the computer.
-3. Type a message. Output streams in. When the harness asks something (`[y/n]`, `?`, a prompt), the session shows **Needs input** and quick-reply keys appear.
+1. Tap **Add computer**, enter the computer's address and the 6-digit code.
+2. **New session** opens on the Bionic harness by default: pick a project, then optionally a model and effort. Other harnesses pick a local model (live list from LM Studio and Ollama) and a project folder; if LM Studio's server is off, the app offers to start it.
+3. Type a message. Output streams in. When the harness asks something, the session shows **Needs input** with quick-reply keys.
 
-Leave the app and it keeps the connection in a foreground service. It notifies you when a turn finishes or a harness is waiting for you. Tap the notification to jump back into that session.
+Leaving the app keeps the connection in a foreground service; you get notified when a turn finishes or a harness waits for you.
 
 ## Building the APK
 
 ```bash
-cd harness-remote/android
-./gradlew assembleDebug          # needs JDK 17+ and the Android SDK (ANDROID_HOME or local.properties)
+cd android
+./gradlew assembleDebug          # JDK 21 + Android SDK (ANDROID_HOME or local.properties)
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Or open `harness-remote/android` in Android Studio and press Run. `./gradlew assembleRelease` produces a minified build, signed with the debug key so it installs as-is. Use your own keystore before publishing anywhere.
+Or open the `android` folder in Android Studio and press Run.
+
+Release build (minified, signed with the real release key):
+
+```bash
+cd android
+JAVA_HOME=<a JDK 21> ./gradlew assembleRelease
+adb install app/build/outputs/apk/release/app-release.apk
+```
+
+Use JDK 21: Android Studio's bundled JBR is now Java 25 and breaks the Kotlin compiler.
+
+Release signing is configured in `android/app/build.gradle.kts` from `android/local.properties` (git-ignored), which points at the release keystore. **Back up that keystore and the password together**: every future update must be signed with the same key, or the app can only be updated after uninstalling.
+
+Every released version is published as a GitHub release with its APK attached (`HarnessRemote-<version>.apk`).
 
 ## How sessions work
 
 Each harness has a **mode**:
 
-- **turn** (Aider, OpenCode, Goose, Codex, Claude Code). Every message runs the harness once, non-interactively, in the session's folder. Later messages use the harness's own *continue/resume* flag, so the conversation carries on. stdin is closed by default, because several of these CLIs read stdin to EOF and would hang on an open pipe.
-- **interactive** (Ollama chat, Shell). One long-lived process runs inside a pseudo-terminal (via `script`). Messages and keys (Enter, Esc, Tab, arrows, Ctrl-C, Ctrl-D) go to it as keystrokes.
+- **turn** (Aider, OpenCode, Goose, Codex, Claude Code): every message runs the harness once in the session's folder, using its own continue/resume flag so the conversation carries on.
+- **interactive** (Ollama chat, Shell): one long-lived PTY process; messages and keys go to it as keystrokes.
 
-Transcripts are kept by the bridge in `~/.harness-remote/sessions.json`, so you can close the app, reconnect from anywhere and pick up where you left off.
+Transcripts are kept by the bridge in `~/.harness-remote/sessions.json`, so you can close the app and pick up where you left off.
 
 ### Built-in presets
 
-Most presets can run on either model server. You pick a model from the LM Studio or Ollama list in the app, and the bridge passes it the way that harness expects.
-
 | id | Runs | LM Studio | Ollama |
 |---|---|---|---|
-| `pi` | `pi --print --session-id harness-remote-<id> … -- <prompt>` | `--provider lmstudio --model <id>` | `--provider ollama --model <tag>` |
-| `aider` | `aider --message …` (+ `--restore-chat-history`) | `--model lm_studio/<id>`, `LM_STUDIO_API_BASE` | `--model ollama_chat/<tag>`, `OLLAMA_API_BASE` |
+| `pi` | RPC mode, one long-lived process per session | `--provider lmstudio --model <id>` | `--provider ollama --model <tag>` |
+| `aider` | `aider --message …` (+ `--restore-chat-history`) | `--model lm_studio/<id>` | `--model ollama_chat/<tag>` |
 | `opencode` | `opencode run …` (+ `--continue`) | `--model lmstudio/<id>` | `--model ollama/<tag>` |
-| `codex` | `codex exec --oss --local-provider <server> --sandbox workspace-write …` (+ `resume --last`) | `-m <id>` | `-m <tag>` |
-| `goose` | `goose run --name harness-remote-<id> --text …` (+ `--resume`) | n/a | `GOOSE_PROVIDER=ollama GOOSE_MODEL=<tag>` |
-| `claude-ollama` | `claude -p --permission-mode acceptEdits …` (+ `--continue`) | n/a | `--model <tag>`, `ANTHROPIC_BASE_URL=<ollama>` (Ollama's Anthropic-compatible API) |
+| `codex` | `codex exec --oss --sandbox workspace-write …` | `-m <id>` | `-m <tag>` |
+| `goose` | `goose run …` (+ `--resume`) | n/a | `GOOSE_PROVIDER=ollama GOOSE_MODEL=<tag>` |
+| `claude-ollama` | `claude -p --permission-mode acceptEdits …` | n/a | Ollama's Anthropic-compatible API |
 | `ollama-chat` | `ollama run <tag>` in a PTY | n/a | positional |
-| `shell` | your login shell in a PTY | n/a | n/a. **Disabled by default** |
+| `shell` | your login shell in a PTY | n/a. **Disabled by default** |
+| `bionic` | drives the Bionic desktop app over its debug port ([Bionic](#bionic)) | Bionic's own model | n/a |
+| `vibe` | `py claude_cli.py --rpc …` ([Vibe](#vibe-claude-api)) | n/a | n/a (Claude API) |
 
-Presets whose command isn't installed show up greyed out in the app, with the reason.
+Presets whose command isn't installed show up greyed out, with the reason.
 
-- **Pi** only uses models listed in `~/.pi/agent/models.json` (or `$PI_CODING_AGENT_DIR`). When you start a pi session, the bridge adds the model you picked under an `lmstudio` or `ollama` provider if it isn't there yet. It never removes or rewrites anything else, and leaves a file that isn't plain JSON untouched. Each phone session maps to its own pi session (`--session-id`), so two sessions in one folder don't share history.
-- **OpenCode** needs an `lmstudio` / `ollama` provider block in `opencode.json` ([docs](https://opencode.ai/docs/providers/)).
-- Local models usually need a bigger context window than the default for agent work. In LM Studio, raise the context length when loading the model. For Ollama, set `OLLAMA_CONTEXT_LENGTH` (for example 32768).
+### Pi notes
 
-### LM Studio Bionic
+- RPC mode means the app shows everything live: streamed thinking, each tool call with output streaming underneath, the reply as it's written, and a live status line (waiting / thinking / running a tool / retrying).
+- Sending a message while pi works **steers** it; **⚡ Send now** stops the current step and delivers your message straight away.
+- **Reviewer:** a second look at every command and file change by a model on your server; a concern always stops and asks you, even if approvals are off. Read-only commands aren't reviewed.
+- **Approvals** appear in a panel fixed above the message box, with per-tool and per-session allowances. Read, grep, find and ls never ask.
+- **Pi models:** pi only uses models in `~/.pi/agent/models.json`; the bridge adds the model you picked under an `lmstudio`/`ollama` provider if missing. Each phone session maps to its own pi session.
+- Local models usually need a bigger context window than the default for agent work.
 
-[Bionic](https://lmstudio.ai/docs/bionic) is a desktop app with no CLI, API or remote-control interface, so the bridge can't drive Bionic's own agent sessions. Its models run on the LM Studio runtime, though. Any model LM Studio's server lists (Developer → Start server, or `lms server start`) shows up in the app's **LM Studio** list and works with every harness above. If a model you downloaded in Bionic doesn't appear there, open it in LM Studio, or point LM Studio's models folder at the same location.
+### In a chat
+
+- Replies render as markdown (headings, tables, code, quotes, links).
+- Tap the model line under the title to switch model or effort (applies right away for pi and vibe).
+- Photo icon attaches up to 4 photos (resized on the phone, sent as image input to vision models; other harnesses get saved paths). Clip icon attaches files of any type (max 1 GB each, 8 per message; big files stream to the bridge in chunks first).
+- Photos and attached files can be enlarged; pinch to zoom.
+- New session remembers your recent folders and offers folder-name completion as you type.
+
+### Staying connected
+
+Sessions run on the computer, not the phone. Locking the phone or losing Wi-Fi doesn't stop the agent.
+
+- The app reconnects on network changes, on resume, or on a retry timer, then fetches everything you missed.
+- You can type and send while reconnecting; unsent messages go out in order.
+- Half-typed messages are kept per chat, even across app restarts.
+- Notifications tell you when a session needs an answer or finishes.
+
+If the computer sleeps, the bridge sleeps with it. Keep it awake for long jobs.
+
+### On your computer
+
+Open **http://localhost:8787** in a browser on the computer running the bridge: same sessions, live, send messages, answer cards, start sessions. From another device on the tailnet, open `http://<computer>:8787` and paste the token from `config.json`.
+
+Every chat is also saved as Markdown in `~/.harness-remote/transcripts`. Set `"transcripts"` in the config to move it or turn it off.
+
+### Bionic
+
+The `bionic` harness drives the [LM Studio Bionic](https://lmstudio.ai/docs/bionic) desktop app from the phone. A Harness Remote session creates a real Bionic chat (visible in the desktop sidebar), and from the phone you can send messages, watch thinking/replies/tool calls stream in, answer Bionic's questions, and stop or ⚡ interrupt runs.
+
+**Bionic must be running with its debug port open.** Bionic has no API or CLI, so the driver connects to the Bionic window through Electron's debug port on `127.0.0.1:9222`.
+
+1. Quit Bionic completely (including the tray icon).
+2. Start it with `--remote-debugging-port=9222`, or add that flag to the shortcut's Target. `"bionic": { "path": ..., "port": 9222 }` in the config (or `BIONIC_PATH` / `BIONIC_CDP_PORT`) if it lives elsewhere.
+
+The home screen then gives you two tabs:
+
+- **Chats:** every chat newest first, phone sessions and desktop Bionic chats alike. Desktop-only chats (never opened through the app) show their project, model and effort and open with one tap.
+- **Projects:** the hub view, Bionic's projects and their chats grouped like the desktop sidebar. *No Project* sorts last.
+
+From the hub you can open any chat (full history, then live both ways), start a new chat in any project, create a new project (name plus working folder, created in Bionic itself), rename, move, side-chat or delete chats. Deleting on the phone only closes the chat; the chat stays in Bionic on the PC.
+
+Notes:
+
+- **Models and effort:** a new chat can pick a model up front. Chips include the models your chats already use plus Bionic's enabled **external API models** (e.g. a local Basalt engine), or type any `publisher/name`. Bionic can't change an existing chat's model in place, so picking one there starts a new chat in the same project. Effort changes in place, no new chat.
+- **Questions** arrive as approval cards with Bionic's own choices. Shell mode (off / manual review / auto review / allow all) is per chat, set from the chat's settings.
+- **Messages sent while Bionic works** queue as steering messages; ⚡ stops the current run first.
+- **Photos / files:** same as other harnesses; Bionic's agent sees photo paths and attached files in the message.
+- **File downloads:** the chat settings list files in the project workspace (max 256 MB, only inside Bionic workspaces or open-session folders; the bridge config folder is refused). Tapping a file downloads it to the phone; saved files keep a **Saved** badge.
+- **Bionic renames a chat after its first message;** the phone keeps the title it had when you opened it. Rename on either side.
+- The driver needs Node.js 22+ (built-in WebSocket); the bridge still runs on Node 18.
+- A restarted bridge reconnects each phone session to the same Bionic chat (`~/.harness-remote/bionic-sessions.json`).
+- **Bionic updates can break this.** The integration uses Bionic internals, not a public API. Verify a new version read-only with `node bionic-compat-check.mjs` (prints `COMPATIBLE`, `COMPATIBLE-WITH-CHANGES` or `INCOMPATIBLE` and diffs against the saved snapshot). Full working checks: `bionic-e2e.mjs`, `bionic-app-e2e.mjs`, `phase2-e2e.mjs`. The driver also has manual modes: `--list`, `--surface`, `--attach`, `--create-in`, `--create-project`, `--delete-session`.
+- Known gotcha: the auto-updater restarts Bionic *without* the debug-port flag, so after an update relaunch it via `scriptsaunch-bionic-hidden.vbs` (or the `bionic-show.exe` launcher), then re-run the compat check.
+- The debug port only listens on `127.0.0.1`; don't forward it.
+
+Bionic's models run on the LM Studio runtime, so any model its server lists also shows up in the app's LM Studio list.
+
+## Vibe (Claude API)
+
+The `vibe` harness runs a real Claude agent from the phone via [vibe](https://github.com/rrblack/vibe) (`claude_cli.py`, default `C:\Users\Kyle\DocumentsAI Projects\Coding Harness\claude_cli.py`, override with `VIBE_SCRIPT`) in `--rpc` mode, so the phone sees it work like pi: tool calls with output, the reply as it's written, thinking, permission cards.
+
+- **Model and effort:** default **opus 5.5 at high effort**; switchable in place mid-session (haiku, sonnet, opus, fable, fast, smart; effort low / medium / high).
+- **Spends Claude credits:** calls the Anthropic API with the key from `anthropic_key.txt` next to the script (or `ANTHROPIC_API_KEY`). The one preset that talks to the cloud; the key never goes to the phone.
+- **Photos and files:** photos go as image input; files are saved to a temp folder and named in the prompt (big files stream in chunks first).
+- **Subagents:** the harness gives Claude file/shell tools plus `spawn_subagent`.
+- **Prompt caching:** cache breakpoints on every request; a long conversation mostly pays cache-read rates.
+- **Big outputs:** 64k output cap, files written in sections.
+
+### Delegating to Claude from Bionic
+
+`delegate.mjs` runs a vibe session through this bridge so the run shows live in the app, and each `wait` prints Claude's progress back into the Bionic chat. Watchdog: no activity for 5 minutes stops the run. `DELEGATE.md` documents the protocol.
 
 ## Configuration
 
@@ -119,54 +201,35 @@ Presets whose command isn't installed show up greyed out in the app, with the re
 ```jsonc
 {
   "port": 8787,
-  "host": "0.0.0.0",                 // "127.0.0.1" + Tailscale serve, or a Tailscale IP, to restrict
-  "token": "…",                      // generated; rotate with --rotate-token (unpairs all phones)
-  "roots": ["/home/you"],            // the phone can only pick folders inside these
+  "host": "0.0.0.0",                 // restrict with "127.0.0.1" + Tailscale serve
+  "token": "…",                      // generated; rotate with --rotate-token
+  "roots": "all",                    // or a list like ["C:/Users/you/Projects", "D:/"]
   "ollama": "http://127.0.0.1:11434",
   "lmstudio": "http://127.0.0.1:1234",
-  "tls": { "cert": "/path/cert.pem", "key": "/path/key.pem" },   // optional, e.g. from `tailscale cert`
+  "transcripts": "D:/Chats",         // optional; false to turn off
   "harnesses": [
-    // override a preset…
-    { "id": "aider", "args": ["{modelArgs}", "--yes-always", "--no-pretty", "--no-auto-commits", "--message", "{prompt}"] },
-    // …enable a disabled one…
-    { "id": "shell", "disabled": false },
-    // …or add any CLI
-    {
-      "id": "my-agent",
-      "name": "My agent",
-      "mode": "turn",
-      "command": "my-agent",
+    { "id": "shell", "disabled": false },          // enable a disabled preset
+    { "id": "my-agent", "mode": "turn", "command": "my-agent",
       "args": ["--model", "{model}", "--prompt", "{prompt}"],
-      "continueArgs": ["--resume", "--model", "{model}", "--prompt", "{prompt}"],
-      "env": { "OPENAI_BASE_URL": "{lmstudio}/v1" },
-      "models": ["lmstudio"]
-    },
-    // a harness that works with both servers
-    {
-      "id": "my-agent-2",
-      "command": "my-agent",
-      "args": ["{modelArgs}", "--prompt", "{prompt}"],
-      "backends": {
-        "lmstudio": { "modelArgs": ["--base-url", "{lmstudio}/v1", "--model", "{model}"] },
-        "ollama": { "modelArgs": ["--base-url", "{ollama}/v1", "--model", "{model}"] }
-      }
-    }
+      "models": ["lmstudio"] }
   ]
 }
 ```
 
-Placeholders: `{prompt}` `{model}` `{provider}` (`lmstudio` or `ollama`) `{session}` `{cwd}` `{ollama}` `{lmstudio}`. An argument that is exactly `{modelArgs}` expands to the harness's `modelArgs` when a model is picked, and to nothing otherwise. `modelEnv` is applied only when a model is picked. Arguments go straight to the process with no shell in between, so nothing you type on the phone is shell-interpreted. Other fields: `pty: true`, `stdin: "pipe"`, `requiresModel: true`.
-
-Check what the bridge will offer with `node harness-bridge.mjs --print-config`.
+Placeholders: `{prompt}` `{model}` `{provider}` `{session}` `{cwd}` `{ollama}` `{lmstudio}`; `{modelArgs}` expands to the harness's model args. Arguments go straight to the process with no shell in between. Check what the bridge will offer with `node harness-bridge.mjs --print-config`.
 
 ## Security
 
 The bridge runs programs on your computer for whoever holds the token, so treat the token like an SSH key.
 
-- **Pairing**: a 6-digit, one-use code, valid for 10 minutes after the bridge starts. Pairing locks after 10 wrong attempts. The phone receives the 32-character random token, and every WebSocket connection is checked against it in constant time.
-- **No arbitrary commands**: the phone can only start harnesses listed in your config, in folders under `roots`. The `shell` preset, which would give full access, is off unless you enable it.
-- **Transport**: plain `ws://` by default. That's fine on a trusted LAN. Anywhere else, use **Tailscale** (WireGuard-encrypted), or set `tls` and the phone uses `https://`/`wss://` (enter the address with `https://`).
+**The agent runs with your account's full permissions.** The folder you pick is only where it starts. For real isolation, run the bridge under a separate user account, in WSL, or in a VM.
+
+**Delete guard (always on, even when approvals are off):** recursive deletes whose target is a drive root, your user folder or above, Desktop/Documents/Downloads/etc, the project folder or above, or system folders are blocked outright with no approve button; also `format`, `diskpart`, `mkfs`, `dd of=`. Every other delete, plus `git clean -f`, `git reset --hard`, `find -delete`, `robocopy /mir` and script-based deletes, is always asked with No first. Writes outside the project folder are always asked. The guard looks through wrappers (`env`, `npx`, `cmd /c`, …) but cannot see inside scripts the agent writes to a file first.
+
+- **Pairing:** 6-digit one-use code, 10 minutes, locks after 10 wrong attempts.
+- **Transport:** plain `ws://` on a trusted LAN; use Tailscale or `tls` elsewhere.
 - The config and transcripts are written with mode `0600`.
+- The browser page at `/` has a strict CSP; `/local-token` only answers the computer itself.
 
 ## Protocol
 
@@ -174,34 +237,34 @@ JSON over a WebSocket at `/ws` (`Authorization: Bearer <token>`). Requests carry
 
 | Client → bridge | Reply |
 |---|---|
-| `hello` | `{t:"hello", host, version, roots, harnesses[], sessions[]}` (also sent on connect) |
-| `models` | `{t:"models", lmstudio[], ollama[], errors{}, lms}` |
-| `lms-start` | runs `lms server start`, then replies like `models` |
-| `ls {path}` | `{t:"ls", path, parent, dirs[], git}` |
-| `create {harness, cwd, model, provider, title}` | `{t:"created", session}` |
-| `subscribe {id, after}` | `{t:"history", events[]}`, then live `{t:"event", id, ev}` |
-| `send {id, text}` · `stdin {id, data}` · `stop {id}` · `restart {id}` · `rename {id, title}` · `delete {id}` | `{t:"ok"}` or `{t:"error", error}` |
+| `hello` | `{t:"hello", host, version, roots, harnesses[], sessions[]}` |
+| `models` / `lms-start` | LM Studio + Ollama model lists |
+| `bionic-start` | launches Bionic with the debug port if needed |
+| `bionic-list` | `{projects[], sessionsByProject{[{id, name, model, effort, updatedAt}]}, effortLevels[], externalModels[]}` |
+| `bionic-create {project, model?, effort?, title?}` | new chat in a project: `{t:"created", session}` |
+| `bionic-open {project, session, title?}` | opens an existing chat as a session |
+| `bionic-new-project {name, folder}` · `bionic-rename` · `bionic-move` · `bionic-side-chat` | hub actions |
+| `bionic-set-effort {id, level}` | changes effort in place |
+| `bionic-set-model {id, model, effort?}` | starts a new chat with the model (Bionic can't change it in place) |
+| `ls {path}` · `create {...}` · `subscribe {id, after}` · `send {id, text, images?, files?, interrupt?, cid?}` · `set-model` · `set-effort` · `set-review` · `stdin` · `stop` · `restart` · `rename` · `delete` · `answer {id, askId, value}` | as per app behavior |
 
-The bridge also pushes `{t:"sessions", sessions[]}` whenever any session changes state (`idle` / `running` / `waiting` / `exited`). HTTP: `GET /health`, `POST /pair {code}`.
+Event kinds: `user`, `out`, `err`, `status`, `exit`, and for RPC harnesses `think`, `text`, `tool`, `toolres`, `ask`, `answer`, `review`. The bridge pushes `{t:"sessions"}` on every state change. HTTP: `GET /` (browser page), `/health`, `/file?path=`, `/photo`, `POST /upload` (chunked), `POST /pair {code}`.
 
 ## Limitations
 
-- Output is shown as cleaned text (ANSI stripped, `\r` progress lines collapsed), not as a full terminal emulator. Full-screen TUIs in interactive mode are usable but not pretty. The per-message presets are the intended way to work.
-- "Needs input" is a heuristic: output went quiet for 1.5 s and the last line looks like a prompt.
-- OpenCode's `--continue` and Codex's `resume --last` pick the most recent session *in that folder*. Two phone sessions on the same folder with the same harness will share history.
-- On Windows, the PTY-based presets (`ollama-chat`, `shell`) are unavailable. Per-message harnesses work. npm-installed CLIs (`.cmd` shims) are started through the script they wrap, so prompt text never passes through `cmd.exe`. Other `.bat`/`.cmd` files are refused: point `command` at the real `.exe` or `.js` instead.
+- Output is cleaned text, not a full terminal emulator.
+- "Needs input" is a heuristic (quiet 1.5 s + prompt-looking line).
+- Turn-mode harnesses with folder-scoped resume share history between two sessions on the same folder.
+- On Windows the PTY presets (`ollama-chat`, `shell`) are unavailable.
 
 ## Troubleshooting
 
 | You see | Fix |
 |---|---|
-| `'node' is not recognized` / `command not found: node` | Install Node.js LTS from nodejs.org, then open a **new** terminal. |
-| `Cannot find module …harness-bridge.mjs` | You're in the wrong folder. `cd` to where the file is (e.g. `cd Downloads`) or pass the full path. |
-| `SyntaxError` right at startup, or "needs Node.js 18" | Your Node is too old. Install the current LTS. |
-| `Port 8787 is already in use` | A bridge is already running (check other windows), or start with `--port 8788` and use that port on the phone. |
-| Every harness shows ✗ | None are installed or on `PATH` in that terminal. Install one, open a new terminal, and run the bridge again. |
-| Bridge runs but the phone can't connect | Phone and computer must be on the same Wi-Fi (or both on Tailscale). Use an address from the "Reachable at" list, not `0.0.0.0`. On Windows, allow Node.js through Windows Defender Firewall for **Private** networks and set the Wi-Fi network to Private. |
-| "Pairing code expired" | Codes last 10 minutes and work once. Restart the bridge for a new one. |
-| LM Studio models list is empty | Start LM Studio's server (Developer → Start server, the app's button, or `lms server start`). The bridge expects it on `127.0.0.1:1234`. Change `"lmstudio"` in the config if you moved it. |
-| Ollama models list is empty | Ollama isn't running, or isn't on `127.0.0.1:11434`. Set `"ollama"` in the config. `OLLAMA_HOST=0.0.0.0` is handled. |
-| Pi says the model isn't found | Check `~/.pi/agent/models.json`. The bridge adds the model under `lmstudio`/`ollama`, but if you already had that provider pointing elsewhere, it keeps your `baseUrl`. |
+| `'node' is not recognized` | Install Node.js LTS, open a new terminal. |
+| `Port 8787 is already in use` | Another bridge is running, or use `--port 8788`. |
+| Every harness shows ✗ | Nothing installed or on `PATH`. |
+| Phone can't connect | Same Wi-Fi or Tailscale; allow Node through Windows Defender Firewall (Private). |
+| "Pairing code expired" | Restart the bridge for a new code. |
+| LM Studio / Ollama lists empty | Start the server, or fix `lmstudio`/`ollama` in the config. |
+| Bionic session says start it with the debug port | Quit Bionic fully, relaunch with `--remote-debugging-port=9222`. |
