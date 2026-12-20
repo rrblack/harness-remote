@@ -1,0 +1,1394 @@
+package dev.kyleporter.harnessremote.ui
+
+import androidx.compose.foundation.BorderStroke
+import dev.kyleporter.harnessremote.net.Activity
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.material3.ScaffoldDefaults
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import dev.kyleporter.harnessremote.net.paidLabel
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.ui.draw.rotate
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
+import dev.kyleporter.harnessremote.net.Photo
+import dev.kyleporter.harnessremote.net.FileAttachment
+import dev.kyleporter.harnessremote.net.humanSize
+import kotlin.math.cos
+import kotlin.math.sin
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import dev.kyleporter.harnessremote.Hub
+import dev.kyleporter.harnessremote.Route
+import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.BridgeEvent
+import dev.kyleporter.harnessremote.net.ConnState
+import dev.kyleporter.harnessremote.net.Outgoing
+import dev.kyleporter.harnessremote.net.baseName
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private sealed interface Item {
+    val key: String
+    data class User(
+        override val key: String,
+        val text: String,
+        val steer: Boolean,
+        val queued: Boolean,
+        val thumbs: List<String>,
+        val interrupt: Boolean = false,
+        val files: List<String> = emptyList(),
+        val fileSizes: List<Long> = emptyList(),
+        /** Bridge names of the full photos behind [thumbs] (same order), for the zoom viewer. */
+        val photos: List<String> = emptyList(),
+    ) : Item
+    data class Review(override val key: String, val verdict: String, val text: String) : Item
+    data class Output(override val key: String, val text: String, val err: Boolean) : Item
+    data class Note(override val key: String, val text: String, val bad: Boolean) : Item
+    data class Assistant(override val key: String, val text: String, val ts: Long = 0) : Item
+    data class Thinking(override val key: String, val text: String, val startTs: Long, val endTs: Long?, val done: Boolean = endTs != null) : Item
+    data class Tool(
+        override val key: String,
+        val toolId: String,
+        val nested: Boolean,
+        val name: String,
+        val summary: String,
+        val result: String?,
+        val isError: Boolean,
+        val durationMs: Long,
+        val preparing: Boolean = false,
+        val review: Item.Review? = null,
+    ) : Item
+    data class Ask(
+        override val key: String,
+        val askId: String,
+        val method: String,
+        val title: String,
+        val message: String,
+        val options: List<String>,
+        val placeholder: String,
+        val answer: String?,
+    ) : Item
+}
+
+private val ansi = Regex("\u001B\\[[0-?]*[ -/]*[@-~]|\u001B\\][^\u0007\u001B]*(\u0007|\u001B\\\\)|\u001B[@-Z\\\\-_]|[\u0000-\u0007\u000B\u000C\u000E-\u001F]")
+
+fun cleanTerminal(raw: String): String {
+    val noAnsi = raw.replace(ansi, "")
+    return noAnsi.split('\n').joinToString("\n") { line ->
+        val seg = line.split('\r').lastOrNull { it.isNotEmpty() } ?: ""
+        if ('\b' !in seg) seg else buildString { seg.forEach { c -> if (c == '\b') { if (isNotEmpty()) setLength(length - 1) } else append(c) } }
+    }
+}
+
+private const val MAX_BLOCK = 6000
+
+// Incremental builder: events arrive append-only (BridgeClient appends each bridge push), so the stable
+// item list, the open text buffer and the tool/ask index maps persist across builds and only the NEW
+// events are folded in each time. A full rebuild happens only when the incoming list is not a plain
+// extension of the previous one (resubscribe/resync) or the interactive mode changed. This is what
+// keeps fast streaming from re-copying the whole chat's text on every 80 ms batch.
+private class ItemBuilder(val interactive: Boolean) {
+    val out = ArrayList<Item>()
+    val buf = StringBuilder()
+    var bufKey = ""
+    var bufKind = ""
+    var bufTs = 0L
+    var part = 0
+    val tools = HashMap<String, Int>()
+    val asks = HashMap<String, Int>()
+    var bufStart = 0
+    fun flush(nextTs: Long? = null) {
+        if (buf.isEmpty()) return
+        when (bufKind) {
+            "text" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { out += splitThinkTags(bufKey, it, bufTs) }
+            "think" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking(bufKey, it, bufTs, nextTs) }
+            else -> {
+                val text = cleanTerminal(buf.toString()).trimEnd('\n')
+                if (text.isNotBlank()) out += Item.Output(bufKey, text, bufKind == "err")
+            }
+        }
+        buf.setLength(0)
+    }
+    fun runFrom(events: List<BridgeEvent>, from: Int) {
+        for (idx in from until events.size) {
+            val e = events[idx]
+        if (buf.isNotEmpty() && e.kind != bufKind && bufKind == "think") flush(e.ts)
+        when (e.kind) {
+            "out", "err", "text", "think" -> {
+                if (buf.isNotEmpty() && e.kind != bufKind) flush()
+                if (buf.isEmpty()) { bufKey = "${e.kind}${e.seq}"; bufKind = e.kind; bufTs = e.ts; bufStart = idx }
+                buf.append(e.text)
+                if ((bufKind == "out" || bufKind == "err") && buf.length > MAX_BLOCK) {
+                    val cut = buf.lastIndexOf("\n").takeIf { it > MAX_BLOCK / 2 } ?: buf.length
+                    val rest = buf.substring(cut)
+                    buf.setLength(cut)
+                    flush()
+                    buf.append(rest.trimStart('\n'))
+                    bufKey = "$bufKind${e.seq}.${++part}"
+                    // Everything up to and including event idx is now consumed (stable item + rest in buf).
+                    bufStart = idx + 1
+                }
+            }
+            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos) }
+            "tool" -> {
+                flush()
+                val i = tools[e.toolId]
+                val t = i?.let { out[it] as? Item.Tool }
+                if (i != null && t != null) {
+                    out[i] = t.copy(summary = e.text.ifBlank { t.summary }, preparing = e.preparing)
+                } else {
+                    tools[e.toolId] = out.size
+                    out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, e.text, null, false, 0, e.preparing)
+                }
+            }
+            "toolres" -> {
+                flush()
+                val i = tools[e.toolId]
+                val t = i?.let { out[it] as? Item.Tool }
+                if (i != null && t != null) out[i] = t.copy(result = e.text, isError = e.isError, durationMs = e.durationMs)
+                else out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, "", e.text, e.isError, e.durationMs)
+            }
+            "ask" -> {
+                flush()
+                asks[e.askId] = out.size
+                out += Item.Ask("a${e.seq}", e.askId, e.method, e.text, e.message, e.options, e.placeholder, null)
+            }
+            "review" -> {
+                flush()
+                val r = Item.Review("r${e.seq}", e.verdict, e.text)
+                val i = out.indexOfLast { it is Item.Tool }
+                val t = if (i >= 0) out[i] as Item.Tool else null
+                if (t != null && t.review == null) out[i] = t.copy(review = r) else out += r
+            }
+            "answer" -> {
+                val i = asks[e.askId]
+                val a = i?.let { out[it] as? Item.Ask }
+                if (i != null && a != null) out[i] = a.copy(answer = e.text)
+            }
+            "exit" -> {
+                flush()
+                when {
+                    e.text.startsWith("Stopped") -> out += Item.Note("n${e.seq}", "Interrupted", false)
+                    e.code == -1 -> out += Item.Note("n${e.seq}", e.text, true)
+                    e.code != null && e.code != 0 -> out += Item.Note("n${e.seq}", "Session ended (code ${e.code})", false)
+                    interactive -> out += Item.Note("n${e.seq}", "Session ended", false)
+                }
+            }
+            else -> { flush(); out += Item.Note("n${e.seq}", e.text, false) }
+        }
+        }
+    }
+    // The live view of the open buffer: same items the final flush() would publish, computed fresh
+    // each build so streaming text shows without the buffer being consumed.
+    fun partialItems(): List<Item> {
+        if (buf.isEmpty()) return emptyList()
+        return when (bufKind) {
+            "text" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { splitThinkTags(bufKey, it, bufTs) } ?: emptyList()
+            "think" -> buf.toString().trim().takeIf { it.isNotEmpty() }?.let { listOf(Item.Thinking(bufKey, it, bufTs, null)) } ?: emptyList()
+            else -> {
+                val text = cleanTerminal(buf.toString()).trimEnd('\n')
+                if (text.isBlank()) emptyList() else listOf(Item.Output(bufKey, text, bufKind == "err"))
+            }
+        }
+    }
+}
+
+private class ItemsCache {
+    var prev: List<BridgeEvent>? = null
+    var size = 0
+    var builder: ItemBuilder? = null
+    fun build(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+        val p = prev
+        val b = builder
+        if (p != null && b != null && b.interactive == interactive && events.size >= size &&
+            (size == 0 || p[size - 1] == events[size - 1])) {
+            b.runFrom(events, size)
+        } else {
+            val nb = ItemBuilder(interactive)
+            nb.runFrom(events, 0)
+            builder = nb
+        }
+        prev = events
+        size = events.size
+        return builder!!.out + builder!!.partialItems()
+    }
+}
+
+// Full rebuild from scratch: same output the incremental builder produces, used for verification.
+private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+    val b = ItemBuilder(interactive)
+    b.runFrom(events, 0)
+    return b.out + b.partialItems()
+}
+
+private val thinkOpen = Regex("<(think|thinking|reasoning)>", RegexOption.IGNORE_CASE)
+private val thinkClose = Regex("</(think|thinking|reasoning)>", RegexOption.IGNORE_CASE)
+
+// Models whose server does not separate reasoning send it inline as <think>…</think>. Often the chat
+// template already opened the tag, so only </think> shows up and everything before it is reasoning.
+private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
+    val firstOpen = thinkOpen.find(text)
+    val firstClose = thinkClose.find(text)
+    if (firstOpen == null && firstClose == null) return listOf(Item.Assistant(key, text, ts))
+    val out = ArrayList<Item>()
+    var rest = text
+    var n = 0
+    if (firstClose != null && (firstOpen == null || firstClose.range.first < firstOpen.range.first)) {
+        rest.substring(0, firstClose.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${n++}", it, ts, null, done = true) }
+        rest = rest.substring(firstClose.range.last + 1)
+    }
+    while (rest.isNotEmpty()) {
+        val open = thinkOpen.find(rest)
+        if (open == null) {
+            rest.trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${n++}", it, ts) }
+            break
+        }
+        rest.substring(0, open.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${n++}", it, ts) }
+        rest = rest.substring(open.range.last + 1)
+        val close = thinkClose.find(rest)
+        if (close == null) {
+            out += Item.Thinking("$key.k${n++}", rest.trim(), ts, null, done = false)
+            break
+        }
+        rest.substring(0, close.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${n++}", it, ts, null, done = true) }
+        rest = rest.substring(close.range.last + 1)
+    }
+    return out
+}
+
+private fun toolLabel(name: String) = name.replaceFirstChar { it.uppercase() }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
+    val sessions by client.sessions.collectAsState()
+    val hello by client.hello.collectAsState()
+    val conn by client.conn.collectAsState()
+    val events by client.events(id).collectAsState()
+    val progress by client.progress(id).collectAsState()
+    val liveActivity by client.activity(id).collectAsState()
+    val outbox by client.outbox.collectAsState()
+    val unsent = outbox.filter { it.sessionId == id }
+    val outboxError by client.outboxError.collectAsState()
+    val uploadProgress by client.uploadProgress.collectAsState()
+    val sent = remember { mutableStateMapOf<String, String>() }
+    // A second bridge session on a Bionic chat is left out of the list (one entry per chat); while it is open
+    // here, follow the listed one on the same chat (same title and state).
+    val session = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
+    val harness = hello?.harnesses?.find { it.id == session?.harness }
+    val interactive = harness?.mode == "interactive"
+    val structured = harness?.mode == "rpc"
+    val itemsCache = remember(id) { ItemsCache() }
+    val items = remember(events, interactive, id) { itemsCache.build(events, interactive) }
+    val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
+    val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var input by remember(id) { mutableStateOf(hub.draft(id)) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
+    var viewFile by remember { mutableStateOf<String?>(null) } // a text file from the computer open in the viewer
+    var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
+    var showSettings by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
+    val snackbar = remember { SnackbarHostState() }
+    var bionicCreating by remember { mutableStateOf(false) }
+    var bionicError by remember { mutableStateOf<String?>(null) }
+    // The chat's real approval method + effort, read from the bridge when the settings dialog opens.
+    var bionicApprovalNow by remember { mutableStateOf("") }
+    var bionicEffortNow by remember { mutableStateOf("") }
+    LaunchedEffect(showSettings, id) {
+        bionicApprovalNow = ""
+        bionicEffortNow = ""
+        if (showSettings && harness?.id == "bionic") {
+            runCatching { client.bionicChatStatus(id) }.onSuccess { o ->
+                bionicApprovalNow = o.optString("shellMode")
+                bionicEffortNow = o.optString("effort")
+            }
+        }
+    }
+    // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
+    LaunchedEffect(error) {
+        val e = error ?: return@LaunchedEffect
+        snackbar.showSnackbar(e, withDismissAction = true, duration = SnackbarDuration.Long)
+        if (error == e) error = null
+    }
+    // Photos and files picked but not sent live in the hub, per session (like the draft text), so backing out
+    // of the chat and coming back keeps them.
+    val pending = remember(id) { hub.pendingAttachments(id) }
+    val photos = pending.photos
+    val context = LocalContext.current
+    val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
+        scope.launch {
+            val room = (MAX_PHOTOS - photos.size).coerceAtLeast(0)
+            if (uris.size > room) error = "Up to $MAX_PHOTOS photos per message: added the first $room"
+            for (uri in uris.take(room)) {
+                runCatching { loadPhoto(context, uri) }.onSuccess { photos += it }.onFailure { error = "Could not read a photo: ${it.message}" }
+            }
+        }
+    }
+    // Files of any type, each up to the smaller of the phone's and the bridge's per-file cap. Files over 1 MiB
+    // stream to the bridge in chunks when the message goes out (see loadFile and net/FileUpload.kt).
+    val files = pending.files
+    val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            runCatching { loadFile(context, uri, fileLimit) }
+                .onSuccess { files += it }
+                .onFailure {
+                    error = when {
+                        it is FileTooBig ->
+                            "${it.name} is ${if (it.size > 0) humanSize(it.size) else "too big"}: files up to ${humanSize(fileLimit)} can be sent from the phone"
+                        else -> "Could not read that file: ${it.message}"
+                    }
+                }
+        }
+    }
+
+    LaunchedEffect(id, conn) {
+        if (conn == ConnState.Connected) runCatching { client.subscribe(id) }.onFailure {
+            if (it.message == "No such session") hub.route.value = Route.Sessions else error = it.message
+        }
+    }
+    LaunchedEffect(id, input) {
+        delay(300)
+        hub.saveDraft(id, input)
+    }
+    LaunchedEffect(outboxError) {
+        outboxError?.takeIf { it.first == id }?.let { error = it.second; client.outboxError.value = null }
+    }
+
+    // Follow mode keeps the newest output in view. Only the user dragging back through history turns it
+    // off; reaching the bottom, focusing the input, the keyboard opening or sending turns it back on.
+    var follow by rememberSaveable(id) { mutableStateOf(true) }
+    // Expanding or collapsing a thinking/tool block changes the list height without new content
+    // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
+    // timestamp pauses every pin loop while the change settles.
+    val suppressPin = remember { mutableStateOf(0L) }
+    val followConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 0f) follow = false
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
+    }
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(imeBottom) { if (imeBottom > 0) follow = true }
+    // Follow pinning tied to layout truth, not coroutine churn: snapshotFlow emits exactly when the
+    // list's scrollable extent changes (streamed content pushes below the viewport), so each real
+    // growth gets one clamped pin, coalesced per frame. The old growth-keyed LaunchedEffect restarted
+    // on every text delta (~12.5 Hz while a model thinks) and raced layout passes; variable-step
+    // instant pins at that cadence read as jitter in the streaming text.
+    LaunchedEffect(listState, follow) {
+        if (!follow) return@LaunchedEffect
+        snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
+            // Pin in steps until the list truly cannot scroll further: one big scrollBy lands mid-list when
+            // the extent is still growing (lazy items compose below the viewport), and the collector only
+            // wakes on transitions, so a chat opened on a long history used to sit mid-message.
+            if (canScrollForward && System.currentTimeMillis() >= suppressPin.value) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
+        }
+    }
+    // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
+    // collector on the frame AFTER layout grew the list, so every ~80 ms bridge batch showed one late
+    // frame of un-pinned content (the visible bounce). This loop pins within the frame the growth lands.
+    LaunchedEffect(listState, follow, session?.busy == true) {
+        if (!follow || session?.busy != true) return@LaunchedEffect
+        // Short grace before pinning: when a turn ends the live thinking block collapses to its
+        // one-line header and the list shrinks under the viewport; pinning instantly would yank
+        // the view. 250 ms lets the shrink settle, then the pin resumes.
+        delay(250)
+        while (true) {
+            withFrameNanos { }
+            if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) listState.scrollBy(100_000f)
+        }
+    }
+
+    fun act(block: suspend () -> Unit) {
+        scope.launch {
+            error = null
+            try { block() } catch (e: Exception) { error = e.message }
+        }
+    }
+
+    // Links in replies: web links open in the browser, links to text files on the computer in the in-app viewer.
+    fun openLink(url: String) {
+        val u = url.trim()
+        if (u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)) {
+            if (!openInBrowser(context, u)) error = "No app on this phone can open that link"
+            return
+        }
+        val path = localPathOf(u, session?.cwd) ?: return
+        if (fileExtension(path) in VIEWABLE_TEXT_EXTS) viewFile = path
+        else scope.launch { snackbar.showSnackbar("Only text files can be opened here") }
+    }
+
+    val activity = when (val last = items.lastOrNull()) {
+        is Item.Tool -> if (last.result == null) "Running ${toolLabel(last.name)}" else null
+        is Item.Thinking -> "Thinking"
+        is Item.Assistant -> "Writing"
+        else -> null
+    }
+    val busy = session?.busy == true
+    val pendingAsk = if (session?.state == "waiting") items.lastOrNull { it is Item.Ask && it.answer == null && sent[it.askId] == null } as? Item.Ask else null
+
+    Scaffold(
+        containerColor = Black,
+        // No bottom inset here: the message row pads for the nav bar and imePadding covers the keyboard.
+        // Adding it here too left a gap between the message box and the keyboard.
+        contentWindowInsets = ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                },
+                title = {
+                    Column(Modifier.padding(bottom = 8.dp)) { // room below the Idle/Running chip before the messages start
+                        // Tapping the title renames the chat, once it is loaded and the bridge is reachable.
+                        val canRename = session != null && conn == ConnState.Connected
+                        Row(
+                            Modifier.clip(RoundedCornerShape(6.dp)).clickable(enabled = canRename, onClickLabel = "Rename chat") { renaming = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(session?.title ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 17.sp, modifier = Modifier.weight(1f, fill = false))
+                            if (canRename) {
+                                Spacer(Modifier.width(6.dp))
+                                Icon(Icons.Filled.Edit, null, tint = Gray, modifier = Modifier.size(14.dp))
+                            }
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (conn != ConnState.Connected) Box(Modifier.clickable { client.wake() }) { ConnLine(conn) }
+                            else {
+                                StateChip(session?.state ?: "idle")
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    // A paid harness (vibe) always says which Claude is being billed: "Claude opus · effort high · spends credits".
+                                    (paidLabel(harness, session?.model.orEmpty(), session?.thinking.orEmpty())?.let { listOf(it) } ?: listOfNotNull(
+                                        session?.model?.ifBlank { null } ?: harness?.defaultModel?.ifBlank { null } ?: harness?.name,
+                                        session?.thinking?.ifBlank { null }?.let { "effort $it" },
+                                        if (session?.review == true) "reviewer" else null,
+                                    )).joinToString(" · ") + if (harness?.models != null || harness?.apiModels != null || harness?.id == "bionic") "  ▾" else "",
+                                    color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.apiModels != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
+                                )
+                            }
+                        }
+                    }
+                },
+                actions = {
+                    if (session?.busy == true) {
+                        IconButton(onClick = { act { client.stop(id) } }) { Icon(Icons.Filled.Close, "Stop", tint = Red) }
+                    }
+                    if (interactive && session?.state == "exited") {
+                        IconButton(onClick = { act { client.restart(id) } }) { Icon(Icons.Filled.Refresh, "Restart") }
+                    }
+                    IconButton(onClick = { sidePanel = true }) { Icon(Icons.Filled.Menu, "Chat options", tint = Gray) }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
+            )
+        },
+    ) { pad ->
+        Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                Modifier.fillMaxSize().nestedScroll(followConnection),
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(items, key = { it.key }) { item ->
+                    ItemView(
+                        item,
+                        answerable = session?.state == "waiting",
+                        progress = (item as? Item.Tool)?.let { progress[it.toolId] },
+                        thinkingLive = busy && item === items.lastOrNull(),
+                        onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
+                        sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
+                        onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
+                        onLink = { openLink(it) },
+                    )
+                }
+                items(unsent, key = { "o" + it.cid }) { msg ->
+                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
+                        client.cancelOutgoing(msg.cid)
+                        if (input.isBlank()) input = msg.text
+                    }
+                }
+                if (showWorking) {
+                    item(key = "working") {
+                        WorkingLine(
+                            waiting = session?.state == "waiting",
+                            waitingOnCard = pendingAsk != null,
+                            live = liveActivity,
+                            fallback = activity,
+                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
+                            clockOffset = client.clockOffset,
+                            apiHarness = harness?.apiModels != null,
+                        )
+                    }
+                }
+            }
+            // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
+            // row that pushes the message box around.
+            // While the side panel is open its own host shows them, above its scrim.
+            if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
+            if (!follow) {
+                SmallFloatingActionButton(
+                    onClick = { follow = true },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    containerColor = SurfaceHigh,
+                    contentColor = OffWhite,
+                ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
+            }
+            }
+
+            if (!structured && (session?.state == "waiting" || (interactive && session?.busy == true))) {
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val keys = buildList {
+                        add("y" to "y\n")
+                        add("n" to "n\n")
+                        add("Enter" to "\n")
+                        if (interactive) {
+                            add("Esc" to "\u001B")
+                            add("Tab" to "\t")
+                            add("↑" to "\u001B[A")
+                            add("↓" to "\u001B[B")
+                            add("Ctrl-C" to "\u0003")
+                            add("Ctrl-D" to "\u0004")
+                        }
+                    }
+                    keys.forEach { (label, data) ->
+                        AssistChip(
+                            onClick = { act { client.stdin(id, if (interactive) data.replace("\n", "\r") else data) } },
+                            label = { Text(label, fontFamily = Mono, fontSize = 12.sp) },
+                            colors = AssistChipDefaults.assistChipColors(containerColor = Surface, labelColor = OffWhite),
+                        )
+                    }
+                }
+            }
+
+            pendingAsk?.let { ask ->
+                ApprovalPanel(ask, listScrolling = listState.isScrollInProgress) { label, value, confirmed, cancelled ->
+                    sent[ask.askId] = label
+                    follow = true
+                    act {
+                        try { client.answer(id, ask.askId, value, confirmed, cancelled) } catch (e: Exception) { sent.remove(ask.askId); throw e }
+                    }
+                }
+            }
+
+            if (photos.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface).horizontalScroll(rememberScrollState()).padding(start = 8.dp, top = 8.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    photos.forEachIndexed { i, photo ->
+                        Box {
+                            val bmp = remember(photo.thumb) { decodeThumb(photo.thumb) }
+                            if (bmp != null) Image(bmp, "Preview photo", Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)).clickable { zoomPhoto = ZoomTarget(listOf(ZoomItem(photo.data, null)), 0) }, contentScale = ContentScale.Crop)
+                            Text(
+                                "✕", color = OffWhite, fontSize = 11.sp,
+                                modifier = Modifier.align(Alignment.TopEnd).background(Black.copy(alpha = 0.7f), CircleShape)
+                                    .clickable { photos.removeAt(i) }.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (files.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().background(Surface).horizontalScroll(rememberScrollState()).padding(start = 8.dp, top = 8.dp, end = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    files.forEachIndexed { i, f -> FileChip(f.name, f.size, onRemove = { files.removeAt(i) }) }
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().background(Surface).navigationBarsPadding().padding(8.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                IconButton(
+                    onClick = { pickPhotos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    enabled = photos.size < MAX_PHOTOS,
+                ) { Icon(PhotoIcon, "Attach photos", tint = Gray) }
+                IconButton(
+                    onClick = {
+                        if (hello?.fileMaxBytes == 0L) {
+                            error = "This bridge can't receive files yet. Update harness-bridge.mjs on the computer and restart it."
+                        } else {
+                            runCatching { pickFile.launch(arrayOf("*/*")) }.onFailure { error = "No app on this phone can pick files" }
+                        }
+                    },
+                    enabled = files.size < MAX_ATTACHED_FILES,
+                ) { Icon(AttachFileIcon, "Attach a file", tint = Gray) }
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    modifier = Modifier.weight(1f).onFocusChanged { if (it.isFocused) follow = true },
+                    placeholder = {
+                        Text(
+                            when {
+                                conn != ConnState.Connected -> "Offline · sends when the connection is back"
+                                structured && session?.busy == true -> "Message: read after this step · ⚡ sends now"
+                                session?.state == "waiting" -> "Answer the prompt…"
+                                session?.busy == true && !interactive -> "Queue a message for after this turn"
+                                else -> "Message ${harness?.name ?: "the harness"}"
+                            },
+                            color = Gray,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    maxLines = 6,
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Red, unfocusedBorderColor = SurfaceHigh),
+                )
+                val canSend = (input.isNotBlank() || photos.isNotEmpty() || files.isNotEmpty()) && conn !is ConnState.Failed
+                if (busy && !interactive && canSend && conn == ConnState.Connected) {
+                    IconButton(
+                        onClick = {
+                            val text = input
+                            val sending = photos.toList()
+                            val sendingFiles = files.toList()
+                            input = ""
+                            photos.clear()
+                            files.clear()
+                            follow = true
+                            act {
+                                try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                            }
+                        },
+                    ) { Text("⚡", fontSize = 20.sp) }
+                }
+                IconButton(
+                    enabled = canSend,
+                    onClick = {
+                        val text = input
+                        val sending = photos.toList()
+                        val sendingFiles = files.toList()
+                        input = ""
+                        photos.clear()
+                        files.clear()
+                        follow = true
+                        act {
+                            try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                        }
+                    },
+                ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (canSend) Red else Gray) }
+            }
+        }
+    }
+
+    if (showSettings && session != null && harness != null) {
+        val isBionic = harness.id == "bionic"
+        SessionSettingsDialog(
+            client = client,
+            harnessModels = harness.models.orEmpty(),
+            apiModels = harness.apiModels,
+            defaultModel = harness.defaultModel,
+            showEffort = harness.effort && !isBionic,
+            currentModel = session.model,
+            currentProvider = session.provider,
+            currentEffort = session.thinking,
+            busy = busy,
+            bionic = isBionic,
+            cwd = session.cwd,
+            defaultEffort = harness.defaultEffort,
+            effortLevels = harness.effortLevels,
+            bionicEffortLevels = if (isBionic) harness.effortLevels else null,
+            bionicCreating = bionicCreating,
+            bionicError = bionicError,
+            onBionicNewChat = { model, effort ->
+                // Effort-only: Bionic CAN change this chat's effort in place (setSessionModel), so no new
+                // chat is needed - set it right here. A model choice still starts a new chat in the project.
+                if (model.isBlank()) {
+                    act { client.bionicSetEffort(id, effort); snackbar.showSnackbar("Effort set to $effort") }
+                } else if (!bionicCreating) {
+                    bionicCreating = true
+                    bionicError = null
+                    scope.launch {
+                        val r = runCatching {
+                            client.bionicNewChatWithModel(id, model, effort)
+                        }
+                        bionicCreating = false
+                        r.onSuccess { ns ->
+                            showSettings = false
+                            hub.route.value = Route.Session(ns.id)
+                            snackbar.showSnackbar("New Bionic chat with " + listOf(model, effort).filter { it.isNotBlank() }.joinToString(" · "))
+                        }.onFailure { bionicError = it.message ?: "Bionic could not start the new chat" }
+                    }
+                }
+            },
+            onBionicDownload = { path ->
+                act {
+                    val file = client.downloadFile(path, java.io.File(context.cacheDir, "downloads/${baseName(path)}"))
+                    shareDownloaded(context, file)
+                }
+            },
+            onDismiss = { showSettings = false; bionicError = null },
+            onModel = { model, provider -> act { client.setModel(id, model, provider) } },
+            onEffort = { level -> act { client.setEffort(id, level) } },
+            onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
+            onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated") } } else null,
+            bionicApprovalMode = if (isBionic) bionicApprovalNow else "",
+            bionicCurrentEffort = if (isBionic) bionicEffortNow else "",
+            showReviewer = harness.mode == "rpc" && !isBionic,
+            reviewOn = session.review,
+            reviewModel = session.reviewModel,
+            onReview = { enabled, model, provider -> act { client.setReview(id, enabled, model, provider) } },
+        )
+    }
+
+    ChatSidePanel(
+        visible = sidePanel,
+        client = client,
+        sessionId = id,
+        createdAt = session?.createdAt ?: 0L,
+        snackbar = snackbar,
+        onClose = { sidePanel = false },
+        onDelete = { sidePanel = false; confirmDelete = true },
+    )
+
+    viewFile?.let { p -> FileViewerDialog(client, p) { viewFile = null } }
+
+    zoomPhoto?.let { z ->
+        // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
+        // Several photos in one message open as a swipeable pager starting at the tapped one; unsent ones are single.
+        val loader: suspend (ZoomItem) -> java.io.File = { item -> client.downloadPhoto(id, item.photo!!, context.cacheDir) }
+        PhotoPagerDialog(z.items, z.start, onDismiss = { zoomPhoto = null }, fullLoader = if (z.items.all { it.photo != null }) loader else null)
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            containerColor = Surface,
+            title = { Text("Delete session?") },
+            text = {
+                Text(
+                    if (harness?.id == "bionic") "Close this chat from the phone? The chat itself stays in Bionic on your PC."
+                    else "Stops the process if it is running and removes the transcript from the bridge. Files the agent changed stay as they are.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    act {
+                        client.delete(id)
+                        hub.route.value = Route.Sessions
+                    }
+                }) { Text("Delete", color = Red) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+
+    // A Bionic chat is renamed in Bionic itself (the bridge then updates every copy of it); any other
+    // session only on the bridge. Failures stay inline in the dialog so the name can be fixed and retried.
+    if (renaming && session != null) {
+        val isBionic = harness?.id == "bionic"
+        RenameChatDialog(
+            current = session.title,
+            failText = if (isBionic) "Bionic could not rename the chat" else "Could not rename the chat",
+            onRename = { name -> if (isBionic) client.bionicRename(id, name) else client.rename(id, name) },
+            onDone = { name ->
+                renaming = false
+                scope.launch { snackbar.showSnackbar("Renamed to \u201c$name\u201d") }
+            },
+            onDismiss = { renaming = false },
+        )
+    }
+}
+
+/**
+ * A photo open in the zoom viewer: [base64] shows first (the full photo for one not sent yet, the 200 px thumb
+ * for a sent one), and [photo] is the bridge name of the sent photo's full-resolution file, fetched on open.
+ */
+private data class ZoomTarget(val items: List<ZoomItem>, val start: Int = 0)
+
+/** Opens a downloaded file with the app of the user's choice (the FileProvider grants read access). */
+private fun shareDownloaded(context: android.content.Context, file: java.io.File) {
+    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+    val type = context.contentResolver.getType(uri) ?: "*/*"
+    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, type)
+        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(
+        android.content.Intent.createChooser(intent, "Open ${file.name}").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+    )
+}
+
+@Composable
+private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = null, onCancel: () -> Unit) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        if (msg.files.isNotEmpty()) {
+            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                msg.files.forEach { FileChip(it.name, it.size) }
+            }
+        }
+        val label = msg.text.ifBlank { if (msg.photos.isNotEmpty() || msg.files.isEmpty()) "${msg.photos.size} photo(s)" else "" }
+        if (label.isNotEmpty()) Text(
+            label,
+            Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.08f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
+        )
+        Text(
+            if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending…" else "not sent yet · goes out when the connection is back · tap to cancel",
+            color = Amber, fontSize = 10.sp,
+            modifier = Modifier.clickable(enabled = !connected || upload != null, onClick = onCancel),
+        )
+    }
+}
+
+@Composable
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}) {
+    when (item) {
+        is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+            if (item.thumbs.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                    item.thumbs.forEachIndexed { i, t ->
+                        val bmp = remember(t) { decodeThumb(t) }
+                        if (bmp != null) Image(bmp, "View photo", Modifier.size(72.dp).clip(RoundedCornerShape(10.dp)).clickable { onPhoto(item.thumbs.mapIndexed { j, th -> ZoomItem(th, item.photos.getOrNull(j)) }, i) }, contentScale = ContentScale.Crop)
+                    }
+                }
+            }
+            if (item.files.isNotEmpty()) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
+                    item.files.forEachIndexed { i, name -> FileChip(name, item.fileSizes.getOrNull(i)) }
+                }
+            }
+            if (item.text.isNotBlank()) SelectionContainer {
+                Text(
+                    item.text,
+                    Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = OffWhite, fontSize = 15.sp,
+                )
+            }
+            if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
+            if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
+            if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
+        }
+        is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
+            Dot(OffWhite, Modifier.padding(top = 8.dp))
+            SelectionContainer { MarkdownText(item.text, onLink = onLink) }
+        }
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
+        is Item.Ask -> AskSummary(item, answerable, sentAnswer)
+        is Item.Review -> ReviewLine(item)
+        is Item.Output -> if (item.err) WarningBlock(item) else SelectionContainer {
+            Text(
+                item.text,
+                Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(8.dp)).padding(10.dp),
+                fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = OffWhite,
+            )
+        }
+        is Item.Note -> Text(
+            item.text,
+            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            color = if (item.bad) Red else Gray, fontSize = 11.sp, textAlign = TextAlign.Center,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
+private fun ReviewLine(item: Item.Review) {
+        Row(Modifier.fillMaxWidth().padding(start = 18.dp, top = 2.dp, bottom = 2.dp)) {
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = when (item.verdict) { "concern" -> Red; "ok" -> Green; else -> Gray }, fontWeight = FontWeight.Medium)) {
+                        append(when (item.verdict) { "concern" -> "Reviewer ⚠ "; "ok" -> "Reviewer ✓ "; else -> "Reviewer – " })
+                    }
+                    withStyle(SpanStyle(color = if (item.verdict == "concern") OffWhite else Gray)) { append(item.text) }
+                },
+                fontSize = 12.sp, lineHeight = 16.sp,
+            )
+        }
+}
+
+
+@Composable
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}) {
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    // When a live block finishes, its two-line preview vanishes at once and the list shrinks
+    // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
+    // a moment so the height change lands after the next content, not on the same frame.
+    var previewKept by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(live) {
+        if (live) { previewKept = false; return@LaunchedEffect }
+        previewKept = true
+        delay(1100)
+        previewKept = false
+    }
+    val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
+    // One throttled view of the text for both the expanded body and the collapsed preview: while a
+    // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
+    // up/down jitter of an expanded thinking block. Time-based throttle: each change waits out the
+    // remainder of a 400 ms window, so updates are calm steps that never stall during a continuous
+    // stream (a plain delay(400) per change would be cancelled by the next batch and freeze). When
+    // the block is done the text snaps through at once.
+    var shown by remember(item.key) { mutableStateOf(item.text) }
+    var lastShownAt by remember(item.key) { mutableStateOf(0L) }
+    LaunchedEffect(item.text, live) {
+        if (!live) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
+        val wait = 400L - (System.currentTimeMillis() - lastShownAt)
+        if (wait > 0) delay(wait)
+        shown = item.text
+        lastShownAt = System.currentTimeMillis()
+    }
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange() }.padding(vertical = 2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
+                if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)
+            }
+            Text(
+                when {
+                    live -> "Thinking…"
+                    seconds != null -> "Thought for ${seconds}s"
+                    else -> "Thought"
+                },
+                color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic,
+            )
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight, if (expanded) "Hide thinking" else "Show thinking",
+                tint = Gray, modifier = Modifier.padding(start = 2.dp).size(18.dp).rotate(turn),
+            )
+        }
+        if (expanded) {
+            SelectionContainer {
+                Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+            }
+        } else if (live || previewKept) {
+            // Fixed 2-line height (minLines) so streaming never changes this block's height. The
+            // spinner and the status line carry the live feel; the preview carries the content.
+            Text(
+                shown.trimEnd().lines().takeLast(2).joinToString("\n"),
+                Modifier.padding(start = 18.dp),
+                color = Gray.copy(alpha = 0.8f), fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp,
+                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+private const val TOOL_PREVIEW_LINES = 3
+private const val TOOL_PREVIEW_CHARS = 500
+private const val LIVE_LINES = 8
+
+@Composable
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}) {
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val running = item.result == null
+    val dot = when {
+        running && item.preparing -> Gray
+        running -> Amber
+        item.isError -> Red
+        else -> Green
+    }
+    val lines = item.result?.trimEnd()?.lines().orEmpty()
+    val fullText = lines.joinToString("\n")
+    // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
+    // by line count AND by character count; tap to expand, tap again to collapse.
+    val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
+    Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
+        Row {
+            Dot(dot, Modifier.padding(top = 6.dp))
+            Text(
+                buildString {
+                    append(toolLabel(item.name))
+                    if (item.summary.isNotBlank()) append("(").append(item.summary).append(")")
+                },
+                color = OffWhite, fontFamily = Mono, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        item.review?.let { ReviewLine(it) }
+        Row(Modifier.padding(start = 18.dp)) {
+            Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+            val body = when {
+                running && item.preparing && progress.isNullOrBlank() -> "The model is writing this call…"
+                running && !progress.isNullOrBlank() -> {
+                    val live = cleanTerminal(progress).trimEnd().lines()
+                    (if (live.size > LIVE_LINES) listOf("… ${live.size - LIVE_LINES} earlier lines") else emptyList<String>())
+                        .plus(live.takeLast(LIVE_LINES)).joinToString("\n")
+                }
+                running -> "Running… no output yet"
+                lines.isEmpty() || lines.all { it.isBlank() } -> if (item.isError) "Failed" else "(no output)"
+                expanded || !long -> fullText
+                lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
+                else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
+            }
+            SelectionContainer {
+                Text(
+                    body,
+                    color = if (item.isError) Red.copy(alpha = 0.9f) else Gray,
+                    fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
+                )
+            }
+        }
+    }
+}
+
+private fun askHeading(item: Item.Ask) = item.title.lineSequence().firstOrNull().orEmpty()
+
+private fun askDetail(item: Item.Ask) =
+    (item.title.lines().drop(1) + listOfNotNull(item.message.ifBlank { null })).joinToString("\n").trim()
+
+// In the transcript a question is one line; the buttons live in the docked ApprovalPanel. Like ToolBlock and
+// ThinkingBlock, a tap opens the whole card (full heading, command and reason) and another tap folds it back.
+@Composable
+private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?) {
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
+    val answer = item.answer ?: sentAnswer
+    val heading = askHeading(item)
+    val detail = askDetail(item)
+    val pending = answer == null && answerable
+    val declined = answer != null && (answer.startsWith("No") || answer == "Cancelled" || answer.startsWith("Deny") || answer.startsWith("Block"))
+    val summary = detail.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.endsWith(":") } ?: heading
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Text(
+                when { pending -> "●"; answer == null -> "–"; declined -> "✗"; else -> "✓" },
+                color = when { pending -> if (heading.startsWith("⚠")) Red else Amber; answer == null -> Gray; declined -> Red; else -> Green },
+                fontSize = 13.sp, modifier = Modifier.width(18.dp),
+            )
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = if (pending) Amber else OffWhite)) {
+                        append(
+                            when {
+                                pending -> "${heading.removePrefix("⚠ ")} · answer below"
+                                answer == null -> "Expired"
+                                item.answer == null -> "Sending: $answer"
+                                declined -> "Declined"
+                                else -> answer
+                            },
+                        )
+                    }
+                    if (!expanded) withStyle(SpanStyle(color = Gray)) { append("  ·  $summary") }
+                },
+                fontSize = 12.sp, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight, if (expanded) "Hide details" else "Show details",
+                tint = Gray, modifier = Modifier.padding(start = 2.dp).size(16.dp).rotate(turn),
+            )
+        }
+        if (expanded) {
+            SelectionContainer {
+                Text(
+                    listOf(heading, detail).filter { it.isNotBlank() }.joinToString("\n\n"),
+                    Modifier.padding(start = 18.dp, top = 4.dp).fillMaxWidth().background(Surface, RoundedCornerShape(6.dp)).padding(8.dp),
+                    color = OffWhite, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
+                )
+            }
+        }
+    }
+}
+
+// Docked above the input so scrolling the chat can't land on a button. Buttons stay inactive until
+// the panel has been visible for a moment and nothing is scrolling.
+@Composable
+private fun ApprovalPanel(
+    item: Item.Ask,
+    listScrolling: Boolean,
+    onReply: (label: String, value: String?, confirmed: Boolean?, cancelled: Boolean) -> Unit,
+) {
+    val heading = askHeading(item)
+    val detail = askDetail(item)
+    val danger = heading.startsWith("⚠")
+    val accent = if (danger) Red else Amber
+    val detailScroll = rememberScrollState()
+    var armed by remember(item.key) { mutableStateOf(false) }
+    LaunchedEffect(item.key, listScrolling, detailScroll.isScrollInProgress) {
+        armed = false
+        if (!listScrolling && !detailScroll.isScrollInProgress) {
+            delay(600)
+            armed = true
+        }
+    }
+    var text by rememberSaveable(item.key + "text") { mutableStateOf(item.placeholder) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Surface)
+            .border(BorderStroke(if (danger) 2.dp else 1.dp, accent), RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(heading, color = accent, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        if (detail.isNotBlank()) {
+            Box(
+                Modifier.fillMaxWidth().heightIn(max = 150.dp).background(Black, RoundedCornerShape(6.dp))
+                    .verticalScroll(detailScroll).padding(8.dp),
+            ) {
+                Text(detail, color = OffWhite, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+            }
+        }
+        val buttonColors = ButtonDefaults.outlinedButtonColors(disabledContentColor = Gray.copy(alpha = 0.5f))
+        when (item.method) {
+            "select" -> item.options.forEachIndexed { i, option ->
+                val negative = option.equals("No", true) || option.startsWith("No,") || option.equals("Deny", true) || option.equals("Block", true)
+                OutlinedButton(
+                    onClick = { onReply(option, option, null, false) },
+                    enabled = armed,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                    colors = buttonColors,
+                    border = BorderStroke(1.dp, if (negative || !armed) SurfaceHigh else accent.copy(alpha = 0.6f)),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                ) {
+                    Text("${i + 1}. $option", color = if (!armed) Gray.copy(alpha = 0.5f) else if (negative) Gray else OffWhite, modifier = Modifier.fillMaxWidth(), fontSize = 13.sp)
+                }
+            }
+            "confirm" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { onReply("Yes", null, true, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
+                    Text("Yes")
+                }
+                OutlinedButton(onClick = { onReply("No", null, false, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("No") }
+            }
+            else -> {
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(),
+                    maxLines = if (item.method == "editor") 8 else 3,
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = accent, unfocusedBorderColor = SurfaceHigh),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onReply(text, text, null, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
+                        Text("Send")
+                    }
+                    OutlinedButton(onClick = { onReply("Cancelled", null, null, true) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("Cancel") }
+                }
+            }
+        }
+    }
+}
+
+private const val WARNING_PREVIEW_LINES = 2
+
+@Composable
+private fun WarningBlock(item: Item.Output) {
+    val lines = item.text.lines()
+    val long = lines.size > WARNING_PREVIEW_LINES
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .background(Surface.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+            .clickable(enabled = long) { expanded = !expanded },
+    ) {
+        Box(Modifier.width(3.dp).fillMaxHeight().background(Amber.copy(alpha = 0.6f), RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)))
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Text(
+                if (long) "stderr · ${lines.size} lines · ${if (expanded) "tap to collapse" else "tap to expand"}" else "stderr",
+                color = Amber.copy(alpha = 0.8f), fontSize = 10.sp,
+            )
+            Text(
+                if (expanded || !long) item.text else lines.take(WARNING_PREVIEW_LINES).joinToString("\n") + " …",
+                fontFamily = Mono, fontSize = 11.sp, lineHeight = 14.sp, color = Gray,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Dot(color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
+    Box(modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
+        Canvas(Modifier.size(8.dp)) { drawCircle(color) }
+    }
+}
+
+
+@Composable
+fun Spinner(color: androidx.compose.ui.graphics.Color, size: Dp = 14.dp) {
+    val transition = rememberInfiniteTransition(label = "spinner")
+    val angle by transition.animateFloat(0f, 360f, infiniteRepeatable(tween(2400, easing = LinearEasing)), label = "angle")
+    val pulse by transition.animateFloat(0.55f, 1f, infiniteRepeatable(tween(650, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "pulse")
+    Canvas(Modifier.size(size)) {
+        val r = this.size.minDimension / 2f
+        rotate(angle) {
+            for (i in 0 until 6) {
+                val a = Math.PI * i / 3
+                val len = r * (if (i % 2 == 0) pulse else 1.55f - pulse)
+                drawLine(
+                    color, center,
+                    center + Offset((cos(a) * len).toFloat(), (sin(a) * len).toFloat()),
+                    strokeWidth = r * 0.32f, cap = StrokeCap.Round,
+                )
+            }
+        }
+    }
+}
+
+private fun formatElapsed(secs: Long) = if (secs < 60) "${secs}s" else "${secs / 60}m ${(secs % 60).toString().padStart(2, '0')}s"
+
+private fun formatTokens(chars: Long): String {
+    val t = chars / 4
+    return if (t >= 1000) "~%.1fk tokens".format(t / 1000.0) else "~$t tokens"
+}
+
+@Composable
+private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, apiHarness: Boolean = false) {
+    if (waiting) {
+        Text(
+            if (waitingOnCard) "● Waiting for your approval below" else "● Waiting for your input",
+            color = Amber, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
+        )
+        return
+    }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val shimmer by rememberInfiniteTransition(label = "shimmer")
+        .animateFloat(0.55f, 1f, infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "alpha")
+    val label = live?.label?.ifBlank { null } ?: fallback ?: "Working"
+    val since = if (live != null && live.since > 0) live.since + clockOffset else turnStartLocal
+    val secs = if (since > 0) ((now - since) / 1000).coerceAtLeast(0) else -1
+    val details = listOfNotNull(
+        live?.chars?.takeIf { it > 0 }?.let(::formatTokens),
+        secs.takeIf { it >= 0 }?.let(::formatElapsed),
+    ).joinToString(" · ")
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) { Spinner(Red, 13.dp) }
+            Text(
+                buildAnnotatedString {
+                    withStyle(SpanStyle(color = Red.copy(alpha = shimmer), fontWeight = FontWeight.Medium)) { append("$label…") }
+                    if (details.isNotEmpty()) withStyle(SpanStyle(color = Gray)) { append("  ($details)") }
+                },
+                fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (live?.phase == "waiting" && secs >= 20) {
+            Text(
+                // A cloud API harness (vibe) has no LM Studio window to check; it is usually Claude deciding how to answer.
+                if (apiHarness) "Nothing from Claude yet. It may be thinking before it answers; its reasoning shows here only when the API streams it."
+                else "Nothing from the model yet. LM Studio may be loading the model or reading a long prompt; check its window for progress.",
+                color = Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 18.dp, top = 2.dp),
+            )
+        }
+    }
+}

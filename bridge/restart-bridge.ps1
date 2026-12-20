@@ -1,0 +1,71 @@
+# restart-bridge.ps1
+# Scoped bridge restart. Kills ONLY the harness bridge and bionic-driver node processes (matched by
+# command line), refuses to run while a live vibe/Claude session is running (a restart would kill it),
+# waits for port 8787 to free, starts the bridge hidden, brings the Bionic guard back, and verifies.
+$ErrorActionPreference = 'Stop'
+$base = Split-Path -Parent $MyInvocation.MyCommand.Path
+$logDir = Join-Path $env:USERPROFILE '.harness-remote'
+function Log($m) { try { Add-Content -Path (Join-Path $logDir 'startup.log') -Value ("{0} restart-bridge: {1}" -f (Get-Date -Format s), $m) } catch {} }
+function Port8787 { [bool](Get-NetTCPConnection -LocalPort 8787 -State Listen -ErrorAction SilentlyContinue) }
+
+# 1. Protect live Claude/vibe sessions: the bridge hosts them, a restart kills their child processes.
+$live = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'claude_cli\.py' })
+if ($live.Count) {
+  $ids = (($live | ForEach-Object { $_.ProcessId }) -join ', ')
+  Write-Host "ABORT: live vibe session(s) running (PID $ids). Stop them first (node delegate.mjs stop <id>), then restart."
+  Log "ABORT: live vibe session(s) running (PID $ids)"
+  exit 1
+}
+
+# 2. Stop bridge + drivers (command-line matched; nothing else is touched).
+$stopped = @()
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'harness-bridge\.mjs|bionic-driver\.mjs' } |
+  ForEach-Object {
+    $stopped += [string]$_.ProcessId
+    Write-Host "Stopping $($_.ProcessId)"
+    taskkill /PID $_.ProcessId /T /F | Out-Null
+  }
+if ($stopped.Count) { Log ("stopped: {0}" -f ($stopped -join ',')) } else { Log 'nothing to stop' }
+
+# 3. Wait for 8787 to free (max ~10 s).
+for ($i = 0; $i -lt 20; $i++) { if (-not (Port8787)) { break }; Start-Sleep -Milliseconds 500 }
+if (Port8787) { Write-Host 'ABORT: port 8787 still in use. Not starting.'; Log 'ABORT: port 8787 still in use'; exit 1 }
+
+# 4. Start the bridge hidden (its own script refuses if 8787 got bound again meanwhile).
+powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $base 'start-bridge-hidden.ps1')
+
+# 5. Bring the Bionic guard back (it died with the node processes; Bionic itself is untouched).
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+$driver = Join-Path $base 'bionic-driver.mjs'
+Start-Sleep -Seconds 1
+$guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'bionic-driver\.mjs' } |
+  Where-Object { $_.CommandLine -match '--guard' })
+if (-not $guardUp.Count) {
+  if ($node -and (Test-Path $driver)) {
+    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden
+    Log 'guard restarted'
+  }
+}
+
+# 5b. Bring the confirm-card injector back (same idempotent pattern as the guard).
+$injector = Join-Path $base 'hide-confirm-card.mjs'
+$injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
+if (-not $injUp.Count) {
+  if ($node -and (Test-Path $injector)) {
+    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden
+    Log 'confirm-card injector restarted'
+  }
+}
+
+# 6. Verify.
+Start-Sleep -Seconds 2
+$ok = $false
+try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', 8787); $ok = $true; $c.Close() } catch {}
+Write-Host ("bridge up on 8787: {0}" -f $ok)
+Log ("bridge up on 8787: {0}" -f $ok)
+if (-not $ok) { exit 1 }
+exit 0

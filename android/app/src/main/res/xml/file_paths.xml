@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="downloads" path="downloads/" />
+    <!-- Android 8 and 9: files saved into the public Downloads folder, for the APK install intent. -->
+    <external-path name="public_downloads" path="Download/" />
+</paths>
