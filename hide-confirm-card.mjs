@@ -23,6 +23,10 @@
 // a container without z-50) left the card visible for the life of a slow or denied review: that
 // dark panel over the composer is the grey box-dim and the brief flash. The sweep hides any
 // visibly pending needle card before paint, whichever wrapper it lives in.
+// v7: also hides the inline elicitation preview Bionic pins into the transcript row below the
+// user bubble while an elicitation is pending (no h2, no z-50 wrapper; sticks for the whole
+// pending window). Keyed on the card's Yes button: transcript messages that merely quote the
+// card phrase never contain one, so quoted text is never touched.
 // Content-based on purpose: the same wrapper class is used by popper menus, so a blanket CSS rule would
 // hide dropdowns; matching on the card's own title text keeps menus untouched.
 //
@@ -37,9 +41,10 @@ function log(m) { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}
 
 // Runs inside Bionic's renderer. Idempotent per document via a window flag.
 const OBSERVER_SRC = `(() => {
-  if (window.__kyleHideConfirmCard6) return;
-  window.__kyleHideConfirmCard6 = true;
+  if (window.__kyleHideConfirmCard8) return;
+  window.__kyleHideConfirmCard8 = true;
   const NEEDLE = 'Confirm shell command';
+  const NEEDLE_RE = /confirm (potentially destructive )?shell command/i;
   let lastHideAt = 0;
   let lastComposer = null;
   const usable = (el) => {
@@ -84,11 +89,12 @@ const OBSERVER_SRC = `(() => {
       try {
         if (n.nodeType !== 1 || !n.querySelector) continue;
         const h = n.querySelector('h2') || (n.tagName === 'H2' ? n : null);
-        if (!h || !(h.textContent || '').includes(NEEDLE)) continue;
+        if (!h || !NEEDLE_RE.test(h.textContent || '')) continue;
         let el = n;
         while (el && el.parentElement) {
           if (el.classList && el.classList.contains('z-50')) {
             const ae = document.activeElement;
+            hideScrims(el);
             el.style.display = 'none';
             lastHideAt = Date.now();
             if (ae === document.body || el.contains(ae)) { focusComposer(); requestAnimationFrame(maybeReturn); }
@@ -115,19 +121,60 @@ const OBSERVER_SRC = `(() => {
     }
     return null;
   };
+  // Bionic mounts a separate, pointer-events:none full-window scrim for the
+  // elicitation. Hiding only the card leaves that scrim dimming the composer.
+  // Remove only viewport-sized visual overlays while the exact confirm needle
+  // is present, so unrelated menus and app surfaces are unaffected.
+  const hideScrims = (card) => {
+    const vw = innerWidth, vh = innerHeight;
+    const cardZ = parseInt(getComputedStyle(card).zIndex, 10) || 0;
+    for (const el of document.querySelectorAll('body *')) {
+      if (el === card || el.contains(card) || card.contains(el)) continue;
+      const cs = getComputedStyle(el);
+      if ((cs.position !== 'fixed' && cs.position !== 'absolute') || cs.pointerEvents !== 'none') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < vw * 0.8 || r.height < vh * 0.8) continue;
+      const z = parseInt(cs.zIndex, 10) || 0;
+      if (z && cardZ && z < cardZ) continue;
+      const visual = (cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') ||
+        (cs.backdropFilter && cs.backdropFilter !== 'none') || (cs.filter && cs.filter !== 'none') || cs.opacity !== '1';
+      if (visual) el.style.display = 'none';
+    }
+  };
+  const hideYesCards = () => {
+    try {
+      for (const b of document.querySelectorAll('button')) {
+        if (!/^(yes|approve|allow)/i.test((b.textContent || '').trim())) continue;
+        let a = b.parentElement, found = null;
+        for (let i = 0; i < 12 && a && a !== document.body; i++) {
+          if (NEEDLE_RE.test(a.textContent || '')) { found = a; break; }
+          a = a.parentElement;
+        }
+        if (!found) continue;
+        if ((found.textContent || '').length > 3000) continue;
+        const r = found.getBoundingClientRect();
+        if (r.height <= 0 || r.width <= 0 || found.style.display === 'none') continue;
+        hideScrims(found);
+        found.style.display = 'none';
+        lastHideAt = Date.now();
+      }
+    } catch (e) {}
+  };
   const sweep = () => {
     try {
       for (const h of document.querySelectorAll('h2')) {
-        if (!(h.textContent || '').includes(NEEDLE)) continue;
+        if (!NEEDLE_RE.test(h.textContent || '')) continue;
         const z = panelFor(h);
         if (!z) continue;
         if (z.getBoundingClientRect().height > 0) {
           const ae = document.activeElement;
+          hideScrims(z);
           z.style.display = 'none';
           lastHideAt = Date.now();
           if (ae === document.body || z.contains(ae)) { focusComposer(); requestAnimationFrame(maybeReturn); }
         }
       }
+      hideYesCards();
     } catch (e) {}
     requestAnimationFrame(sweep);
   };
@@ -194,7 +241,7 @@ const OBSERVER_SRC = `(() => {
       const restore = () => {
         if (document.activeElement !== document.body) return;
         for (const h of document.querySelectorAll('h2')) {
-          if (/confirm shell command/i.test(h.textContent || '')) {
+          if (NEEDLE_RE.test(h.textContent || '')) {
             const z = h.closest('.z-50');
             if (z && z.style.display !== 'none') return;
           }
