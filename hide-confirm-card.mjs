@@ -11,6 +11,8 @@
 // node whose h2 reads "Confirm shell command": walk up to the nearest .z-50 wrapper and set display:none,
 // then hand focus back to the composer (Bionic focuses the card button on mount; hiding it would
 // otherwise blur to body and interrupt typing).
+// v4: also grabs focus back when it lands somewhere harmless without user input
+// (body, the transcript pane): Kyle typing is the priority, his own clicks are never fought.
 // Content-based on purpose: the same wrapper class is used by popper menus, so a blanket CSS rule would
 // hide dropdowns; matching on the card's own title text keeps menus untouched.
 //
@@ -25,8 +27,8 @@ function log(m) { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}
 
 // Runs inside Bionic's renderer. Idempotent per document via a window flag.
 const OBSERVER_SRC = `(() => {
-  if (window.__kyleHideConfirmCard3) return;
-  window.__kyleHideConfirmCard3 = true;
+  if (window.__kyleHideConfirmCard4) return;
+  window.__kyleHideConfirmCard4 = true;
   const NEEDLE = 'Confirm shell command';
   let lastHideAt = 0;
   let lastComposer = null;
@@ -88,6 +90,44 @@ const OBSERVER_SRC = `(() => {
     }
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
+  // v4 grab: hand focus back when it lands somewhere harmless without user input.
+  // Harmless = body or a plain container (the transcript pane). Real controls
+  // (buttons, inputs, links, menus, dialogs, cards) are left alone. Clicks set
+  // lastPointerAt/lastPointerEl and are never fought. Rate-limited loop breaker.
+  let lastPointerAt = 0;
+  let lastPointerEl = null;
+  let grabTimes = [];
+  let grabCooldownUntil = 0;
+  document.addEventListener('pointerdown', (e) => { lastPointerAt = Date.now(); lastPointerEl = e.target; }, true);
+  const grabLog = (from) => {
+    try {
+      if (!window.__kyleFocusRec || !window.__kyleFocusRec.events) return;
+      const x = new Date();
+      const p = (n, w) => String(n).padStart(w || 2, '0');
+      window.__kyleFocusRec.events.push({ t: p(x.getHours()) + ':' + p(x.getMinutes()) + ':' + p(x.getSeconds()) + '.' + p(x.getMilliseconds(), 3), dir: 'grab', from: from });
+    } catch (e2) {}
+  };
+  document.addEventListener('focusin', (e) => {
+    try {
+      const now = Date.now();
+      if (now < grabCooldownUntil) return;
+      const t = e.target;
+      let harmless = false;
+      if (!t || t === document.body) harmless = true;
+      else if (t.tagName === 'DIV' || t.tagName === 'SPAN') {
+        if (!t.closest('button, a, input, textarea, select, [contenteditable], [role="menu"], [role="dialog"], [role="listbox"], .z-50, [tabindex]:not([tabindex="-1"])')) harmless = true;
+      }
+      if (!harmless) return;
+      if (t && now - lastPointerAt <= 500) {
+        if (t === lastPointerEl || (t.contains && lastPointerEl && (t.contains(lastPointerEl) || lastPointerEl.contains(t)))) return;
+      }
+      grabTimes = grabTimes.filter((x) => now - x < 2000);
+      if (grabTimes.length >= 6) { grabCooldownUntil = now + 3000; grabTimes = []; grabLog('ratelimit'); return; }
+      grabTimes.push(now);
+      grabLog(t ? String(t.tagName + '.' + (typeof t.className === 'string' ? t.className.slice(0, 30) : '')).slice(0, 40) : 'body');
+      focusComposer();
+    } catch (e) {}
+  }, true);
 })();`;
 
 async function json(url) {
