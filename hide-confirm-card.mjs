@@ -13,6 +13,11 @@
 // otherwise blur to body and interrupt typing).
 // v4: also grabs focus back when it lands somewhere harmless without user input
 // (body, the transcript pane): Kyle typing is the priority, his own clicks are never fought.
+// v5: the grab now covers the transcript pane and its tool chips. Bionic auto-focuses
+// [Run ..]/[Called ..]/[Worked for ..]/[Reasoning] chips and the message list mid-run and
+// holds focus for seconds, which steals typing; those are grabbed back too (the person's
+// own clicks and text selections are still never fought). Also restores the composer when
+// focus falls to body because the focused node was removed mid-run (no focusin fires then).
 // Content-based on purpose: the same wrapper class is used by popper menus, so a blanket CSS rule would
 // hide dropdowns; matching on the card's own title text keeps menus untouched.
 //
@@ -27,8 +32,8 @@ function log(m) { try { fs.appendFileSync(LOG, `${new Date().toISOString()} ${m}
 
 // Runs inside Bionic's renderer. Idempotent per document via a window flag.
 const OBSERVER_SRC = `(() => {
-  if (window.__kyleHideConfirmCard4) return;
-  window.__kyleHideConfirmCard4 = true;
+  if (window.__kyleHideConfirmCard5) return;
+  window.__kyleHideConfirmCard5 = true;
   const NEEDLE = 'Confirm shell command';
   let lastHideAt = 0;
   let lastComposer = null;
@@ -90,10 +95,10 @@ const OBSERVER_SRC = `(() => {
     }
   });
   mo.observe(document.documentElement, { childList: true, subtree: true });
-  // v4 grab: hand focus back when it lands somewhere harmless without user input.
-  // Harmless = body or a plain container (the transcript pane). Real controls
-  // (buttons, inputs, links, menus, dialogs, cards) are left alone. Clicks set
-  // lastPointerAt/lastPointerEl and are never fought. Rate-limited loop breaker.
+  // v5 grab: hand focus back when it lands somewhere the person did not point at.
+  // Covers body, plain containers, and the transcript pane with its tool chips. Real
+  // controls outside the transcript and the person's own clicks/selections are never
+  // fought. Rate-limited loop breaker.
   let lastPointerAt = 0;
   let lastPointerEl = null;
   let grabTimes = [];
@@ -107,25 +112,60 @@ const OBSERVER_SRC = `(() => {
       window.__kyleFocusRec.events.push({ t: p(x.getHours()) + ':' + p(x.getMinutes()) + ':' + p(x.getSeconds()) + '.' + p(x.getMilliseconds(), 3), dir: 'grab', from: from });
     } catch (e2) {}
   };
+  const isChip = (el) => {
+    if (!el || el.tagName !== 'BUTTON') return false;
+    if (typeof el.className === 'string' && el.className.includes('overflow-visible')) return true;
+    return /^(Run |Called |Worked for|Reasoning|Expand Reasoning|Collapse Reasoning)/.test((el.textContent || '').trim());
+  };
   document.addEventListener('focusin', (e) => {
     try {
       const now = Date.now();
       if (now < grabCooldownUntil) return;
       const t = e.target;
-      let harmless = false;
-      if (!t || t === document.body) harmless = true;
-      else if (t.tagName === 'DIV' || t.tagName === 'SPAN') {
-        if (!t.closest('button, a, input, textarea, select, [contenteditable], [role="menu"], [role="dialog"], [role="listbox"], .z-50, [tabindex]:not([tabindex="-1"])')) harmless = true;
+      let grab = false;
+      if (!t || t === document.body) grab = true;
+      else if (t.closest && t.closest('[aria-label="Session messages"]')) {
+        const interactive = t.closest('a, input, textarea, select, [contenteditable="true"], [role="menu"], [role="dialog"], [role="listbox"]');
+        if (!interactive && (t.tagName === 'DIV' || t.tagName === 'SPAN' || isChip(t))) grab = true;
       }
-      if (!harmless) return;
+      else if (t.tagName === 'DIV' || t.tagName === 'SPAN') {
+        if (!t.closest('button, a, input, textarea, select, [contenteditable], [role="menu"], [role="dialog"], [role="listbox"], .z-50, [tabindex]:not([tabindex="-1"])')) grab = true;
+      }
+      if (!grab) return;
       if (t && now - lastPointerAt <= 500) {
         if (t === lastPointerEl || (t.contains && lastPointerEl && (t.contains(lastPointerEl) || lastPointerEl.contains(t)))) return;
       }
+      if (t && t.closest && t.closest('[aria-label="Session messages"]')) {
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && sel.anchorNode && t.contains(sel.anchorNode)) return;
+      }
       grabTimes = grabTimes.filter((x) => now - x < 2000);
-      if (grabTimes.length >= 6) { grabCooldownUntil = now + 3000; grabTimes = []; grabLog('ratelimit'); return; }
+      if (grabTimes.length >= 8) { grabCooldownUntil = now + 3000; grabTimes = []; grabLog('ratelimit'); return; }
       grabTimes.push(now);
       grabLog(t ? String(t.tagName + '.' + (typeof t.className === 'string' ? t.className.slice(0, 30) : '')).slice(0, 40) : 'body');
       focusComposer();
+    } catch (e) {}
+  }, true);
+  // v5: focus falls to body when the focused node is removed mid-run (no focusin fires,
+  // so the grab above never sees it). Restore the composer unless the person just clicked
+  // away, the window is not focused, or an elicitation card is visibly pending.
+  document.addEventListener('focusout', (e) => {
+    try {
+      if (e.relatedTarget !== null && e.relatedTarget !== document.body) return;
+      if (Date.now() - lastPointerAt <= 500) return;
+      if (!document.hasFocus()) return;
+      const restore = () => {
+        if (document.activeElement !== document.body) return;
+        for (const h of document.querySelectorAll('h2')) {
+          if (/confirm shell command/i.test(h.textContent || '')) {
+            const z = h.closest('.z-50');
+            if (z && z.style.display !== 'none') return;
+          }
+        }
+        focusComposer();
+      };
+      requestAnimationFrame(restore);
+      setTimeout(restore, 60);
     } catch (e) {}
   }, true);
 })();`;
