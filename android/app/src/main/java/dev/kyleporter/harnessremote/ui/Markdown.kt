@@ -253,6 +253,23 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite, onLink: ((String) 
 
 private fun Double.em(): TextUnit = (this * 14).sp
 
+/** [inlineMarkdown] cached by content: building the AnnotatedString is the pricey part of a chat row, and
+ * a parent recomposition (streaming batches, progress ticks) must not rebuild every visible row. */
+@Composable
+private fun InlineMd(
+    text: String,
+    onLink: ((String) -> Unit)?,
+    color: Color,
+    fontSize: TextUnit,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null,
+    fontStyle: FontStyle? = null,
+    lineHeight: TextUnit? = null,
+) {
+    val annotated = remember(text, onLink != null) { inlineMarkdown(text, onLink = onLink) }
+    Text(annotated, color = color, fontSize = fontSize, modifier = modifier, fontWeight = fontWeight, fontStyle = fontStyle, lineHeight = lineHeight ?: TextUnit.Unspecified)
+}
+
 /**
  * A picture in assistant text (`![alt](url)`): fetched once into the app cache (a `bionic-attached://`
  * picture the model attached, an http(s) image, a local file on the computer, or a `data:` image) and shown
@@ -260,36 +277,54 @@ private fun Double.em(): TextUnit = (this * 14).sp
  */
 @Composable
 private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit) {
-    var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    var bmp by remember(url) { mutableStateOf(ImageBitmapCache.get(url)) }
     var file by remember(url) { mutableStateOf<File?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
-    // Reserve the image's space before it arrives (bionic-attached URLs carry ?w=&h=; otherwise read the
-    // header once fetched), so scrolling doesn't shove the chat around when a picture pops in.
+    // Reserve the image's space before it arrives so scrolling doesn't shove the chat around when a
+    // picture pops in. Aspect sources, best first: ?w=&h= in the URL, then a synchronous header read of
+    // an already-fetched cache file (the scroll-up case), then a header read once a fresh fetch lands.
     var aspect by remember(url) { mutableStateOf<Float?>(null) }
     Regex("(?:^|[?&])w=(\\d+)(?:[?&]h=(\\d+))?").find(url)?.let { m ->
         val w = m.groupValues[1].toFloatOrNull(); val h = m.groupValues.getOrNull(2)?.toFloatOrNull()
         if (w != null && h != null && h > 0f) aspect = w / h
     }
+    if (client != null && cacheDir != null) {
+        val cached = remember(url, client, sessionId, cacheDir) {
+            client.cachedImageFile(url, sessionId, cacheDir)?.takeIf { it.isFile && it.length() > 0 }
+        }
+        if (cached != null) {
+            if (aspect == null) aspect = imageAspectFile(cached)
+            if (file != cached) file = cached // tap-to-zoom needs it even when the bitmap is cached
+        }
+    }
     LaunchedEffect(url) {
+        if (bmp != null) return@LaunchedEffect // already decoded (bitmap cache)
         if (url.startsWith("data:image/", ignoreCase = true)) {
             val bytes = runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
             if (bytes != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
-            bmp = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
+            val decoded = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
+            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) }
             if (bmp == null) failed = true
         } else if (client != null && cacheDir != null) {
             val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
             file = f
             if (f != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspectFile(f) }
-            bmp = f?.let { withContext(Dispatchers.IO) { decodeDownsampledFile(it, 1200) } }
+            val decoded = f?.let { withContext(Dispatchers.IO) { decodeDownsampledFile(it, 1200) } }
+            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) }
             if (bmp == null) failed = true
         } else failed = true
     }
     val fade by animateFloatAsState(if (bmp != null) 1f else 0f, tween(200), label = "image fade")
+    // One clamped aspect for BOTH states: placeholder and loaded image measure to the exact same height,
+    // so the chat never re-lays out when a picture arrives (ContentScale.Fit letterboxes if the header
+    // lied). The 600 dp cap applies identically, so an ultra-tall picture can't jump either.
+    val ratio = (aspect ?: 1f).coerceIn(0.4f, 2.5f)
+    val sized = Modifier.fillMaxWidth().aspectRatio(ratio).heightIn(max = 600.dp)
     val b = bmp
     if (b != null) {
         Image(
             b, alt.ifBlank { "Image" },
-            Modifier.fillMaxWidth().heightIn(max = 600.dp).clip(RoundedCornerShape(10.dp)).alpha(fade).clickable { onOpen(url, file) },
+            sized.clip(RoundedCornerShape(10.dp)).alpha(fade).clickable { onOpen(url, file) },
             contentScale = ContentScale.Fit,
         )
     } else if (failed) {
@@ -298,11 +333,7 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
             color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
         )
     } else {
-        // Loading placeholder at the image's aspect (clamped so a weird header can't make a monster box).
-        Box(
-            Modifier.fillMaxWidth().aspectRatio((aspect ?: 1f).coerceIn(0.4f, 2.5f))
-                .clip(RoundedCornerShape(10.dp)).background(SurfaceHigh),
-        )
+        Box(sized.clip(RoundedCornerShape(10.dp)).background(SurfaceHigh))
     }
 }
 
@@ -321,18 +352,19 @@ fun MarkdownText(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { b ->
             when (b) {
-                is Block.Paragraph -> Text(inlineMarkdown(b.text, onLink = onLink), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
-                is Block.Heading -> Text(
-                    inlineMarkdown(b.text, onLink = onLink), color = color, fontWeight = FontWeight.Bold,
+                is Block.Paragraph -> InlineMd(b.text, onLink, color, fontSize, lineHeight = fontSize * 1.4f)
+                is Block.Heading -> InlineMd(
+                    b.text, onLink, color,
                     fontSize = when (b.level) { 1 -> fontSize * 1.35f; 2 -> fontSize * 1.2f; else -> fontSize * 1.05f },
+                    fontWeight = FontWeight.Bold,
                 )
                 is Block.Bullet -> Row(Modifier.padding(start = (b.indent * 14).dp)) {
                     Text(b.marker, color = Gray, fontSize = fontSize, modifier = Modifier.width(if (b.marker == "•") 16.dp else 24.dp))
-                    Text(inlineMarkdown(b.text, onLink = onLink), color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+                    InlineMd(b.text, onLink, color, fontSize, lineHeight = fontSize * 1.4f)
                 }
                 is Block.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
                     Box(Modifier.width(3.dp).fillMaxHeight().background(Gray.copy(alpha = 0.5f)))
-                    Text(inlineMarkdown(b.text, onLink = onLink), color = Gray, fontSize = fontSize, fontStyle = FontStyle.Italic, modifier = Modifier.padding(start = 8.dp))
+                    InlineMd(b.text, onLink, Gray, fontSize, modifier = Modifier.padding(start = 8.dp), fontStyle = FontStyle.Italic)
                 }
                 is Block.Code -> Box(
                     Modifier.fillMaxWidth().background(Color(0xFF161616), RoundedCornerShape(6.dp))
@@ -347,7 +379,7 @@ fun MarkdownText(
                         if (b.header.isNotEmpty()) {
                             Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                                 padded(b.header).forEach { cell ->
-                                    Text(inlineMarkdown(cell, onLink = onLink), color = color, fontWeight = FontWeight.Bold, fontSize = fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp))
+                                    InlineMd(cell, onLink, color, fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp), fontWeight = FontWeight.Bold)
                                 }
                             }
                             Box(Modifier.fillMaxWidth().height(1.dp).background(Gray.copy(alpha = 0.35f)))
@@ -356,7 +388,7 @@ fun MarkdownText(
                             if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Gray.copy(alpha = 0.12f)))
                             Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
                                 padded(r).forEach { cell ->
-                                    Text(inlineMarkdown(cell, onLink = onLink), color = color, fontSize = fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp))
+                                    InlineMd(cell, onLink, color, fontSize * 0.92f, modifier = Modifier.weight(1f).padding(horizontal = 5.dp))
                                 }
                             }
                         }

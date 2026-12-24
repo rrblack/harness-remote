@@ -607,6 +607,38 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         }
     }
 
+    /** The bridge/http URL to fetch [url] from, or null when the URL kind is not served. */
+    private fun imageFetchUrl(url: String, sessionId: String): String? {
+        val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+        return when {
+            url.startsWith("bionic-attached://", ignoreCase = true) -> {
+                val id = url.removePrefix("bionic-attached://").substringBefore('?').substringBeforeLast('.')
+                if (id.isBlank() || !id.matches(Regex("[A-Za-z0-9_-]+"))) null
+                else server.baseUrl.trimEnd('/') + "/attached?session=" + enc(sessionId) + "&id=" + enc(id)
+            }
+            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> url
+            url.startsWith("file://", ignoreCase = true) || Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) ->
+                server.baseUrl.trimEnd('/') + "/file?path=" + enc(url.removePrefix("file://"))
+            else -> null
+        }
+    }
+
+    private fun imageCacheDest(url: String, sessionId: String, cacheDir: java.io.File, fetchUrl: String): java.io.File {
+        val safe = { s: String -> s.replace(Regex("[^A-Za-z0-9._-]"), "_") }
+        val ext = when (val e = fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()) {
+            "png", "webp", "gif", "svg" -> e
+            else -> "jpg"
+        }
+        return java.io.File(
+            java.io.File(cacheDir, "images"),
+            safe(server.id) + "-" + safe(sessionId) + "-" + java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + "." + ext,
+        )
+    }
+
+    /** The on-disk cache file [loadImageFile] uses for [url], or null when the URL kind is not served. Pure path math: no IO, so a chat row can probe it during composition. */
+    fun cachedImageFile(url: String, sessionId: String, cacheDir: java.io.File): java.io.File? =
+        imageFetchUrl(url, sessionId)?.let { imageCacheDest(url, sessionId, cacheDir, it) }
+
     /**
      * A picture the model put in the chat, fetched into [cacheDir]/images and reused on later visits: a
      * `bionic-attached://<id>.<ext>` over GET /attached, an http(s) URL as-is, or a local file path over
@@ -614,25 +646,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
      * callers decode it downsampled for the chat row and full-size only in the zoom viewer.
      */
     suspend fun loadImageFile(url: String, sessionId: String, cacheDir: java.io.File): java.io.File? = withContext(Dispatchers.IO) {
-        val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
-        val fetchUrl: String = when {
-            url.startsWith("bionic-attached://", ignoreCase = true) -> {
-                val id = url.removePrefix("bionic-attached://").substringBefore('?').substringBeforeLast('.')
-                if (id.isBlank() || !id.matches(Regex("[A-Za-z0-9_-]+"))) return@withContext null
-                server.baseUrl.trimEnd('/') + "/attached?session=" + enc(sessionId) + "&id=" + enc(id)
-            }
-            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> url
-            url.startsWith("file://", ignoreCase = true) || Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) ->
-                server.baseUrl.trimEnd('/') + "/file?path=" + enc(url.removePrefix("file://"))
-            else -> return@withContext null
-        }
-        val safe = { s: String -> s.replace(Regex("[^A-Za-z0-9._-]"), "_") }
-        val ext = when (val e = fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()) {
-            "png", "webp", "gif", "svg" -> e
-            else -> "jpg"
-        }
-        val dir = java.io.File(cacheDir, "images").apply { mkdirs() }
-        val dest = java.io.File(dir, safe(server.id) + "-" + safe(sessionId) + "-" + java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + "." + ext)
+        val fetchUrl = imageFetchUrl(url, sessionId) ?: return@withContext null
+        val dest = imageCacheDest(url, sessionId, cacheDir, fetchUrl)
+        val dir = dest.parentFile.apply { mkdirs() }
         if (dest.isFile && dest.length() > 0) {
             dest.setLastModified(System.currentTimeMillis())
             return@withContext dest
