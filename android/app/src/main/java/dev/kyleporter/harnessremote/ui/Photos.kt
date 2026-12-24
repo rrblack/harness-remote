@@ -196,6 +196,19 @@ fun decodeThumb(base64: String): ImageBitmap? = runCatching {
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }.getOrNull()
 
+/** Width/height of an image from its header only (no pixel decode), so a placeholder can reserve the right space while it loads. Null when not a readable image. */
+fun imageAspect(bytes: ByteArray): Float? = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+    if (o.outWidth > 0 && o.outHeight > 0) o.outWidth.toFloat() / o.outHeight else null
+}.getOrNull()
+
+fun imageAspectFile(file: java.io.File): Float? = runCatching {
+    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.path, o)
+    if (o.outWidth > 0 && o.outHeight > 0) o.outWidth.toFloat() / o.outHeight else null
+}.getOrNull()
+
 /** Decodes [bytes] downsampled so no side exceeds [maxEdge] (a 4K model image must not decode full-size in a chat row). Null when not a readable image. */
 fun decodeDownsampled(bytes: ByteArray, maxEdge: Int): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
