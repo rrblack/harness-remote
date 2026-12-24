@@ -608,6 +608,49 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     }
 
     /**
+     * A picture the model put in the chat, fetched into [cacheDir]/images and reused on later visits: a
+     * `bionic-attached://<id>.<ext>` over GET /attached, an http(s) URL as-is, or a local file path over
+     * GET /file. Null when the URL is not one of those or the fetch fails. The file is the full picture;
+     * callers decode it downsampled for the chat row and full-size only in the zoom viewer.
+     */
+    suspend fun loadImageFile(url: String, sessionId: String, cacheDir: java.io.File): java.io.File? = withContext(Dispatchers.IO) {
+        val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
+        val fetchUrl: String = when {
+            url.startsWith("bionic-attached://", ignoreCase = true) -> {
+                val id = url.removePrefix("bionic-attached://").substringBefore('?').substringBeforeLast('.')
+                if (id.isBlank() || !id.matches(Regex("[A-Za-z0-9_-]+"))) return@withContext null
+                server.baseUrl.trimEnd('/') + "/attached?session=" + enc(sessionId) + "&id=" + enc(id)
+            }
+            url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> url
+            url.startsWith("file://", ignoreCase = true) || Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) ->
+                server.baseUrl.trimEnd('/') + "/file?path=" + enc(url.removePrefix("file://"))
+            else -> return@withContext null
+        }
+        val safe = { s: String -> s.replace(Regex("[^A-Za-z0-9._-]"), "_") }
+        val ext = when (val e = fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()) {
+            "png", "webp", "gif", "svg" -> e
+            else -> "jpg"
+        }
+        val dir = java.io.File(cacheDir, "images").apply { mkdirs() }
+        val dest = java.io.File(dir, safe(server.id) + "-" + safe(sessionId) + "-" + java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + "." + ext)
+        if (dest.isFile && dest.length() > 0) {
+            dest.setLastModified(System.currentTimeMillis())
+            return@withContext dest
+        }
+        val req = Request.Builder().url(fetchUrl).header("Authorization", "Bearer ${server.token}").build()
+        http.newCall(req).execute().use { res ->
+            if (!res.isSuccessful) return@withContext null
+            val body = res.body ?: return@withContext null
+            val part = java.io.File(dir, dest.name + ".part")
+            try {
+                body.byteStream().use { input -> part.outputStream().use { input.copyTo(it) } }
+                if (!part.renameTo(dest)) return@withContext null
+            } finally { part.delete() }
+            dest
+        }
+    }
+
+    /**
      * The full-resolution photo sent with a chat message ([name] from the user event's "photos"), fetched over
      * GET /photo into [cacheDir]/photos. A sent photo never changes, so a cached copy is reused; only the newest
      * [PHOTO_CACHE_FILES] are kept.

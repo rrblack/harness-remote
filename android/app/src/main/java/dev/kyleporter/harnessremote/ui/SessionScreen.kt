@@ -131,7 +131,9 @@ import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.Outgoing
 import dev.kyleporter.harnessremote.net.baseName
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private sealed interface Item {
     val key: String
@@ -395,6 +397,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
     var viewFile by remember { mutableStateOf<String?>(null) } // a text file from the computer open in the viewer
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
+    var zoomImage by remember { mutableStateOf<ZoomImage?>(null) } // a picture the model put in the chat, open full screen
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
@@ -615,6 +618,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
+                        imageClient = client,
+                        imageSessionId = id,
+                        imageCacheDir = context.cacheDir,
+                        onOpenImage = { url, file ->
+                            if (file != null) {
+                                scope.launch {
+                                    val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
+                                    if (thumb != null) zoomImage = ZoomImage(thumb, file)
+                                }
+                            } else if (url.startsWith("data:image/", ignoreCase = true)) {
+                                zoomImage = ZoomImage(url.substringAfter(',', ""), null)
+                            }
+                        },
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
@@ -864,6 +880,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
 
     viewFile?.let { p -> FileViewerDialog(client, p) { viewFile = null } }
 
+    zoomImage?.let { z ->
+        ZoomableImageDialog(base64 = z.base64, loadFull = z.file?.let { f -> suspend { f } }, onDismiss = { zoomImage = null })
+    }
+
     zoomPhoto?.let { z ->
         // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
         // Several photos in one message open as a swipeable pager starting at the tapped one; unsent ones are single.
@@ -918,6 +938,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
  */
 private data class ZoomTarget(val items: List<ZoomItem>, val start: Int = 0)
 
+/** A picture the model put in the chat, open full screen: [base64] shows first (a small preview, or the full `data:` picture) and [file] loads the full bytes from the app cache when present. */
+private data class ZoomImage(val base64: String, val file: java.io.File?)
+
 /** Opens a downloaded file with the app of the user's choice (the FileProvider grants read access). */
 private fun shareDownloaded(context: android.content.Context, file: java.io.File) {
     val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", file)
@@ -955,7 +978,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -985,7 +1008,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         }
         is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
-            SelectionContainer { MarkdownText(item.text, onLink = onLink) }
+            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage) }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)

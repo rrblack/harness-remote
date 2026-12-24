@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.43';
+const VERSION = '1.5.44';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1054,7 +1054,7 @@ function toolResultText(result) {
 }
 
 // Driver records that carry chat content (not lifecycle or errors).
-const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'user_message', 'history_loaded']);
+const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'user_message', 'history_loaded', 'attachment']);
 
 // Turns pi's RPC event stream into transcript events.
 function piRecordHandler(s, p) {
@@ -1113,6 +1113,13 @@ function piRecordHandler(s, p) {
         setActivity('waiting', waitingLabel());
         return;
       // From bionic-driver: chat history being replayed, and messages typed in the Bionic app.
+      case 'attachment':
+        // A picture the model attached to this Bionic chat (bionic-driver saw its stateChange entry):
+        // remember id -> file hash so GET /attached can find the bytes in Bionic's file store.
+        if (typeof o.id === 'string' && o.id && typeof o.fileSha256Base64 === 'string' && o.fileSha256Base64) {
+          (s.attachments ??= {})[o.id] = { fileName: String(o.fileName || ''), fileSha256Base64: o.fileSha256Base64, fileSizeBytes: Number(o.fileSizeBytes) || 0 };
+        }
+        return;
       case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
       case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
@@ -2990,6 +2997,60 @@ function listSessionFiles(s) {
   return { root, files: files.slice(0, FILES_MAX) };
 }
 
+// Bionic's file store: .internal/files/<first 2 chars of key>/<key>, the key looked up in the project's
+// ng-sessions.sqlite by content hash. Node's built-in sqlite (Node 22.5+); cached by hash, re-checked
+// against the file's mtime so a replaced file is never served stale.
+let sqlitePromise = null;
+const attachedFileCache = new Map(); // fileSha256Base64 -> { file, mtimeMs }
+// The driver tells the bridge each attachment as it streams by, but only while it is running; a chat
+// opened on a fresh bridge has old attachments it never saw. Fall back to Bionic's own record: the
+// stateChange entry keyed ngGlobal:attachments:<id> carries the content hash.
+async function attachedHashFor(project, id) {
+  try {
+    sqlitePromise ??= import('node:sqlite');
+    const { DatabaseSync } = await sqlitePromise;
+    const db = new DatabaseSync(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects', project, '.internal', 'ng-sessions.sqlite'), { readOnly: true });
+    let hash = null;
+    try {
+      const row = db.prepare("SELECT entry_json FROM chat_entries WHERE entry_json LIKE ? LIMIT 1").get('%ngGlobal:attachments:' + id + '%');
+      if (row) {
+        for (const ch of JSON.parse(row.entry_json).stateChanges || []) {
+          if (ch.key === `ngGlobal:attachments:${id}` && ch.value?.fileSha256Base64) { hash = ch.value.fileSha256Base64; break; }
+        }
+      }
+    } finally { db.close(); }
+    return hash;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function attachedFileFor(project, fileSha256Base64) {
+  if (!/^[A-Za-z0-9+/=]{20,}$/.test(fileSha256Base64)) return null;
+  const cached = attachedFileCache.get(fileSha256Base64);
+  if (cached) {
+    try { if (fs.statSync(cached.file).mtimeMs === cached.mtimeMs) return cached.file; } catch {}
+    attachedFileCache.delete(fileSha256Base64);
+  }
+  try {
+    sqlitePromise ??= import('node:sqlite');
+    const { DatabaseSync } = await sqlitePromise;
+    const db = new DatabaseSync(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects', project, '.internal', 'ng-sessions.sqlite'), { readOnly: true });
+    let key = null;
+    try { key = db.prepare('SELECT file_store_key FROM file_references WHERE file_sha256_base64 = ? LIMIT 1').get(fileSha256Base64)?.file_store_key; } finally { db.close(); }
+    if (!key || !/^[A-Za-z0-9_-]{20,}$/.test(key)) return null;
+    // The store puts the key's first 2 chars in the folder and the rest as the filename.
+    const file = path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects', project, '.internal', 'files', key.slice(0, 2), key.slice(2));
+    const st = fs.statSync(file);
+    if (!st.isFile()) return null;
+    attachedFileCache.set(fileSha256Base64, { file, mtimeMs: st.mtimeMs });
+    if (attachedFileCache.size > 200) attachedFileCache.delete(attachedFileCache.keys().next().value);
+    return file;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function routeRequest(req, res) {
   const url = new URL(req.url, 'http://x');
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
@@ -3055,6 +3116,37 @@ async function routeRequest(req, res) {
       'content-length': st.size,
       'cache-control': 'no-store',
     });
+    const stream = fs.createReadStream(file);
+    stream.on('error', () => { try { res.destroy(); } catch {} });
+    return stream.pipe(res);
+  }
+  if (req.method === 'GET' && url.pathname === '/attached') {
+    // A picture the model attached in a Bionic chat (the ![alt](bionic-attached://<id>.<ext>) in its
+    // text): the driver recorded id -> content hash, and the bytes live in Bionic's file store. The
+    // phone caches the file, so expanding it in the chat never re-downloads or saves it to the phone.
+    const token = (req.headers.authorization || '').startsWith('Bearer ') ? req.headers.authorization.slice(7) : url.searchParams.get('token');
+    if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
+    const sid = String(url.searchParams.get('session') || '');
+    const id = String(url.searchParams.get('id') || '');
+    const s = sessions.get(sid);
+    const b = s && s.harness === 'bionic' ? resolveBionicSession(s) : null;
+    let att = b && /^[A-Za-z0-9_-]{1,32}$/.test(id) ? s.attachments?.[id] : null;
+    if (!att && b) {
+      const hash = await attachedHashFor(b.project, id);
+      if (hash) att = (s.attachments ??= {})[id] = { fileName: '', fileSha256Base64: hash, fileSizeBytes: 0 };
+    }
+    if (!att) return json(res, 404, { error: 'That picture is not known to this chat yet' });
+    const file = await attachedFileFor(b.project, att.fileSha256Base64);
+    if (!file) return json(res, 404, { error: 'That picture is no longer on the computer' });
+    let st;
+    try { st = fs.statSync(file); } catch { return json(res, 404, { error: 'That picture is no longer on the computer' }); }
+    // The store's filename carries no extension, so sniff the magic bytes (the phone decodes by content,
+    // but a correct type keeps any other viewer happy).
+    const head = Buffer.alloc(8);
+    const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 8, 0); fs.closeSync(fd);
+    const mime = head[0] === 0x89 && head[1] === 0x50 ? 'image/png' : head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg'
+      : head[0] === 0x47 && head[1] === 0x49 ? 'image/gif' : head[0] === 0x52 && head[3] === 0x46 ? 'image/webp' : 'image/jpeg';
+    res.writeHead(200, { 'content-type': mime, 'content-length': st.size, 'cache-control': 'private, max-age=86400' });
     const stream = fs.createReadStream(file);
     stream.on('error', () => { try { res.destroy(); } catch {} });
     return stream.pipe(res);

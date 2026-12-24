@@ -894,6 +894,22 @@ function toolResultOf(p) {
   return p.result == null ? '' : JSON.stringify(p.result);
 }
 
+// Pictures the model puts in the chat (attach_file) arrive as stateChange entries keyed
+// ngGlobal:attachments:<id>; the markdown ![alt](bionic-attached://<id>.png) in the text after them
+// only names the id. Tell the bridge what each id is, so it can serve the bytes for the phone.
+const attachments = new Map(); // id -> fileSha256Base64
+function noteAttachment(e) {
+  if (e.type !== 'stateChange' || !Array.isArray(e.stateChanges)) return;
+  for (const ch of e.stateChanges) {
+    const m = /^ngGlobal:attachments:([A-Za-z0-9_-]+)$/.exec(String(ch.key || ''));
+    const v = ch.value;
+    if (!m || !v || typeof v !== 'object' || typeof v.fileSha256Base64 !== 'string' || !v.fileSha256Base64) continue;
+    if (attachments.get(m[1]) === v.fileSha256Base64) continue;
+    attachments.set(m[1], v.fileSha256Base64);
+    out({ type: 'attachment', id: m[1], fileName: String(v.fileName || ''), fileSha256Base64: v.fileSha256Base64, fileSizeBytes: Number(v.fileSizeBytes) || 0 });
+  }
+}
+
 function replayEntries(entries) {
   const names = new Map();
   let ci = 0, last = null;
@@ -903,6 +919,7 @@ function replayEntries(entries) {
     last = kind;
   };
   for (const e of entries) {
+    noteAttachment(e);
     if (e.type !== 'message' || !e.message || e.hidden) continue; // sub-session refs, sync points, ...
     const m = e.message;
     if (m.role === 'user') {
@@ -1381,6 +1398,7 @@ async function missedSince(since) {
 async function catchUp(since, noteFor) {
   const { missed, truncated } = await missedSince(since);
   const visible = missed.filter((e) => {
+    if (e.type === 'stateChange') return true; // attachment ids only; replayEntries emits them, nothing else
     if (e.type !== 'message' || !e.message || e.hidden || !['user', 'assistant', 'tool'].includes(e.message.role)) return false;
     if (e.message.role !== 'user') return true;
     const t = userText(e.message);
@@ -1570,6 +1588,7 @@ function onUpdate(u) {
 }
 
 function onEntry(e) {
+  noteAttachment(e); // live attach_file results, before their text arrives
   if (e.type !== 'message' || !e.message) return;
   const msg = e.message;
   if (msg.role === 'user' && MODE !== 'folder' && !e.hidden) {
