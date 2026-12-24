@@ -27,6 +27,7 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -467,6 +468,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // Follow mode keeps the newest output in view. Only the user dragging back through history turns it
     // off; reaching the bottom, focusing the input, the keyboard opening or sending turns it back on.
     var follow by rememberSaveable(id) { mutableStateOf(true) }
+    // Opening a long chat used to paint the whole catch-up: the bridge replays the saved
+    // transcript oldest-first, the LazyColumn composes from the top and the follow pin drags
+    // the viewport down behind it, so the old messages were seen first and then the scroll.
+    // The list still composes and pins underneath, but the first paint stays invisible (alpha 0,
+    // spinner over it) until the pin settles on the true bottom; then the chat fades in already
+    // at the newest message. A drag up, or a 2.5 s cap, reveals sooner.
+    val reveal = rememberSaveable(id) { mutableStateOf(false) }
     // Expanding or collapsing a thinking/tool block changes the list height without new content
     // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
     // timestamp pauses every pin loop while the change settles.
@@ -474,7 +482,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y > 0f) follow = false
+                if (source == NestedScrollSource.UserInput && available.y > 0f) { follow = false; reveal.value = true }
                 return Offset.Zero
             }
         }
@@ -511,6 +519,28 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             withFrameNanos { }
             if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) listState.scrollBy(100_000f)
         }
+    }
+
+    // First-paint gate: reveal once the pin has truly reached the bottom (the last item is
+    // composed and visible at the viewport bottom), or immediately for a chat that fits the
+    // viewport, or after a 2.5 s cap (worst case = today's sweep, never worse).
+    LaunchedEffect(listState, items.size, unsent.size, showWorking) {
+        if (reveal.value || items.isEmpty()) return@LaunchedEffect
+        val total = items.size + unsent.size + (if (showWorking) 1 else 0)
+        var calm = 0
+        val deadline = System.currentTimeMillis() + 2500
+        while (System.currentTimeMillis() < deadline) {
+            withFrameNanos { }
+            val atBottom = !listState.canScrollForward
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            if (atBottom && lastVisible >= total - 1) {
+                calm++
+                if (calm >= 3) break
+            } else {
+                calm = 0
+            }
+        }
+        reveal.value = true
     }
 
     fun act(block: suspend () -> Unit) {
@@ -598,9 +628,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         },
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
+            val chatAlpha by animateFloatAsState(if (reveal.value) 1f else 0f, tween(160), label = "chatReveal")
             Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (!reveal.value) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Spinner(Gray, 26.dp) }
+            }
             LazyColumn(
-                Modifier.fillMaxSize().nestedScroll(followConnection),
+                Modifier.fillMaxSize().alpha(chatAlpha).nestedScroll(followConnection),
                 state = listState,
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
