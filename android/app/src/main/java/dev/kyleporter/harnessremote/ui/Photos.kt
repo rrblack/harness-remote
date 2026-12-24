@@ -196,6 +196,16 @@ fun decodeThumb(base64: String): ImageBitmap? = runCatching {
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }.getOrNull()
 
+/** Decoded chat pictures keyed by URL, so scrolling back up shows them instantly instead of re-decoding. Small on purpose: each entry is a downsampled (~1200 px) bitmap. */
+object ImageBitmapCache {
+    private const val MAX = 6
+    private val map = object : LinkedHashMap<String, ImageBitmap>(MAX + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>): Boolean = size > MAX
+    }
+    @Synchronized fun get(url: String): ImageBitmap? = map[url]
+    @Synchronized fun put(url: String, bmp: ImageBitmap) { map[url] = bmp }
+}
+
 /** Width/height of an image from its header only (no pixel decode), so a placeholder can reserve the right space while it loads. Null when not a readable image. */
 fun imageAspect(bytes: ByteArray): Float? = runCatching {
     val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }

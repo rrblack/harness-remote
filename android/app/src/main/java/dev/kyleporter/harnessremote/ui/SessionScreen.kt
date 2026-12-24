@@ -366,7 +366,7 @@ private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
 
 private fun toolLabel(name: String) = name.replaceFirstChar { it.uppercase() }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val sessions by client.sessions.collectAsState()
@@ -392,7 +392,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val scope = rememberCoroutineScope()
     // A fresh scroll state per chat: reusing one carried the previous chat's scroll position into this
     // one, so an opened chat flashed old history before the follow pin walked it down to the bottom.
-    val listState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
+    // Prefetch a few items ahead of the viewport so their first layout (markdown parse,
+    // text line-breaking, image fetch) is paid before they arrive; without it a fast
+    // fling hitches on every long item it meets.
+    val listState = remember(id) {
+        androidx.compose.foundation.lazy.LazyListState(
+            prefetchStrategy = androidx.compose.foundation.lazy.LazyListPrefetchStrategy(nestedPrefetchItemCount = 6)
+        )
+    }
     var initialJump by remember(id) { mutableStateOf(false) }
     // Subscribe returns the whole history in one batch, so on first sight of it jump straight to the
     // last item (scrollToItem measures directly to the end; the scrollBy pin steps frame by frame and
@@ -1097,7 +1104,15 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // the block is done the text snaps through at once.
     var shown by remember(item.key) { mutableStateOf(item.text) }
     var lastShownAt by remember(item.key) { mutableStateOf(0L) }
+    // Only a block whose text actually changed while live is really streaming. On opening a chat the
+    // trailing partial block can briefly read as live (stale busy flag) with old history text; showing
+    // its last lines for a second then hiding them is a flash, not a stream. Gate the preview on a
+    // change seen while live.
+    var streamed by remember(item.key) { mutableStateOf(false) }
+    var lastSeenText by remember(item.key) { mutableStateOf<String?>(null) }
     LaunchedEffect(item.text, live) {
+        if (live && lastSeenText != null && item.text != lastSeenText) streamed = true
+        lastSeenText = item.text
         if (!live) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
         val wait = 400L - (System.currentTimeMillis() - lastShownAt)
         if (wait > 0) delay(wait)
@@ -1127,7 +1142,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             SelectionContainer {
                 Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
-        } else if (live || previewKept) {
+        } else if (streamed && (live || previewKept)) {
             // Fixed 2-line height (minLines) so streaming never changes this block's height. The
             // spinner and the status line carry the live feel; the preview carries the content.
             Text(
