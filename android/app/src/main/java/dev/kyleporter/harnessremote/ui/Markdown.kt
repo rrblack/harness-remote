@@ -1,6 +1,8 @@
 package dev.kyleporter.harnessremote.ui
 
 import android.util.Base64
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -26,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import dev.kyleporter.harnessremote.net.BridgeClient
@@ -259,29 +263,45 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
     var file by remember(url) { mutableStateOf<File?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
+    // Reserve the image's space before it arrives (bionic-attached URLs carry ?w=&h=; otherwise read the
+    // header once fetched), so scrolling doesn't shove the chat around when a picture pops in.
+    var aspect by remember(url) { mutableStateOf<Float?>(null) }
+    Regex("(?:^|[?&])w=(\\d+)(?:[?&]h=(\\d+))?").find(url)?.let { m ->
+        val w = m.groupValues[1].toFloatOrNull(); val h = m.groupValues.getOrNull(2)?.toFloatOrNull()
+        if (w != null && h != null && h > 0f) aspect = w / h
+    }
     LaunchedEffect(url) {
         if (url.startsWith("data:image/", ignoreCase = true)) {
             val bytes = runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
+            if (bytes != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
             bmp = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
             if (bmp == null) failed = true
         } else if (client != null && cacheDir != null) {
             val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
             file = f
+            if (f != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspectFile(f) }
             bmp = f?.let { withContext(Dispatchers.IO) { decodeDownsampledFile(it, 1200) } }
             if (bmp == null) failed = true
         } else failed = true
     }
+    val fade by animateFloatAsState(if (bmp != null) 1f else 0f, tween(200), label = "image fade")
     val b = bmp
     if (b != null) {
         Image(
             b, alt.ifBlank { "Image" },
-            Modifier.fillMaxWidth().heightIn(max = 600.dp).clip(RoundedCornerShape(10.dp)).clickable { onOpen(url, file) },
+            Modifier.fillMaxWidth().heightIn(max = 600.dp).clip(RoundedCornerShape(10.dp)).alpha(fade).clickable { onOpen(url, file) },
             contentScale = ContentScale.Fit,
         )
     } else if (failed) {
         Text(
             (if (alt.isNotBlank()) alt else "Image") + " (could not be shown)",
             color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
+        )
+    } else {
+        // Loading placeholder at the image's aspect (clamped so a weird header can't make a monster box).
+        Box(
+            Modifier.fillMaxWidth().aspectRatio((aspect ?: 1f).coerceIn(0.4f, 2.5f))
+                .clip(RoundedCornerShape(10.dp)).background(SurfaceHigh),
         )
     }
 }
