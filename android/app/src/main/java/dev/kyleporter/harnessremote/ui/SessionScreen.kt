@@ -390,7 +390,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val items = remember(events, interactive, id) { itemsCache.build(events, interactive) }
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    // A fresh scroll state per chat: reusing one carried the previous chat's scroll position into this
+    // one, so an opened chat flashed old history before the follow pin walked it down to the bottom.
+    val listState = remember(id) { androidx.compose.foundation.lazy.LazyListState() }
+    var initialJump by remember(id) { mutableStateOf(false) }
+    // Subscribe returns the whole history in one batch, so on first sight of it jump straight to the
+    // last item (scrollToItem measures directly to the end; the scrollBy pin steps frame by frame and
+    // took half a second on a long chat). The pin loops take over from there.
+    LaunchedEffect(id, items) {
+        if (!initialJump && items.isNotEmpty()) {
+            initialJump = true
+            listState.scrollToItem(items.lastIndex)
+        }
+    }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
