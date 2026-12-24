@@ -456,8 +456,11 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                     }
                 },
             ) {
-                val dest = if (isBionic) bCatalog?.projects?.find { it.id == bProject }?.name else listing?.path?.let(::baseName)
-                Text(if (isBionic) "Start in $dest" else "Start in ${dest ?: "…"}")
+                val bProj = if (isBionic) bCatalog?.projects?.find { it.id == bProject } else null
+                // The project-less bucket is not really a project: say just "Start new chat", not "Start in No Project".
+                val noProject = bProj?.id == "default-project-identifier" || bProj?.name == "No Project"
+                val dest = if (isBionic) bProj?.name else listing?.path?.let(::baseName)
+                Text(if (isBionic && noProject) "Start new chat" else if (isBionic) "Start in $dest" else "Start in ${dest ?: "…"}")
             }
             TextButton(onClick = { hub.route.value = Route.Sessions }, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = Gray) }
         }

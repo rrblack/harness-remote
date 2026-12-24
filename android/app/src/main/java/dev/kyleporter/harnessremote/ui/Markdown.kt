@@ -1,6 +1,9 @@
 package dev.kyleporter.harnessremote.ui
 
+import android.util.Base64
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,13 +13,25 @@ import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import dev.kyleporter.harnessremote.net.BridgeClient
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
@@ -40,9 +55,13 @@ private sealed interface Block {
     data class Quote(val text: String) : Block
     data class Code(val text: String) : Block
     data object Rule : Block
+    /** A picture in the chat (`![alt](url)`): rendered inline, tap opens the full-screen viewer. */
+    data class Image(val alt: String, val url: String) : Block
     /** GFM pipe table: header cells + body rows (cells are padded to a common width at render time). */
     data class Table(val header: List<String>, val rows: List<List<String>>) : Block
 }
+
+private val imageRe = Regex("!\\[([^\\]]*)\\]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)")
 
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
@@ -135,8 +154,28 @@ private fun parseBlocks(md: String): List<Block> {
                 i = j - 1 // the loop's i++ steps past the last table line
             }
             else -> {
-                if (para.isNotEmpty()) para.append('\n')
-                para.append(line)
+                // Pictures split a paragraph: text before an ![alt](url) stays text, the picture becomes its
+                // own block, and any text after it starts a fresh paragraph.
+                val images = imageRe.findAll(line).toList()
+                if (images.isEmpty()) {
+                    if (para.isNotEmpty()) para.append('\n')
+                    para.append(line)
+                } else {
+                    var pos = 0
+                    for (m in images) {
+                        if (m.range.first > pos) {
+                            val seg = line.substring(pos, m.range.first).trim()
+                            if (seg.isNotEmpty()) { if (para.isNotEmpty()) para.append('\n'); para.append(seg) }
+                        }
+                        endPara()
+                        out += Block.Image(m.groupValues[1], m.groupValues[2])
+                        pos = m.range.last + 1
+                    }
+                    if (pos < line.length) {
+                        val seg = line.substring(pos).trim()
+                        if (seg.isNotEmpty()) para.append(seg)
+                    }
+                }
             }
         }
         i++
@@ -210,8 +249,54 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite, onLink: ((String) 
 
 private fun Double.em(): TextUnit = (this * 14).sp
 
+/**
+ * A picture in assistant text (`![alt](url)`): fetched once into the app cache (a `bionic-attached://`
+ * picture the model attached, an http(s) image, a local file on the computer, or a `data:` image) and shown
+ * inline, downsampled. Tapping opens it full-screen via [onOpen]; nothing is downloaded to the phone.
+ */
 @Composable
-fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.sp, onLink: ((String) -> Unit)? = null) {
+private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit) {
+    var bmp by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    var file by remember(url) { mutableStateOf<File?>(null) }
+    var failed by remember(url) { mutableStateOf(false) }
+    LaunchedEffect(url) {
+        if (url.startsWith("data:image/", ignoreCase = true)) {
+            val bytes = runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
+            bmp = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
+            if (bmp == null) failed = true
+        } else if (client != null && cacheDir != null) {
+            val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
+            file = f
+            bmp = f?.let { withContext(Dispatchers.IO) { decodeDownsampledFile(it, 1200) } }
+            if (bmp == null) failed = true
+        } else failed = true
+    }
+    val b = bmp
+    if (b != null) {
+        Image(
+            b, alt.ifBlank { "Image" },
+            Modifier.fillMaxWidth().heightIn(max = 600.dp).clip(RoundedCornerShape(10.dp)).clickable { onOpen(url, file) },
+            contentScale = ContentScale.Fit,
+        )
+    } else if (failed) {
+        Text(
+            (if (alt.isNotBlank()) alt else "Image") + " (could not be shown)",
+            color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+fun MarkdownText(
+    text: String,
+    color: Color = OffWhite,
+    fontSize: TextUnit = 15.sp,
+    onLink: ((String) -> Unit)? = null,
+    imageClient: BridgeClient? = null,
+    imageSessionId: String = "",
+    imageCacheDir: File? = null,
+    onOpenImage: (url: String, file: File?) -> Unit = { _, _ -> },
+) {
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { b ->
@@ -257,6 +342,7 @@ fun MarkdownText(text: String, color: Color = OffWhite, fontSize: TextUnit = 15.
                         }
                     }
                 }
+                is Block.Image -> MarkdownImage(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage)
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
         }

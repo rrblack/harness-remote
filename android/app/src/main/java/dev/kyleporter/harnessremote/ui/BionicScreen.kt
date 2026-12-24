@@ -206,7 +206,8 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                                         DropdownMenuItem(text = { Text("Delete project…", color = Red) }, onClick = { projectMenuFor = null; deleteProject = p })
                                     }
                                 }
-                                TextButton(onClick = { open("Starting a new chat in ${p.name}…") { client.bionicCreate(p.id) } }, enabled = busy == null) {
+                                // No Project is the project-less bucket, not a project: no "in No Project".
+                                TextButton(onClick = { open(if (p.id == "default-project-identifier" || p.name == "No Project") "Starting a new chat…" else "Starting a new chat in ${p.name}…") { client.bionicCreate(p.id) } }, enabled = busy == null) {
                                     Text("New chat")
                                 }
                             }
