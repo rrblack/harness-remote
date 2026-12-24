@@ -62,6 +62,9 @@ data class DownloadState(
     val run: Int = 0,
     /** The file's Last-Modified from the bridge, sent back as If-Range on resume so a file changed meanwhile restarts. */
     val lastModified: String? = null,
+    /** The computer file's mtime/size when this download was started, so a replaced file (same path) re-downloads instead of reopening the old copy. */
+    val sourceMtime: Long = 0,
+    val sourceSize: Long = -1,
 ) {
     val active: Boolean get() = phase == DownloadPhase.Downloading || phase == DownloadPhase.Saving
 
@@ -110,13 +113,17 @@ object DownloadManager {
         states.update { m ->
             var next = m
             for ((path, v) in saved) {
+                if (path.endsWith("#meta")) continue // sidecar for the path above, not a file of its own
                 if (next.containsKey(path)) continue
                 val name = path.substringAfterLast('/').substringAfterLast('\\')
                 val uri = (v as? String).orEmpty().takeIf { it.startsWith("content://") }?.let { Uri.parse(it) }
+                val meta = prefs(app).getString("$path#meta", null)?.split(':')
                 next = next + (path to DownloadState(
                     name = name, path = path, received = 0, total = 0,
                     phase = DownloadPhase.Done, error = null, savedUri = uri,
                     isApk = name.endsWith(".apk", true), startedAt = 0,
+                    sourceMtime = meta?.getOrNull(0)?.toLongOrNull() ?: 0,
+                    sourceSize = meta?.getOrNull(1)?.toLongOrNull() ?: -1,
                 ))
             }
             next
@@ -137,7 +144,7 @@ object DownloadManager {
     }
 
     /** Starts saving [path] (named [name]) to Downloads from byte 0. Does nothing while that path is downloading or saving. */
-    fun start(context: Context, client: BridgeClient, name: String, path: String) {
+    fun start(context: Context, client: BridgeClient, name: String, path: String, sourceMtime: Long = 0, sourceSize: Long = -1) {
         val app = context.applicationContext
         val isApk = fileExtension(name) == "apk"
         val run = runs.incrementAndGet()
@@ -145,11 +152,11 @@ object DownloadManager {
         states.update { m ->
             claimed = m[path]?.active != true
             if (!claimed) m
-            else m + (path to DownloadState(name, path, 0, -1, DownloadPhase.Downloading, null, null, isApk, System.currentTimeMillis(), run))
+            else m + (path to DownloadState(name, path, 0, -1, DownloadPhase.Downloading, null, null, isApk, System.currentTimeMillis(), run, sourceMtime = sourceMtime, sourceSize = sourceSize))
         }
         if (!claimed) return
         clients[path] = client
-        launchRun(app, client, name, path, isApk, run, resume = false)
+        launchRun(app, client, name, path, isApk, run, resume = false, sourceMtime = sourceMtime, sourceSize = sourceSize)
     }
 
     /** Stops [path]'s transfer but keeps the partial file; [resume] continues from where it stopped. */
@@ -191,7 +198,7 @@ object DownloadManager {
             if (states.value[path] == null) cancelNotification(app, notifyId(path))
             return
         }
-        launchRun(app, client, st.name, path, st.isApk, run, resume = true)
+        launchRun(app, client, st.name, path, st.isApk, run, resume = true, sourceMtime = st.sourceMtime, sourceSize = st.sourceSize)
     }
 
     /**
@@ -224,11 +231,11 @@ object DownloadManager {
         cancelNotification(app, notifyId(path))
     }
 
-    private fun launchRun(app: Context, client: BridgeClient, name: String, path: String, isApk: Boolean, run: Int, resume: Boolean) {
+    private fun launchRun(app: Context, client: BridgeClient, name: String, path: String, isApk: Boolean, run: Int, resume: Boolean, sourceMtime: Long = 0, sourceSize: Long = -1) {
         val previous = jobs[path]
         val job = scope.launch(start = CoroutineStart.LAZY) {
             withContext(NonCancellable) { previous?.join() } // a cancelled or paused run that is still closing its streams
-            download(app, client, name, path, isApk, run, resume)
+            download(app, client, name, path, isApk, run, resume, sourceMtime, sourceSize)
         }
         jobs[path] = job
         job.invokeOnCompletion { jobs.remove(path, job) }
@@ -251,7 +258,7 @@ object DownloadManager {
         if (mine(path, run)?.phase != phase && states.value[path]?.phase != DownloadPhase.Paused) cancelNotification(app, id)
     }
 
-    private suspend fun download(app: Context, client: BridgeClient, name: String, path: String, isApk: Boolean, run: Int, resume: Boolean) {
+    private suspend fun download(app: Context, client: BridgeClient, name: String, path: String, isApk: Boolean, run: Int, resume: Boolean, sourceMtime: Long = 0, sourceSize: Long = -1) {
         val id = notifyId(path)
         val tmp = cacheFile(app, name, path)
         var lastNotify = 0L
@@ -289,7 +296,7 @@ object DownloadManager {
                 done = c != null && c.run == run && c.phase == DownloadPhase.Saving
                 if (done && c != null) m + (path to c.copy(phase = DownloadPhase.Done, savedUri = uri, error = null)) else m
             }
-            if (done) prefs(app).edit().putString(path, uri?.toString().orEmpty()).apply()
+            if (done) prefs(app).edit().putString(path, uri?.toString().orEmpty()).putString("$path#meta", "$sourceMtime:$sourceSize").apply()
             if (!done) {
                 // Cancelled while it was being copied: take the copy back out of Downloads.
                 runCatching { app.contentResolver.delete(uri, null, null) }

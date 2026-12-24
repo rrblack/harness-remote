@@ -186,13 +186,17 @@ fun ChatSidePanel(
         }
     }
 
+    // A saved copy whose computer file has been replaced since (newer mtime or different size): the row
+    // should download again, not reopen the old copy. Unknown mtime/size (pre-1.6.8 saves) counts as current.
+    fun isStale(f: FileEntry, st: DownloadState?): Boolean =
+        st?.phase == DownloadPhase.Done && ((st.sourceMtime > 0 && f.mtime > st.sourceMtime) || (st.sourceSize >= 0 && f.size != st.sourceSize))
     // Row taps: not downloaded (or failed) starts it, downloading or saving cancels it, paused resumes it, saved opens it.
     fun onRowTap(f: FileEntry) {
         val st = downloads[f.path]
-        when (st?.phase) {
-            DownloadPhase.Downloading, DownloadPhase.Saving -> DownloadManager.cancel(context, f.path)
-            DownloadPhase.Paused -> DownloadManager.resume(context, f.path)
-            DownloadPhase.Done -> {
+        when {
+            st?.phase == DownloadPhase.Downloading || st?.phase == DownloadPhase.Saving -> DownloadManager.cancel(context, f.path)
+            st?.phase == DownloadPhase.Paused -> DownloadManager.resume(context, f.path)
+            st?.phase == DownloadPhase.Done && !isStale(f, st) -> {
                 val uri = st.savedUri ?: return
                 if (!openSavedFile(context, uri, f.name) { viewLocal = it }) scope.launch { snackbar.showSnackbar(noAppMessage(f.name)) }
             }
@@ -202,7 +206,7 @@ fun ChatSidePanel(
                     return
                 }
                 // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
-                storageGate { DownloadManager.start(context, client, f.name, f.path) }
+                storageGate { DownloadManager.start(context, client, f.name, f.path, f.mtime, f.size) }
             }
         }
     }
@@ -257,7 +261,10 @@ fun ChatSidePanel(
                     files.isEmpty() -> Text("No files yet in this folder.", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     else -> LazyColumn(Modifier.fillMaxSize()) {
                         items(files, key = { it.path }) { f ->
-                            ArtifactRow(f, isNew = createdAt > 0 && f.mtime >= createdAt && downloads[f.path] == null, state = downloads[f.path]) { onRowTap(f) }
+                            val st = downloads[f.path]
+                            val stale = isStale(f, st)
+                            // A replaced file shows as new again (and downloads fresh on tap); otherwise a saved file is just Saved.
+                            ArtifactRow(f, isNew = stale || (createdAt > 0 && f.mtime >= createdAt && st == null), state = if (stale) null else st) { onRowTap(f) }
                         }
                     }
                 }
