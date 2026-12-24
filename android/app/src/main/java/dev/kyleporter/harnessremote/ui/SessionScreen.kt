@@ -531,8 +531,25 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             return
         }
         val path = localPathOf(u, session?.cwd) ?: return
-        if (fileExtension(path) in VIEWABLE_TEXT_EXTS) viewFile = path
-        else scope.launch { snackbar.showSnackbar("Only text files can be opened here") }
+        if (fileExtension(path) in VIEWABLE_TEXT_EXTS) { viewFile = path; return }
+        // Anything else (an APK, a picture, a PDF…) downloads to the app cache and opens with its app:
+        // an APK goes straight to the installer, no save to Downloads first.
+        scope.launch {
+            val name = baseName(path)
+            val dest = java.io.File(context.cacheDir, "links/${name.hashCode()}-$name")
+            runCatching { client.downloadFile(path, dest) }.onSuccess { f ->
+                try {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", f)
+                    context.startActivity(
+                        if (fileExtension(path) == "apk") installApkIntent(uri)
+                        else android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, mimeForName(name))
+                            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
+                } catch (e: android.content.ActivityNotFoundException) {
+                    error = noAppMessage(name)
+                }
+            }.onFailure { error = it.message }
+        }
     }
 
     val activity = when (val last = items.lastOrNull()) {
