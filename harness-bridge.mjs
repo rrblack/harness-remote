@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.47';
+const VERSION = '1.5.48';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -3180,8 +3180,11 @@ async function routeRequest(req, res) {
     // but a correct type keeps any other viewer happy).
     const head = Buffer.alloc(8);
     const fd = fs.openSync(file, 'r'); fs.readSync(fd, head, 0, 8, 0); fs.closeSync(fd);
+    const isFtyp = head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70; // mp4/mov container
     const mime = head[0] === 0x89 && head[1] === 0x50 ? 'image/png' : head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg'
-      : head[0] === 0x47 && head[1] === 0x49 ? 'image/gif' : head[0] === 0x52 && head[3] === 0x46 ? 'image/webp' : 'image/jpeg';
+      : head[0] === 0x47 && head[1] === 0x49 ? 'image/gif' : head[0] === 0x52 && head[3] === 0x46 ? 'image/webp'
+      : head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3 ? 'video/webm'
+      : isFtyp ? (head[8] === 0x71 && head[9] === 0x74 ? 'video/quicktime' : 'video/mp4') : 'image/jpeg';
     res.writeHead(200, { 'content-type': mime, 'content-length': st.size, 'cache-control': 'private, max-age=86400' });
     const stream = fs.createReadStream(file);
     stream.on('error', () => { try { res.destroy(); } catch {} });

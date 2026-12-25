@@ -191,6 +191,29 @@ fun decodePhotoFile(file: java.io.File): ImageBitmap? = runCatching {
     BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
 }.getOrNull()
 
+/** First frame of [file] as a downsampled poster for the inline video player. Call off the main thread. */
+fun videoPoster(file: java.io.File, maxEdge: Int = 1200): ImageBitmap? = runCatching {
+    val retriever = android.media.MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(file.path)
+        val frame = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return@runCatching null
+        val scale = maxEdge.toFloat() / maxOf(frame.width, frame.height)
+        if (scale >= 1f) frame.asImageBitmap()
+        else Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt().coerceAtLeast(1), (frame.height * scale).toInt().coerceAtLeast(1), true).asImageBitmap()
+    } finally { runCatching { retriever.release() } }
+}.getOrNull()
+
+/** Width/height of a video file from its metadata only. Null when unreadable. */
+fun videoAspectFile(file: java.io.File): Float? = runCatching {
+    val retriever = android.media.MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(file.path)
+        val w = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toFloatOrNull()
+        val h = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toFloatOrNull()
+        if (w != null && h != null && h > 0f) w / h else null
+    } finally { runCatching { retriever.release() } }
+}.getOrNull()
+
 fun decodeThumb(base64: String): ImageBitmap? = runCatching {
     val bytes = Base64.decode(base64, Base64.DEFAULT)
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
