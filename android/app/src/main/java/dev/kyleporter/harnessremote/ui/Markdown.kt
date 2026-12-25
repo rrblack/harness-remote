@@ -27,6 +27,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -509,6 +512,10 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
         }
         if (aspect == null) aspect = withContext(Dispatchers.IO) { videoAspectFile(f) }
         if (poster == null) poster = withContext(Dispatchers.IO) { videoPoster(f) }
+        // Warm the scrub-preview strip now, while the row sits in the chat: by the time the
+        // fullscreen player opens, its bubble already has frames on the very first touch
+        // instead of extracting one under the finger (~1s on a single-keyframe clip).
+        StripCache.warm(f.path)
     }
     val sized = Modifier.fillMaxWidth().aspectRatio((aspect ?: 16f / 9f).coerceIn(0.4f, 2.5f)).heightIn(max = 600.dp)
     val f = file
@@ -566,6 +573,14 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     // duration is known, ascending (early frames are cheap and land first), and the bubble snaps
     // to the nearest one; an on-demand top-up covers spots the strip hasn't reached yet.
     val strip = remember(file) { mutableStateMapOf<Long, ImageBitmap>() }
+    // Seed from the shared cache (warmed from the inline chat row) and keep it topped up while
+    // the player is open, so a first touch never waits on an extraction.
+    LaunchedEffect(file) {
+        while (true) {
+            StripCache.seed(file.path).forEach { (t, bmp) -> if (!strip.containsKey(t)) strip[t] = bmp }
+            kotlinx.coroutines.delay(250)
+        }
+    }
     LaunchedEffect(file, duration > 0L) {
         // Start warming the instant the player opens — waiting for STATE_READY left the first
         // second of a drag without a preview. Provisional length until the real one lands (the
@@ -593,6 +608,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                 }
                                 if (bmp != null) {
                                     withContext(Dispatchers.Main) { strip[t] = bmp }
+                                    StripCache.put(file.path, t, bmp)
                                     made++
                                 }
                             }
@@ -647,7 +663,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 if (wait > 0) kotlinx.coroutines.delay(wait)
                 lastTopUp = System.currentTimeMillis()
                 val bmp = withContext(Dispatchers.IO) { videoFrameAt(file, target) }
-                if (bmp != null) { preview = bmp; strip[target] = bmp }
+                if (bmp != null) { preview = bmp; strip[target] = bmp; StripCache.put(file.path, target, bmp) }
             }
             kotlinx.coroutines.delay(60)
         }
@@ -833,6 +849,68 @@ private fun mediaName(url: String, ext: String): String {
 private fun fmtMs(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
     return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+}
+
+/** Scrub-preview frames shared by file path. The inline chat row warms them while it sits in
+ *  the transcript; the fullscreen player seeds from the cache at open, so the bubble shows on
+ *  the very first touch instead of extracting a frame under the finger. Oldest paths evict
+ *  past MAX_FILES; at most MAX_WARMING videos warm at once so scrolling the chat doesn't turn
+ *  into a decode storm. */
+private object StripCache {
+    private const val STRIP_STEP_MS = 750L
+    private const val MAX_FILES = 3
+    private const val MAX_WARMING = 2
+    private val warming = HashSet<String>()
+    private val stripScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val order = ArrayDeque<String>()
+    private val maps = HashMap<String, HashMap<Long, ImageBitmap>>()
+
+    private fun mapFor(path: String): HashMap<Long, ImageBitmap> = synchronized(this) {
+        maps.getOrPut(path) {
+            order.addLast(path)
+            while (order.size > MAX_FILES) maps.remove(order.removeFirst())
+            HashMap()
+        }
+    }
+
+    /** A copy of [path]'s warmed frames so far. */
+    fun seed(path: String): Map<Long, ImageBitmap> = synchronized(this) { HashMap(mapFor(path)) }
+
+    fun put(path: String, t: Long, bmp: ImageBitmap) = synchronized(this) { mapFor(path)[t] = bmp }
+
+    /** Warm [path]'s frames in the background, skipping anything already cached. */
+    fun warm(path: String) {
+        synchronized(this) { if (warming.size >= MAX_WARMING || warming.contains(path)) return }
+        warming.add(path)
+        stripScope.launch {
+            try {
+                val dur = runCatching {
+                    val r0 = android.media.MediaMetadataRetriever()
+                    try { r0.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L }
+                    finally { runCatching { r0.release() } }
+                }.getOrNull() ?: 0L
+                val bound = if (dur > 0L) dur else 12_000L
+                val have = synchronized(this@StripCache) { HashMap(mapFor(path)) }
+                val r = android.media.MediaMetadataRetriever()
+                try {
+                    r.setDataSource(path)
+                    var t = 0L
+                    while (t <= bound) {
+                        if (!have.containsKey(t)) {
+                            val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                            if (f != null) {
+                                val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
+                                    android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+                                }
+                                if (bmp != null) { have[t] = bmp; put(path, t, bmp) }
+                            }
+                        }
+                        t += STRIP_STEP_MS
+                    }
+                } finally { runCatching { r.release() } }
+            } finally { synchronized(this@StripCache) { warming.remove(path) } }
+        }
+    }
 }
 
 /** The frame at [timeMs] of [file], downsampled for a scrub-preview bubble. Call off the main thread.
