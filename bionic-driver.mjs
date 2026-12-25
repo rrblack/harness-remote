@@ -351,8 +351,9 @@ const AGENT = String.raw`(function (ID, BINDING) {
   // allProjects takes a void parameter: undefined, not {}.
   A.launcherSignal = (name, ms) => signalOnce('launcher', name, undefined, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
   // The MCP draft an installMcp/updateMcp elicitation asks about (its state carries the config
-  // confirmMCPConfigurationDraft takes). This PC is the "local" device.
-  A.mcpDraft = (draftId) => signalOnce('settings', 'mcpConfigurationDraft', { draftId, deviceIdentifier: 'local' }, 10000)
+  // confirmMCPConfigurationDraft takes). No deviceIdentifier: Bionic's local UI passes none
+  // (the field is optional); passing 'local' parsed fine but the backend never emitted for it.
+  A.mcpDraft = (draftId) => signalOnce('settings', 'mcpConfigurationDraft', { draftId }, 10000)
     .then((v) => JSON.parse(JSON.stringify(v)));
 
   // The chats the Bionic UI lists for a project. itemsBySessionId is a Map.
@@ -2949,7 +2950,7 @@ async function answerFor(m, r) {
       const state = await agent('mcpDraft', m.draftId);
       const config = state && state.config;
       if (!config) throw new Error('the MCP draft is not ready yet');
-      const serverId = await agent('settingsRpc', 'confirmMCPConfigurationDraft', { draftId: m.draftId, config, deviceIdentifier: 'local' });
+      const serverId = await agent('settingsRpc', 'confirmMCPConfigurationDraft', { draftId: m.draftId, config });
       return { type: m.mcpType, serverId };
     }
     default: return null;
