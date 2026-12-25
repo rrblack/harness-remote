@@ -501,9 +501,9 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
     // Fade the poster in when it arrives instead of letting it pop over the black box.
     val posterFade by animateFloatAsState(if (poster != null) 1f else 0f, tween(200), label = "poster fade")
-    // The 1.6.18 player, verbatim: it worked. The 1.6.19 inline MediaController (and the 1.6.20
-    // rework around it) is what the chat crashes trace back to; scrubbing lives in the fullscreen
-    // dialog, whose MediaController has always been fine.
+    // The 1.6.18 player, verbatim: it worked. The 1.6.19/1.6.20 inline MediaController crashed the
+    // chat: addView() on a MediaController throws (its constructor already parents it to its own
+    // internal window). Scrubbing lives in the fullscreen dialog instead.
     val context = LocalContext.current
     var playing by remember(file) { mutableStateOf(false) }
     val view = remember(file) {
@@ -546,8 +546,11 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 android.widget.FrameLayout(ctx).apply {
                     val player = android.widget.VideoView(ctx)
                     addView(player, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    // Never addView() the controller: its constructor already parents it to its own
+                    // internal PhoneWindow (initFloatingWindow -> setContentView(this)) and it floats
+                    // above the anchor via WindowManager. addView() here throws
+                    // "The specified child already has a parent" — that is the video-dialog crash.
                     val controller = android.widget.MediaController(ctx).apply { setAnchorView(player) }
-                    addView(controller)
                     player.setMediaController(controller)
                     player.setVideoPath(file.path)
                     player.start()
