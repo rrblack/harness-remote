@@ -106,6 +106,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -127,6 +128,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.Route
 import dev.kyleporter.harnessremote.net.BridgeClient
@@ -1544,19 +1546,29 @@ private suspend fun writeMediaSave(context: Context, save: MediaSave, uri: Uri) 
 }
 
 /** The long-press menu on a chat media: straight to the Downloads folder, or the system's
- *  pick-a-location dialog (any folder the Files app can reach, name changeable there). */
+ *  pick-a-location dialog (any folder the Files app can reach, name changeable there). A compact
+ *  custom dialog — the M3 AlertDialog's roomy 24dp padding was too bulky for a three-item menu. */
 @Composable
 private fun MediaSaveDialog(save: MediaSave, onDownloads: () -> Unit, onPickLocation: () -> Unit, onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(save.name, color = OffWhite, fontSize = 14.sp, maxLines = 2) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TextButton(onClick = onDownloads) { Text("Save to Downloads") }
-                TextButton(onClick = onPickLocation) { Text("Pick where to save") }
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(color = SurfaceHigh, shape = RoundedCornerShape(14.dp), shadowElevation = 10.dp) {
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+                Text(save.name, color = OffWhite, fontSize = 13.sp, maxLines = 2)
+                Spacer(Modifier.height(6.dp))
+                TextButton(
+                    onClick = onDownloads, modifier = Modifier.fillMaxWidth().height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("Save to Downloads", fontSize = 14.sp) }
+                TextButton(
+                    onClick = onPickLocation, modifier = Modifier.fillMaxWidth().height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("Pick where to save", fontSize = 14.sp) }
+                Spacer(Modifier.height(2.dp))
+                TextButton(
+                    onClick = onDismiss, modifier = Modifier.fillMaxWidth().height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) { Text("Cancel", color = Gray, fontSize = 14.sp) }
             }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Gray) } },
-    )
+        }
+    }
 }

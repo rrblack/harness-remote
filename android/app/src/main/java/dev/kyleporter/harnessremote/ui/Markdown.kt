@@ -50,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -558,6 +559,40 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     var scrubbing by remember(file) { mutableStateOf(false) }
     var scrubPos by remember(file) { mutableStateOf(0L) }
     var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
+    // Frames for the scrub bubble, keyed by time. These clips carry a single keyframe at t=0
+    // (ffprobe-verified on the ComfyUI outputs), so fetching the frame at time t decodes forward
+    // from 0 every time — far too slow to do per finger move. Pre-extract a strip once the
+    // duration is known, ascending (early frames are cheap and land first), and the bubble snaps
+    // to the nearest one; an on-demand top-up covers spots the strip hasn't reached yet.
+    val strip = remember(file) { mutableStateMapOf<Long, ImageBitmap>() }
+    LaunchedEffect(file, duration > 0L) {
+        if (duration <= 0L) return@LaunchedEffect
+        val step = 750L
+        val n = (duration / step).toInt().coerceIn(3, 19) + 1
+        withContext(Dispatchers.IO) {
+            val r = android.media.MediaMetadataRetriever()
+            try {
+                r.setDataSource(file.path)
+                var t = 0L
+                var made = 0
+                while (made < n) {
+                    val f = r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: break
+                    val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
+                        android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+                    } ?: break
+                    withContext(Dispatchers.Main) { strip[t] = bmp }
+                    made++
+                    t += step
+                }
+            } finally { runCatching { r.release() } }
+        }
+    }
+    // The strip frame nearest [posMs], or null when the strip hasn't come close enough to be
+    // useful (then the on-demand extraction below is the bubble's source).
+    fun stripFrameAt(posMs: Long): ImageBitmap? {
+        val near = strip.keys.minByOrNull { abs(it - posMs) } ?: return null
+        return if (abs(near - posMs) <= 500L) strip[near] else null
+    }
     LaunchedEffect(file) {
         exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
         exo.prepare()
@@ -580,16 +615,19 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
             kotlinx.coroutines.delay(250)
         }
     }
-    // Frame under the finger: one extraction the moment the drag starts, then debounced —
-    // re-extract only once the drag pauses for 150ms, not on every tick.
-    LaunchedEffect(scrubbing) {
-        if (!scrubbing) return@LaunchedEffect
-        preview = withContext(Dispatchers.IO) { videoFrameAt(file, scrubPos) }
-    }
+    // Frame under the finger: the strip supplies it instantly once warm; while the strip is
+    // still catching up, top up on demand — at most one extraction per 150ms, so a fast drag
+    // keeps updating the bubble instead of freezing on the first frame.
+    var lastTopUp by remember(file) { mutableStateOf(0L) }
     LaunchedEffect(scrubbing, scrubPos) {
         if (!scrubbing) return@LaunchedEffect
-        kotlinx.coroutines.delay(150)
-        preview = withContext(Dispatchers.IO) { videoFrameAt(file, scrubPos) }
+        if (stripFrameAt(scrubPos) != null) return@LaunchedEffect
+        val wait = 150L - (System.currentTimeMillis() - lastTopUp)
+        if (wait > 0) kotlinx.coroutines.delay(wait)
+        lastTopUp = System.currentTimeMillis()
+        val target = scrubPos
+        val bmp = withContext(Dispatchers.IO) { videoFrameAt(file, target) }
+        if (bmp != null && scrubPos == target) preview = bmp
     }
     val density = LocalDensity.current
     // Default decorFitsSystemWindows on purpose: opting out made the back gesture land in the wrong
@@ -665,8 +703,8 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 Modifier.fillMaxWidth().align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                val pv = preview
-                if (scrubbing && pv != null) {
+                val pv = if (scrubbing) stripFrameAt(scrubPos) ?: preview else null
+                if (pv != null) {
                     Column(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Image(pv, null, Modifier.height(150.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
                         Text(fmtMs(scrubPos), color = Color.White, fontSize = 12.sp)
@@ -711,7 +749,15 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                         ((x / size.width).coerceIn(0f, 1f) * duration).toLong()
                                     scrubbing = true
                                     scrubPos = valueAt(down.position.x)
+                                    // These clips have one keyframe at t=0, so every seek decodes
+                                    // forward from the start — a slow drag is one decode storm, and
+                                    // the ~1s stall after release was the final seek restarting that
+                                    // decode. Throttle live-seeks to ~4/s so each one can actually
+                                    // finish, and remember the target so release can skip the seek
+                                    // when the player is already decoding to (about) this spot: the
+                                    // in-flight decode completes and playback resumes immediately.
                                     var lastLive = 0L
+                                    var lastLiveTarget = -1L
                                     while (true) {
                                         val ev = awaitPointerEvent()
                                         val ch = ev.changes.first()
@@ -719,14 +765,12 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                         val v = valueAt(ch.position.x)
                                         if (v != scrubPos) {
                                             scrubPos = v
-                                            // Live-seek while dragging (throttled to ~8/s) so the
-                                            // picture follows the finger instead of waiting for release.
                                             val now = System.currentTimeMillis()
-                                            if (now - lastLive > 120) { lastLive = now; exo.seekTo(scrubPos) }
+                                            if (now - lastLive > 250) { lastLive = now; lastLiveTarget = scrubPos; exo.seekTo(scrubPos) }
                                         }
                                         ch.consume()
                                     }
-                                    exo.seekTo(scrubPos)
+                                    if (lastLiveTarget < 0L || abs(lastLiveTarget - scrubPos) > 300L) exo.seekTo(scrubPos)
                                     pos = scrubPos
                                     scrubbing = false
                                     preview = null
@@ -769,12 +813,15 @@ private fun fmtMs(ms: Long): String {
     return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
 }
 
-/** The frame at [timeMs] of [file], downsampled for a scrub-preview bubble. Call off the main thread. */
+/** The frame at [timeMs] of [file], downsampled for a scrub-preview bubble. Call off the main thread.
+ *  OPTION_CLOSEST, not OPTION_CLOSEST_SYNC: the generated clips have a single keyframe at t=0, so
+ *  a sync snap returned frame 0 no matter where the finger was (the "bubble only shows one image"
+ *  bug); CLOSEST decodes forward to the exact frame. */
 private fun videoFrameAt(file: File, timeMs: Long, maxEdge: Int = 360): ImageBitmap? = runCatching {
     val r = android.media.MediaMetadataRetriever()
     try {
         r.setDataSource(file.path)
-        val f = r.getFrameAtTime(timeMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        val f = r.getFrameAtTime(timeMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
             ?: return@runCatching null
         filteredDownsample(f.width, f.height, maxEdge) { sample ->
             android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
