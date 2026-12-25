@@ -316,7 +316,8 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
             if (file != cached) file = cached // tap-to-zoom needs it even when the bitmap is cached
         }
     }
-    // GIFs animate in chat (a bitmap decode would freeze the first frame).
+    // GIFs animate in chat (a bitmap decode would freeze the first frame). A file that is named
+    // .gif but does not really decode as one takes the static picture path instead.
     val isGif = url.substringBefore('?').substringBefore('#').substringAfterLast('.', "").equals("gif", true) ||
         url.startsWith("data:image/gif", ignoreCase = true)
     var gifBytes by remember(url) { mutableStateOf<ByteArray?>(null) }
@@ -333,7 +334,17 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
             else null
             if (bytes != null) {
                 if (aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
-                gifBytes = bytes
+                val animatable = withContext(Dispatchers.Default) {
+                    runCatching {
+                        val m = android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size)
+                        m != null && m.width() > 0 && m.height() > 0
+                    }.getOrDefault(false)
+                }
+                if (animatable) gifBytes = bytes
+                else {
+                    val decoded = withContext(Dispatchers.IO) { decodeDownsampled(bytes, 1200) }
+                    if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) } else failed = true
+                }
             } else failed = true
             return@LaunchedEffect
         }
@@ -378,8 +389,9 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     }
 }
 
-/** Animated GIF in chat, drawn frame-by-frame with [android.graphics.Movie]. Static images use
- *  the bitmap path instead; only GIFs pay the per-frame redraw. */
+/** Animated GIF in chat, drawn frame-by-frame with [android.graphics.Movie]. Only composed once the
+ *  bytes are verified to decode (see [MarkdownImage]); frames are capped at 720 px so a huge GIF
+ *  cannot OOM the app, and every draw is guarded. */
 @Composable
 private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifier) {
     val movie = remember(bytes) { runCatching { android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() }
@@ -391,15 +403,14 @@ private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifie
             kotlinx.coroutines.delay(33)
         }
     }
-    if (movie == null) {
+    if (movie == null || movie.width() <= 0 || movie.height() <= 0) {
         Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
         return
     }
-    if (movie.width() <= 0 || movie.height() <= 0) {
-        Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
-        return
-    }
-    val frameBitmap = remember(movie) { runCatching { android.graphics.Bitmap.createBitmap(movie.width(), movie.height(), android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
+    val scale = minOf(1f, 720f / maxOf(movie.width(), movie.height()))
+    val fw = (movie.width() * scale).toInt().coerceAtLeast(1)
+    val fh = (movie.height() * scale).toInt().coerceAtLeast(1)
+    val frameBitmap = remember(movie, fw, fh) { runCatching { android.graphics.Bitmap.createBitmap(fw, fh, android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
     if (frameBitmap == null) {
         Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
         return
@@ -408,6 +419,7 @@ private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifie
         runCatching {
             val c = android.graphics.Canvas(frameBitmap)
             c.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+            c.scale(scale, scale)
             movie.setTime(frameTime.toInt())
             movie.draw(c, 0f, 0f)
         }
@@ -459,36 +471,32 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 
 @Composable
 private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
+    // The 1.6.18 player, verbatim: it worked. The 1.6.19 inline MediaController (and the 1.6.20
+    // rework around it) is what the chat crashes trace back to; scrubbing lives in the fullscreen
+    // dialog, whose MediaController has always been fine.
     val context = LocalContext.current
-    var prepared by remember(file) { mutableStateOf(false) }
+    var playing by remember(file) { mutableStateOf(false) }
+    val view = remember(file) {
+        android.widget.VideoView(context).apply {
+            setOnCompletionListener { playing = false }
+            setOnErrorListener { _, _, _ -> playing = false; true }
+        }
+    }
     var loadedPath by remember(file) { mutableStateOf<String?>(null) }
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
-        // Factory creates a fresh view every time; never remember() a View and hand it to
-        // AndroidView (recycling the row re-parents a still-attached view and crashes).
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                android.widget.FrameLayout(ctx).apply {
-                    val player = android.widget.VideoView(ctx)
-                    addView(player, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
-                    val controller = android.widget.MediaController(ctx).apply { setAnchorView(player) }
-                    addView(controller)
-                    player.setMediaController(controller)
-                    player.setOnPreparedListener { prepared = true }
-                    tag = player
+        AndroidView(modifier = Modifier.fillMaxSize(), factory = { view }, update = {
+            if (loadedPath != file.path) { it.setVideoPath(file.path); loadedPath = file.path; playing = false }
+        }, onRelease = { it.stopPlayback() })
+        // Poster until first play, then a tap toggles play/pause.
+        Box(Modifier.fillMaxSize().clickable {
+            if (view.isPlaying) view.pause() else view.start()
+            playing = view.isPlaying
+        }) {
+            if (!playing && poster != null) Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            if (!playing) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
                 }
-            },
-            update = { container ->
-                val player = container.tag as? android.widget.VideoView
-                if (player != null && loadedPath != file.path) { player.setVideoPath(file.path); loadedPath = file.path; prepared = false }
-            },
-            onRelease = { (it.tag as? android.widget.VideoView)?.stopPlayback() },
-        )
-        // Poster while the first frame loads; non-interactive so taps reach the player controls.
-        if (!prepared && poster != null) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
             }
         }
         if (onExpand != null) {
