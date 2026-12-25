@@ -1870,7 +1870,7 @@ function saveApproval(command) {
   // --approve-by-req from the denial record, or by the phone's "allow always" where it is offered), and
   // classifyCommand consults the list on the destructive path too, so an approved rm -rf runs without the
   // reviewer. Catastrophic tools (disk/boot) stay unapprovable no matter who says yes.
-  if (!cmd || CATASTROPHIC_RE.test(cmd)) return false;
+  if (!cmd || CATASTROPHIC_RE.test(cmd) || SYSTEM32_RE.test(cmd)) return false;
   const a = loadApprovals();
   const now = Date.now();
   a.exact[cmd] = { at: now };
@@ -1927,6 +1927,9 @@ const CATASTROPHIC_PATHS = [HOME_DIR, path.dirname(HOME_DIR), LMS_DIR, WIN_DIR, 
   path.join(HOME_DIR, 'Documents'), path.join(HOME_DIR, 'Desktop'), path.join(HOME_DIR, 'Downloads'), path.join(HOME_DIR, 'AppData')];
 const DELETE_HEADS = new Set(['rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri', 'unlink', 'shred', 'clear-content']);
 const CATASTROPHIC_RE = /(^|[\s;&|(])(format|format-volume|diskpart|mkfs[\w.]*|wipefs|fdisk|clear-disk|initialize-disk|remove-partition|bcdedit|vssadmin|wbadmin)(\.exe)?(\s|$)|\bcipher(\.exe)?\s+\/w|\bdd\s[^|;&]*\bof=\/dev\/|physicaldrive/i;
+// Kyle's hard rule (2026-12-26): anything under System32 (or its 32-bit sibling SysWOW64) is a hard deny no
+// matter what: no approvals entry, no --approve-by-req, no reviewer allow and no phone "allow always" unlocks it.
+const SYSTEM32_RE = /[\\/]sys(?:tem)?32(?:[\\/]|$)|[\\/]syswow64(?:[\\/]|$)/i;
 const PS_VALUE_PARAMS = /^-(include|exclude|filter|erroraction|ea|credential|stream|errorvariable|ev|outvariable|ov)$/i;
 
 const normPath = (p) => path.resolve(p).replace(/[\\/]+$/, '').toLowerCase();
@@ -1988,6 +1991,7 @@ function zoneOf(abs) {
   const dir = glob ? abs.slice(0, abs.search(/[*?[]/)).replace(/[\\/][^\\/]*$/, '') || abs : abs;
   const subject = glob ? dir : abs;
   if (/^[a-z]:\\?$/i.test(subject) || CATASTROPHIC_PATHS.some((p) => samePath(subject, p))) return { zone: 'catastrophic', path: abs };
+  if (SYSTEM32_RE.test(subject)) return { zone: 'catastrophic', path: abs, why: 'system32 hard deny' };
   for (const z of SAFE_ZONES) {
     if (samePath(subject, z) && glob) return { zone: 'protected', path: abs, why: 'everything in a safe-zone root' };
     if (!isInside(subject, z) && !(glob && samePath(subject, z))) continue;
@@ -2563,6 +2567,9 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
     return { action: 'review', reason: `risky: ${risk.why}`, level: 'risky' };
   }
   if (CATASTROPHIC_RE.test(command)) return { action: 'deny', reason: 'catastrophic: disk, boot or backup tool', level: 'destructive' };
+  // System32 backstop: a non-read-only command that touches a system32/syswow64 path is denied before targets
+  // are resolved and before any approvals entry is consulted, so a hand-written entry can never unlock it.
+  if (!isReadOnlyCommand(command) && SYSTEM32_RE.test(command)) return { action: 'deny', reason: 'catastrophic: system32 path (hard deny, never approvable)', level: 'destructive' };
   const t = deleteTargets(command, cwd);
   const cat = t.targets.find((x) => x.zone === 'catastrophic');
   if (cat) return { action: 'deny', reason: `catastrophic: deletes ${cat.path}`, level: 'destructive' };
@@ -2723,6 +2730,7 @@ function shortWhy(d) {
   const r = String((d && d.reason) || '');
   const rv = r.match(/reviewer (?:allow|deny): (?:[\w./-]+: )?(.*)$/);
   if (rv) return `reviewer: ${clip(rv[1], 400)}`;
+  if (/^catastrophic: system32/.test(r)) return 'system32 hard deny';
   if (/^catastrophic: disk/.test(r)) return 'disk or boot tool';
   if (/^catastrophic/.test(r)) return 'protected system or user folder';
   if (/^safe zone/.test(r)) return 'safe folder';
@@ -2759,7 +2767,8 @@ const denyText = (d, command, cwd, requestId = '') => {
   let t = `Blocked by the guard: ${commandEssence(command, cwd)} (${shortWhy(d)}). Do not retry or work around it; if it is really needed, tell the user what you wanted to do and why.`;
   // The yes-path, spelled out so an agent that sees this deny never has to guess: Kyle's yes in chat reaches the
   // guard only as an exact approvals entry, so the entry has to be written before the retry.
-  if (requestId && (d.level === 'destructive' || /reviewer|destructive|approved list/.test(String(d.reason || '')))) {
+  if (SYSTEM32_RE.test(command)) t += ' system32 (and syswow64) is a hard deny: no approvals entry, --approve-by-req, allow-always or reviewer verdict unlocks it, ever.';
+  else if (requestId && (d.level === 'destructive' || /reviewer|destructive|approved list/.test(String(d.reason || '')))) {
     t += ` Yes-path once the user says yes in chat: run node "${DRIVER_SELF}" --approve-by-req ${requestId} "approved by Kyle in chat", then retry this exact command verbatim; the exact entry now also allows it on the destructive path.`;
   }
   return t;
