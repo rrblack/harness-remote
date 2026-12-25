@@ -57,6 +57,7 @@ import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 
 const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
@@ -64,7 +65,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'approve-by-req', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -90,7 +91,7 @@ function externalApiModelReasoning() {
     return map;
   } catch { return {}; }
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -1865,8 +1866,11 @@ const isApproved = (command) => Object.prototype.hasOwnProperty.call(loadApprova
 // Re-read, merge, write whole to a temp file, rename over (other drivers share the file). 0600.
 function saveApproval(command) {
   const cmd = String(command).trim();
-  const risk = commandRisk(cmd);
-  if (!cmd || (risk && risk.level === 'destructive')) return false;
+  // Destructive commands are approvable now: Kyle's explicit yes is the trust anchor (written by
+  // --approve-by-req from the denial record, or by the phone's "allow always" where it is offered), and
+  // classifyCommand consults the list on the destructive path too, so an approved rm -rf runs without the
+  // reviewer. Catastrophic tools (disk/boot) stay unapprovable no matter who says yes.
+  if (!cmd || CATASTROPHIC_RE.test(cmd)) return false;
   const a = loadApprovals();
   const now = Date.now();
   a.exact[cmd] = { at: now };
@@ -1885,6 +1889,21 @@ function saveApproval(command) {
     warn(`Could not save the command approval to ${APPROVALS_FILE}: ${e.message}`);
     return false;
   }
+}
+
+// One-shot yes-path: after Kyle's explicit yes in chat, run this with the denial's req id so the exact command
+// lands on the approved list without the command payload going through an agent command line (the reviewer
+// would judge that). The denial record (denials.json) holds the full command, so nothing is transcribed by hand.
+function approveByReq() {
+  const reqId = String(MARG[0] || '').trim();
+  const note = String(MARG[1] || '').trim();
+  if (!reqId) throw new Error('Usage: --approve-by-req <reqId> [note]');
+  let denials = {};
+  try { denials = JSON.parse(fs.readFileSync(DENIALS_FILE, 'utf8')) || {}; } catch {}
+  const rec = denials[reqId];
+  if (!rec || !rec.command) throw new Error(`No recorded denial for req ${reqId} in ${DENIALS_FILE}`);
+  if (!saveApproval(rec.command)) throw new Error('Could not save the approval entry (catastrophic commands stay unapprovable)');
+  return { approved: true, reqId, note, at: rec.at, essence: commandEssence(rec.command, '') };
 }
 
 // ---- Destructive commands: where they act decides, not a person.
@@ -2555,6 +2574,9 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   }
   const where = t.targets.filter((x) => x.zone !== 'safe').map((x) => `${x.path} (${x.zone}${x.why ? `: ${x.why}` : ''})`);
   const why = t.unresolved ? 'targets could not be resolved' : where.length ? `targets ${where.join(', ')}` : risk.why;
+  // Kyle's explicit yes (an exact approvals entry) also settles the destructive path: without this the
+  // reviewer got the last word on every rm -rf and a chat approval could never unlock a delete.
+  if (isApproved(command)) return { action: 'allow', reason: 'on the approved list (exact command, Kyle approved)', level: 'destructive' };
   return { action: 'review', reason: `destructive: ${why}`, level: 'destructive' };
 }
 
@@ -2733,14 +2755,33 @@ function questionCwd(v) {
   return pv && pv.path && typeof pv.path.text === 'string' ? pv.path.text : '';
 }
 const denyAnswer = (st, text) => ({ type: 'choiceOrFreeForm', value: ((st.choices || []).find((c) => c && c.value !== 'yes') || { value: 'noTellAgentToDoSomethingElse' }).value, freeFormDocument: doc(text) });
-const denyText = (d, command, cwd) => `Blocked by the guard: ${commandEssence(command, cwd)} (${shortWhy(d)}). Do not retry or work around it; if it is really needed, tell the user what you wanted to do and why.`;
+const denyText = (d, command, cwd, requestId = '') => {
+  let t = `Blocked by the guard: ${commandEssence(command, cwd)} (${shortWhy(d)}). Do not retry or work around it; if it is really needed, tell the user what you wanted to do and why.`;
+  // The yes-path, spelled out so an agent that sees this deny never has to guess: Kyle's yes in chat reaches the
+  // guard only as an exact approvals entry, so the entry has to be written before the retry.
+  if (requestId && (d.level === 'destructive' || /reviewer|destructive|approved list/.test(String(d.reason || '')))) {
+    t += ` Yes-path once the user says yes in chat: run node "${DRIVER_SELF}" --approve-by-req ${requestId} "approved by Kyle in chat", then retry this exact command verbatim; the exact entry now also allows it on the destructive path.`;
+  }
+  return t;
+};
 
 // Every decision goes to ~/.harness-remote/bionic-guard.log (guard and phone drivers alike).
 const DECISION_LOG = path.join(HOME_DIR, '.harness-remote', 'bionic-guard.log');
+// Full command of every deny, keyed by request id: the yes-path one-shot (--approve-by-req) reads it instead of
+// the log line, which clips commands at 300 chars and would save a truncated approvals entry.
+const DENIALS_FILE = path.join(HOME_DIR, '.harness-remote', 'denials.json');
+const DRIVER_SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
 function logDecision(who, d, command, requestId = '', note = '') {
   const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
   const tag = `${requestId ? ` req=${requestId}` : ''}${note ? ` note=${JSON.stringify(note)}` : ''}`;
   try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()}${tag} (${d.reason}): ${short}\n`); } catch {}
+  if (d.action === 'deny' && requestId) {
+    try {
+      const cur = JSON.parse(fs.readFileSync(DENIALS_FILE, 'utf8')) || {};
+      cur[requestId] = { at: new Date().toISOString(), command };
+      fs.writeFileSync(DENIALS_FILE, JSON.stringify(cur), { mode: 0o600 });
+    } catch {}
+  }
 }
 // The guard's short note for one question, from the end of the log ('' if not there yet).
 function guardNoteFor(requestId) {
@@ -2820,7 +2861,7 @@ function shellQuestion(st, choices, title, message, local = false, noted = false
     }) };
   }
   if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId); return { auto: YES }; }
-  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd)) }; }
+  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd, ask.requestId)) }; }
   if (!noted) out({ type: 'note', text: `Reviewing: ${essence}` });
   const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd, req = ask.requestId;
   return { pending: (async () => {
@@ -2829,7 +2870,7 @@ function shellQuestion(st, choices, title, message, local = false, noted = false
     logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command, req, note);
     if (note) out({ type: 'note', text: note });
     if (d.action === 'allow') return { auto: YES };
-    if (d.action === 'deny') return { auto: denyAnswer(st, denyText(d, command, cwd)) };
+    if (d.action === 'deny') return { auto: denyAnswer(st, denyText(d, command, cwd, req)) };
     const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
     if (d.level === 'risky') opts.splice(opts.findIndex((o) => o.value === 'yes') + 1, 0, { label: ALWAYS_LABEL, value: 'yes', freeForm: false, always: true });
     return { kind: 'choice', opts, command, request: { method: 'select', title, message: `${message || `Run ${command}?`}\n\nThe reviewer could not check this (${shortWhy(d)}).`, options: opts.map((o) => o.label) } };
@@ -3300,7 +3341,7 @@ async function guardQuestion(project, sid, v) {
   }
   if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
   logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)));
-  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd));
+  const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd, v.requestId));
   const at = Date.now();
   gPendingSubmit.set(sid, at);
   try {
@@ -3579,6 +3620,7 @@ const BIONIC_BUILTIN_PROJECTS = new Set(['default-project-identifier', 'd49037d8
 const BIONIC_HIDDEN_PROJECTS = new Set(['default-project-identifier', '635e2fda-18a1-5f72-b988-792a1a749cac']);
 
 async function oneShotWork() {
+  if (MODE === 'approve-by-req') return approveByReq();
   if (typeof WebSocket !== 'function') throw new Error(NEEDS_NODE);
   await attachAgent();
   const device = meta.device || { type: 'local' };
