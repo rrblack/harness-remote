@@ -7,6 +7,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
@@ -308,10 +309,12 @@ private fun InlineMd(
  * inline, downsampled. Tapping opens it full-screen via [onOpen]; nothing is downloaded to the phone.
  */
 @Composable
-private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit) {
+private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit, onSave: (file: File?, bytes: ByteArray?, name: String) -> Unit) {
     var bmp by remember(url) { mutableStateOf(ImageBitmapCache.get(url)) }
     var file by remember(url) { mutableStateOf<File?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
+    // Raw bytes for the data: urls (no cache file on disk) so a long-press save has something to write.
+    var rawBytes by remember(url) { mutableStateOf<ByteArray?>(null) }
     // Reserve the image's space before it arrives so scrolling doesn't shove the chat around when a
     // picture pops in. Aspect sources, best first: ?w=&h= in the URL, then a synchronous header read of
     // an already-fetched cache file (the scroll-up case), then a header read once a fresh fetch lands.
@@ -364,6 +367,7 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
         if (url.startsWith("data:image/", ignoreCase = true)) {
             val bytes = runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
             if (bytes != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
+            rawBytes = bytes
             val decoded = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
             if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) }
             if (bmp == null) failed = true
@@ -384,12 +388,14 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     val sized = Modifier.fillMaxWidth().aspectRatio(ratio).heightIn(max = 600.dp)
     val b = bmp
     val gb = gifBytes
+    // Tap opens the viewer; long-press offers the save-to-phone menu (SessionScreen owns the menu).
+    val saveName = mediaName(url, if (gb != null) "gif" else "png")
     if (gb != null) {
-        GifImage(gb, alt, sized.clip(RoundedCornerShape(10.dp)).clickable { onOpen(url, file) })
+        GifImage(gb, alt, sized.clip(RoundedCornerShape(10.dp)).combinedClickable(onClick = { onOpen(url, file) }, onLongClick = { onSave(file, gifBytes, saveName) }))
     } else if (b != null) {
         Image(
             b, alt.ifBlank { "Image" },
-            sized.clip(RoundedCornerShape(10.dp)).alpha(fade).clickable { onOpen(url, file) },
+            sized.clip(RoundedCornerShape(10.dp)).alpha(fade).combinedClickable(onClick = { onOpen(url, file) }, onLongClick = { onSave(file, rawBytes, saveName) }),
             contentScale = ContentScale.Fit,
         )
     } else if (failed) {
@@ -469,7 +475,7 @@ fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
  * is downloaded to the phone's storage.
  */
 @Composable
-private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File) -> Unit) {
+private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File) -> Unit, onSave: (file: File, name: String) -> Unit) {
     var file by remember(url) { mutableStateOf<File?>(null) }
     var poster by remember(url) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
@@ -502,7 +508,7 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
     val sized = Modifier.fillMaxWidth().aspectRatio((aspect ?: 16f / 9f).coerceIn(0.4f, 2.5f)).heightIn(max = 600.dp)
     val f = file
     if (f != null) {
-        VideoPlayer(f, sized, poster = poster, onExpand = { onOpen(url, f) })
+        VideoPlayer(f, sized, poster = poster, onExpand = { onOpen(url, f) }, onLongPress = { onSave(f, mediaName(url, "mp4")) })
     } else if (failed) {
         Text((if (alt.isNotBlank()) alt else "Video") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
     } else {
@@ -511,11 +517,15 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 }
 
 @Composable
-private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
+private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null, onLongPress: (() -> Unit)? = null) {
     // A poster preview with a play affordance: tapping the video opens the fullscreen player (the
     // requested default), so there is no inline VideoView and no separate expand icon anymore.
+    // Long-press opens the save-to-phone menu.
     val posterFade by animateFloatAsState(if (poster != null) 1f else 0f, tween(200), label = "poster fade")
-    Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black).clickable { onExpand?.invoke() }) {
+    Box(
+        modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black)
+            .combinedClickable(onClick = { onExpand?.invoke() }, onLongClick = { onLongPress?.invoke() })
+    ) {
         if (poster != null) Image(poster, null, Modifier.fillMaxSize().alpha(posterFade), contentScale = ContentScale.Fit)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
@@ -558,8 +568,12 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
             kotlinx.coroutines.delay(250)
         }
     }
-    // While the finger is on the scrubber, show the frame at that second (debounced: extract once
-    // the drag pauses, not on every tick).
+    // Frame under the finger: one extraction the moment the drag starts, then debounced —
+    // re-extract only once the drag pauses for 150ms, not on every tick.
+    LaunchedEffect(scrubbing) {
+        if (!scrubbing) return@LaunchedEffect
+        preview = withContext(Dispatchers.IO) { videoFrameAt(file, scrubPos) }
+    }
     LaunchedEffect(scrubbing, scrubPos) {
         if (!scrubbing) return@LaunchedEffect
         kotlinx.coroutines.delay(150)
@@ -639,7 +653,10 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                     ctl.toggle()
                                     val p = ctl.player
                                     if (p != null) {
-                                        val cur = runCatching { p.currentPosition.toLong() }.getOrDefault(pos)
+                                        // Skip from the UI's own position, not player.currentPosition:
+                                        // right after a seek the player still reports the old spot,
+                                        // which made the skip land relative to where we came from.
+                                        val cur = pos
                                         val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
                                         val target = (cur + delta).coerceIn(0L, ctl.duration.coerceAtLeast(0L))
                                         ctl.seek(target)
@@ -712,11 +729,19 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                         ((x / size.width).coerceIn(0f, 1f) * duration).toLong()
                                     scrubbing = true
                                     scrubPos = valueAt(down.position.x)
+                                    var lastLive = 0L
                                     while (true) {
                                         val ev = awaitPointerEvent()
                                         val ch = ev.changes.first()
                                         if (!ch.pressed) break
-                                        scrubPos = valueAt(ch.position.x)
+                                        val v = valueAt(ch.position.x)
+                                        if (v != scrubPos) {
+                                            scrubPos = v
+                                            // Live-seek while dragging (throttled to ~8/s) so the
+                                            // picture follows the finger instead of waiting for release.
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastLive > 120) { lastLive = now; ctl.seek(scrubPos) }
+                                        }
                                         ch.consume()
                                     }
                                     ctl.seek(scrubPos)
@@ -776,6 +801,13 @@ private class VideoCtl {
     }
 }
 
+/** A sensible filename for a chat media url: its last path segment when it looks like a name,
+ *  else a kind-based default. Windows paths use backslashes, so split on both. */
+private fun mediaName(url: String, ext: String): String {
+    val last = url.substringAfterLast('/').substringAfterLast('\\').substringBefore('?').substringBefore('#')
+    return if (last.contains('.') && last.length <= 120) last else "media.$ext"
+}
+
 /** m:ss from milliseconds. */
 private fun fmtMs(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
@@ -806,6 +838,7 @@ fun MarkdownText(
     imageCacheDir: File? = null,
     onOpenImage: (url: String, file: File?) -> Unit = { _, _ -> },
     onOpenVideo: (url: String, file: File) -> Unit = { _, _ -> },
+    onSaveMedia: (file: File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> },
 ) {
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -853,8 +886,8 @@ fun MarkdownText(
                         }
                     }
                 }
-                is Block.Image -> MarkdownImage(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage)
-                is Block.Video -> MarkdownVideo(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenVideo)
+                is Block.Image -> MarkdownImage(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage) { f, bytes, name -> onSaveMedia(f, bytes, name) }
+                is Block.Video -> MarkdownVideo(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenVideo) { f, name -> onSaveMedia(f, null, name) }
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
         }
