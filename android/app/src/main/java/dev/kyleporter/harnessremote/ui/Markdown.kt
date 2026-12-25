@@ -390,10 +390,10 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
 }
 
 /** Animated GIF in chat, drawn frame-by-frame with [android.graphics.Movie]. Only composed once the
- *  bytes are verified to decode (see [MarkdownImage]); frames are capped at 720 px so a huge GIF
- *  cannot OOM the app, and every draw is guarded. */
+ *  bytes are verified to decode (see [MarkdownImage]); frames are capped so a huge GIF cannot OOM
+ *  the app (720 px inline, more in the fullscreen viewer), and every draw is guarded. */
 @Composable
-private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifier) {
+internal fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifier, maxEdge: Int = 720) {
     val movie = remember(bytes) { runCatching { android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() }
     var frameTime by remember(bytes) { mutableStateOf(0L) }
     LaunchedEffect(movie) {
@@ -407,7 +407,7 @@ private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifie
         Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
         return
     }
-    val scale = minOf(1f, 720f / maxOf(movie.width(), movie.height()))
+    val scale = minOf(1f, maxEdge.toFloat() / maxOf(movie.width(), movie.height()))
     val fw = (movie.width() * scale).toInt().coerceAtLeast(1)
     val fh = (movie.height() * scale).toInt().coerceAtLeast(1)
     val frameBitmap = remember(movie, fw, fh) { runCatching { android.graphics.Bitmap.createBitmap(fw, fh, android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
@@ -426,6 +426,28 @@ private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifie
         frameBitmap.asImageBitmap()
     }
     Image(frame, alt.ifBlank { "GIF" }, modifier, contentScale = ContentScale.Fit)
+}
+
+/** Full-screen animated GIF viewer: the GIF plays here at screen size (not a frozen first frame
+ *  like the photo viewer would show). Tap anywhere or the close button dismisses. */
+@Composable
+fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
+    var bytes by remember(file) { mutableStateOf<ByteArray?>(null) }
+    LaunchedEffect(file) {
+        bytes = withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() }
+    }
+    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            val b = bytes
+            if (b != null) GifImage(b, "GIF", Modifier.fillMaxSize(), maxEdge = 1280)
+            IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                Icon(Icons.Filled.Close, "Close", tint = Color.White)
+            }
+        }
+    }
 }
 
 /**
@@ -447,7 +469,13 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
         val cached = remember(url, client, sessionId, cacheDir) {
             client.cachedImageFile(url, sessionId, cacheDir)?.takeIf { it.isFile && it.length() > 0 }
         }
-        if (cached != null && file != cached) file = cached
+        if (cached != null) {
+            // Read the dimensions right here when the file is already cached (the scroll-up case):
+            // the space is reserved at the video's real aspect on the very first frame, so scrolling
+            // past it does not shove the chat around a beat later.
+            if (aspect == null) aspect = videoAspectFile(cached)
+            if (file != cached) file = cached
+        }
     }
     LaunchedEffect(url, file) {
         val f = file ?: run {
@@ -471,6 +499,8 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 
 @Composable
 private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
+    // Fade the poster in when it arrives instead of letting it pop over the black box.
+    val posterFade by animateFloatAsState(if (poster != null) 1f else 0f, tween(200), label = "poster fade")
     // The 1.6.18 player, verbatim: it worked. The 1.6.19 inline MediaController (and the 1.6.20
     // rework around it) is what the chat crashes trace back to; scrubbing lives in the fullscreen
     // dialog, whose MediaController has always been fine.
@@ -492,7 +522,7 @@ private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: Image
             if (view.isPlaying) view.pause() else view.start()
             playing = view.isPlaying
         }) {
-            if (!playing && poster != null) Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            if (!playing && poster != null) Image(poster, null, Modifier.fillMaxSize().alpha(posterFade), contentScale = ContentScale.Fit)
             if (!playing) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))

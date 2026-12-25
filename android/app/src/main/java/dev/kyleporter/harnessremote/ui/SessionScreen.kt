@@ -418,6 +418,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
     var zoomImage by remember { mutableStateOf<ZoomImage?>(null) } // a picture the model put in the chat, open full screen
     var zoomVideo by remember { mutableStateOf<java.io.File?>(null) } // a video open full screen
+    var zoomGif by remember { mutableStateOf<java.io.File?>(null) } // a GIF open full screen, still animating
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
@@ -673,7 +674,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         imageCacheDir = context.cacheDir,
                         onOpenVideo = { _, file -> zoomVideo = file },
                         onOpenImage = { url, file ->
-                            if (file != null) {
+                            if (file != null && file.extension.equals("gif", ignoreCase = true)) {
+                                zoomGif = file // the photo viewer would show a frozen first frame; animate it
+                            } else if (file != null) {
                                 scope.launch {
                                     val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
                                     if (thumb != null) zoomImage = ZoomImage(thumb, file)
@@ -940,6 +943,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
 
     zoomVideo?.let { f -> VideoFullscreenDialog(f) { zoomVideo = null } }
+
+    zoomGif?.let { f -> GifViewerDialog(f) { zoomGif = null } }
 
     zoomPhoto?.let { z ->
         // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
