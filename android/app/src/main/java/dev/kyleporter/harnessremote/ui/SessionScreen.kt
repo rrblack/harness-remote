@@ -1,5 +1,8 @@
 package dev.kyleporter.harnessremote.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import dev.kyleporter.harnessremote.net.Activity
 import androidx.compose.runtime.mutableStateMapOf
@@ -420,6 +423,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var zoomImage by remember { mutableStateOf<ZoomImage?>(null) } // a picture the model put in the chat, open full screen
     var zoomVideo by remember { mutableStateOf<java.io.File?>(null) } // a video open full screen
     var zoomGif by remember { mutableStateOf<java.io.File?>(null) } // a GIF open full screen, still animating
+    var mediaSave by remember { mutableStateOf<MediaSave?>(null) } // the long-press save menu on a chat media
+    var pendingSave by remember { mutableStateOf<MediaSave?>(null) } // the save waiting on the system's location picker
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
@@ -674,6 +679,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         imageSessionId = id,
                         imageCacheDir = context.cacheDir,
                         onOpenVideo = { _, file -> zoomVideo = file },
+                        onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -951,6 +957,45 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
+    // Long-press on a chat media: save it to the Downloads folder, or hand it to the system's
+    // pick-a-location dialog so Kyle chooses the folder (and the name) before anything is written.
+    val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val save = pendingSave
+        pendingSave = null
+        val uri = result.data?.data
+        if (result.resultCode == android.app.Activity.RESULT_OK && save != null && uri != null) {
+            scope.launch {
+                val ok = runCatching { writeMediaSave(context, save, uri) }.isSuccess
+                snackbar.showSnackbar(if (ok) "Saved ${save.name}" else "Could not save ${save.name}", withDismissAction = true)
+            }
+        }
+    }
+    val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission denied", withDismissAction = true) } }
+    fun saveToDownloadsNow(save: MediaSave) = storageGate {
+        scope.launch {
+            val f = resolveMediaSaveFile(context, save)
+            val ok = runCatching { saveToDownloads(context, save.name, f, mimeForName(save.name)) }.isSuccess
+            snackbar.showSnackbar(if (ok) "Saved ${save.name} to Downloads" else "Could not save ${save.name}", withDismissAction = true)
+        }
+    }
+    fun pickLocationNow(save: MediaSave) {
+        pendingSave = save
+        saveLauncher.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mimeForName(save.name)
+            putExtra(Intent.EXTRA_TITLE, save.name)
+        })
+    }
+
+    mediaSave?.let { s ->
+        MediaSaveDialog(
+            save = s,
+            onDownloads = { saveToDownloadsNow(s); mediaSave = null },
+            onPickLocation = { pickLocationNow(s); mediaSave = null },
+            onDismiss = { mediaSave = null },
+        )
+    }
+
     viewFile?.let { p -> FileViewerDialog(client, p) { viewFile = null } }
 
     zoomImage?.let { z ->
@@ -1055,7 +1100,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1085,7 +1130,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         }
         is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
-            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo) }
+            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
@@ -1499,4 +1544,40 @@ private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity
             )
         }
     }
+}
+
+/** A long-pressed media in the chat: the cache file it was loaded from, or the raw bytes when there
+ *  is no file on disk (data: images), plus the filename the save menu proposes. */
+private data class MediaSave(val file: java.io.File?, val bytes: ByteArray?, val name: String)
+
+/** The file to write for a [MediaSave]: its cache file, or the raw bytes parked in the app cache. */
+private suspend fun resolveMediaSaveFile(context: Context, save: MediaSave): java.io.File = withContext(Dispatchers.IO) {
+    save.file ?: java.io.File(context.cacheDir, "save-${System.currentTimeMillis()}-${save.name}").also { it.writeBytes(save.bytes ?: ByteArray(0)) }
+}
+
+/** Writes a [MediaSave] to a location the system picker returned. */
+private suspend fun writeMediaSave(context: Context, save: MediaSave, uri: Uri) = withContext(Dispatchers.IO) {
+    val input = save.file?.inputStream() ?: save.bytes?.inputStream() ?: throw java.io.IOException("nothing to save")
+    input.use { i ->
+        context.contentResolver.openOutputStream(uri)?.use { i.copyTo(it, 256 * 1024) }
+            ?: throw java.io.IOException("could not open the chosen location")
+    }
+}
+
+/** The long-press menu on a chat media: straight to the Downloads folder, or the system's
+ *  pick-a-location dialog (any folder the Files app can reach, name changeable there). */
+@Composable
+private fun MediaSaveDialog(save: MediaSave, onDownloads: () -> Unit, onPickLocation: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(save.name, color = OffWhite, fontSize = 14.sp, maxLines = 2) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                TextButton(onClick = onDownloads) { Text("Save to Downloads") }
+                TextButton(onClick = onPickLocation) { Text("Pick where to save") }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Gray) } },
+    )
 }
