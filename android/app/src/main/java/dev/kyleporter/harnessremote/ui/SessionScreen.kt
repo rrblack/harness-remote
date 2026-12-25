@@ -428,8 +428,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
-    var bionicCreating by remember { mutableStateOf(false) }
-    var bionicError by remember { mutableStateOf<String?>(null) }
     // The chat's real approval method + effort, read from the bridge when the settings dialog opens.
     var bionicApprovalNow by remember { mutableStateOf("") }
     var bionicEffortNow by remember { mutableStateOf("") }
@@ -890,37 +888,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             defaultEffort = harness.defaultEffort,
             effortLevels = harness.effortLevels,
             bionicEffortLevels = if (isBionic) harness.effortLevels else null,
-            bionicCreating = bionicCreating,
-            bionicError = bionicError,
-            onBionicNewChat = { model, effort ->
-                // Effort-only: set this chat's effort in place (setSessionModel), no new chat needed. A model
-                // choice here starts a separate NEW chat in the project; the open chat's own model changes
-                // in place from the MODEL chips above.
-                if (model.isBlank()) {
-                    act { client.bionicSetEffort(id, effort); snackbar.showSnackbar("Effort set to $effort") }
-                } else if (!bionicCreating) {
-                    bionicCreating = true
-                    bionicError = null
-                    scope.launch {
-                        val r = runCatching {
-                            client.bionicCreate(session.bionicProject, model, effort)
-                        }
-                        bionicCreating = false
-                        r.onSuccess { ns ->
-                            showSettings = false
-                            hub.route.value = Route.Session(ns.id)
-                            snackbar.showSnackbar("New Bionic chat with " + listOf(model, effort).filter { it.isNotBlank() }.joinToString(" · "))
-                        }.onFailure { bionicError = it.message ?: "Bionic could not start the new chat" }
-                    }
-                }
-            },
             onBionicDownload = { path ->
                 act {
                     val file = client.downloadFile(path, java.io.File(context.cacheDir, "downloads/${baseName(path)}"))
                     shareDownloaded(context, file)
                 }
             },
-            onDismiss = { showSettings = false; bionicError = null },
+            onDismiss = { showSettings = false },
             onModel = if (isBionic) {
                 model, _ -> act { client.bionicSetModel(id, model); snackbar.showSnackbar("Model switched to $model") }
             } else {

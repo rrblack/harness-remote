@@ -8,13 +8,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Switch
@@ -70,10 +68,6 @@ fun SessionSettingsDialog(
     effortLevels: List<String>? = null,
     /** Bionic: levels a new chat may use, as last reported in hello (the section asks Bionic itself too). */
     bionicEffortLevels: List<String>? = null,
-    /** Bionic "new chat with…": the request is in flight / why it failed (shown inside this dialog). */
-    bionicCreating: Boolean = false,
-    bionicError: String? = null,
-    onBionicNewChat: (model: String, effort: String) -> Unit = { _, _ -> },
     onBionicDownload: (path: String) -> Unit = {},
     /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). */
     onApprovalMode: ((mode: String) -> Unit)? = null,
@@ -175,7 +169,7 @@ fun SessionSettingsDialog(
                         color = Gray, fontSize = 11.sp,
                     )
                 }
-                if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCatalog, bionicModelsErr, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
+                if (bionic) BionicSection(client, cwd, busy, onBionicDownload)
                 if (apiModels != null) {
                     // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -281,11 +275,9 @@ private fun fmtSize(b: Long): String = when {
 }
 
 /**
- * Starts a NEW chat in the same project with the chosen model and/or effort. The open chat itself can now
- * switch both in place (the MODEL and EFFORT sections above), so this is only for a fresh history. The model
- * chips are the models already in use in Bionic on this computer; the effort chips are only the levels this
- * Bionic accepts for a new chat (it reports them on bionic-list), so nothing offered here gets dropped.
- * The file browser lists a folder's files and taps one to download it through the bridge.
+ * Bionic-only file browser: lists a folder's files and taps one to download it through the bridge.
+ * The model and effort switches live above and change the open chat IN PLACE (Bionic setSessionModel),
+ * so there is no new-chat section here anymore: a fresh conversation starts from the chat list.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -293,65 +285,9 @@ private fun BionicSection(
     client: BridgeClient,
     cwd: String,
     busy: Boolean,
-    helloEffortLevels: List<String>?,
-    catalog: BionicCatalog?,
-    modelsErr: String?,
-    creating: Boolean,
-    createError: String?,
-    onNewChat: (model: String, effort: String) -> Unit,
     onDownload: (path: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var model by remember { mutableStateOf("") }
-    var effort by remember { mutableStateOf("") }
-    // Models offered as chips: usable models in use in Bionic, plus Bionic's enabled external API
-    // models (e.g. a local Basalt engine) which no existing chat shows. Stale names are filtered out.
-    val knownModels = catalog?.let { saneModelNames(it.sessionsByProject.values.flatten().map { chat -> chat.model }, it.externalModels) }
-    val levels = catalog?.effortLevels?.ifEmpty { null } ?: helloEffortLevels ?: BIONIC_FALLBACK_EFFORTS
-    LaunchedEffect(levels) { if (effort.isNotEmpty() && effort !in levels) effort = "" } // never keep a level this Bionic would drop
-
-    Text("NEW CHAT WITH…", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    Text("This starts a NEW chat with a fresh history. The open chat keeps its model and effort above (both change in place); use this only when you want a separate conversation.", color = Gray, fontSize = 11.sp)
-    when (val m = knownModels) {
-        null -> Text(modelsErr ?: "Loading models…", color = Gray, fontSize = 13.sp)
-        else -> if (m.isEmpty()) {
-            Text("No model in Bionic yet. Type one below.", color = Gray, fontSize = 12.sp)
-        } else {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                m.forEach { id ->
-                    FilterChip(
-                        selected = model == id,
-                        onClick = { model = if (model == id) "" else id },
-                        enabled = !creating,
-                        label = { Text(id, fontSize = 12.sp) },
-                        colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
-                    )
-                }
-            }
-        }
-    }
-    androidx.compose.material3.OutlinedTextField(
-        value = model, onValueChange = { model = it }, label = { Text("Model id (publisher/name)") },
-        singleLine = true, enabled = !creating, modifier = Modifier.fillMaxWidth(),
-    )
-    Text("EFFORT (NEW CHAT)", color = Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        levels.forEach { level ->
-            FilterChip(
-                selected = effort == level,
-                onClick = { effort = if (effort == level) "" else level },
-                enabled = !creating,
-                label = { Text(level, fontSize = 12.sp) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
-            )
-        }
-    }
-    val choice = listOf(model.trim(), effort).filter { it.isNotBlank() }.joinToString(" · ")
-    TextButton(enabled = !creating && choice.isNotEmpty(), onClick = { onNewChat(model.trim(), effort) }) {
-        if (creating) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = OffWhite)
-        else Text(if (choice.isEmpty()) "New chat with…" else "New chat with $choice", maxLines = 1, overflow = TextOverflow.Ellipsis)
-    }
-    createError?.let { Text(it, color = Red, fontSize = 12.sp) }
 
     Text("DOWNLOAD A FILE FROM THE COMPUTER", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     var path by remember { mutableStateOf(cwd) }
