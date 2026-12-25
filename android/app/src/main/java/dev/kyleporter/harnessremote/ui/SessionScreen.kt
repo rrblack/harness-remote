@@ -578,7 +578,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         else -> null
     }
     val busy = session?.busy == true
-    val pendingAsk = if (session?.state == "waiting") items.lastOrNull { it is Item.Ask && it.answer == null && sent[it.askId] == null } as? Item.Ask else null
+    // From the transcript, not the session state: a state broadcast can lag the ask event, and the
+    // ask is the thing that actually needs answering. Answered-elsewhere asks settle via an answer event.
+    val pendingAsk = items.lastOrNull { it is Item.Ask && it.answer == null && sent[it.askId] == null } as? Item.Ask
 
     Scaffold(
         containerColor = Black,
@@ -647,7 +649,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 items(items, key = { it.key }) { item ->
                     ItemView(
                         item,
-                        answerable = session?.state == "waiting",
+                        answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
@@ -732,7 +734,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
 
             pendingAsk?.let { ask ->
-                ApprovalPanel(ask, listScrolling = listState.isScrollInProgress) { label, value, confirmed, cancelled ->
+                ApprovalPanel(ask) { label, value, confirmed, cancelled ->
                     sent[ask.askId] = label
                     follow = true
                     act {
@@ -1277,7 +1279,6 @@ private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?)
 @Composable
 private fun ApprovalPanel(
     item: Item.Ask,
-    listScrolling: Boolean,
     onReply: (label: String, value: String?, confirmed: Boolean?, cancelled: Boolean) -> Unit,
 ) {
     val heading = askHeading(item)
@@ -1286,12 +1287,13 @@ private fun ApprovalPanel(
     val accent = if (danger) Red else Amber
     val detailScroll = rememberScrollState()
     var armed by remember(item.key) { mutableStateOf(false) }
-    LaunchedEffect(item.key, listScrolling, detailScroll.isScrollInProgress) {
+    // Arm once, a moment after the panel appears, so a tap meant for the chat just above can't land on a
+    // button by accident. Scrolling must not re-disarm it: while the chat is still updating the list keeps
+    // nudging, and buttons that stay greyed out look broken.
+    LaunchedEffect(item.key) {
         armed = false
-        if (!listScrolling && !detailScroll.isScrollInProgress) {
-            delay(600)
-            armed = true
-        }
+        delay(600)
+        armed = true
     }
     var text by rememberSaveable(item.key + "text") { mutableStateOf(item.placeholder) }
     Column(
