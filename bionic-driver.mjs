@@ -499,7 +499,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
   // --guard: run states of every project, and the questions of chats that run.
   const plain = (v) => JSON.parse(JSON.stringify(v, (k, x) => (x instanceof Map ? Object.fromEntries(x) : x instanceof Set ? [...x] : x)));
   const unsubOf = (u) => () => { try { if (typeof u === 'function') u(); else if (u && u.unsubscribe) u.unsubscribe(); } catch (e) {} };
-  A.g = { runs: new Map(), elic: new Map() };
+  A.g = { runs: new Map(), elic: new Map(), queue: new Map() };
   A.guardRuns = (scope) => {
     const key = scope.projectIdentifier;
     if (A.g.runs.has(key)) return true;
@@ -518,6 +518,18 @@ const AGENT = String.raw`(function (ID, BINDING) {
     const r = ep.creationParameter.safeParse({ ...scope, sessionId });
     if (!r.success) throw new Error('activeElicitation: ' + issues(r));
     A.g.elic.set(sessionId, unsubOf(A.client.createSignal('activeElicitation', r.data).subscribe((v) => emit({ k: 'gElic', p: scope.projectIdentifier, gsid: sessionId, v: v == null ? null : plain(v) }))));
+    return true;
+  };
+  // --instant-override: the queue of one chat, so the guard can deliver a message Kyle sent while the chat ran.
+  A.guardQueue = (scope, sessionId, on) => {
+    const cur = A.g.queue.get(sessionId);
+    if (!on) { if (cur) { cur(); A.g.queue.delete(sessionId); } return true; }
+    if (cur) return true;
+    const ep = A.iface.signalEndpoints.get('queuedUserTurns');
+    if (!ep) throw new Error('Bionic has no "queuedUserTurns" signal in this version');
+    const r = ep.creationParameter.safeParse({ ...scope, sessionId });
+    if (!r.success) throw new Error('queuedUserTurns: ' + issues(r));
+    A.g.queue.set(sessionId, unsubOf(A.client.createSignal('queuedUserTurns', r.data).subscribe((v) => emit({ k: 'gQueue', p: scope.projectIdentifier, gsid: sessionId, v: v == null ? null : plain(v) }))));
     return true;
   };
 
@@ -544,7 +556,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
   A.rpcNames = (ns) => { try { return Array.from(A.ns[ns].iface.rpcEndpoints.keys()); } catch (e) { return ['err: ' + e.message]; } };
   A.dispose = () => {
     A.unwatch();
-    for (const u of [...A.g.runs.values(), ...A.g.elic.values()]) u();
+    for (const u of [...A.g.runs.values(), ...A.g.elic.values(), ...A.g.queue.values()]) u();
     clearInterval(A.pingTimer);
     // Best effort: release our client ports so repeated one-shots don't pile up tunnels in Bionic.
     for (const n of Object.values(A.ns || {})) {
@@ -2001,6 +2013,11 @@ function deleteTargets(command, cwd) {
 // read from the command text (variables, unknown remotes). Commands inside $( ), backticks and shells are checked too.
 const OWNER = 'rrblack';
 const GH_HOSTS = new Set(['github.com', 'api.github.com', 'uploads.github.com']);
+// Loopback services Kyle runs on this machine (approved 2026-12-25): basalt inference server (8080, e.g. POST /v1/unload)
+// and ComfyUI (8188). Only literal http://127.0.0.1|localhost|::1:<allowed port> writes pass; every other target
+// keeps the GitHub rules unchanged. Variable/unreadable hosts are still denied (httpTarget returns null for those).
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+const LOOPBACK_PORTS = new Set(['8080', '8188']);
 const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
 const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
 const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -2064,6 +2081,7 @@ function httpTarget(url) {
 // '' = allowlisted, else why not.
 function targetProblem(t) {
   if (!t) return 'the target is not readable from the command (variable or unknown remote)';
+  if (LOOPBACK_HOSTS.has(t.host) && LOOPBACK_PORTS.has(String(t.port || ''))) return ''; // Kyle's local services (basalt/ComfyUI)
   if (t.insecure) return 'not https';
   if (!GH_HOSTS.has(t.host) || t.port) return `host ${t.host}${t.port ? `:${t.port}` : ''} is not GitHub`;
   if (!t.owner) return `${t.host} target is not a repo path`;
@@ -3010,7 +3028,7 @@ async function submitAnswers() {
 
 const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
 const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
-const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false };
+const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false, states: new Map(), overriding: new Map(), refail: new Map() };
 const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
 
 async function guardAttach() {
@@ -3021,8 +3039,10 @@ async function guardAttach() {
     lastAttachError = '';
     clearInterval(pingTimer);
     pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
-    glog(`attached to Bionic (${r.modules} modules)`);
+    glog(`attached to Bionic (${r.modules} modules); instant override on`);
     guard.projects.clear(); // a fresh renderer agent has no subscriptions
+    guard.states.clear();
+    guard.refail.clear();
     guard.active.clear();
     await guardRefresh();
     clearInterval(guard.timer);
@@ -3048,7 +3068,7 @@ async function guardRefresh() {
     try { await agent('guardRuns', gscope(id)); guard.projects.add(id); } catch (e) { glog(`cannot follow project ${id}: ${e.message}`); }
   }
   for (const [sid, s] of guard.active) {
-    if (s.idleSince && Date.now() - s.idleSince > 120000) { guard.active.delete(sid); agent('guardElic', gscope(s.project), sid, false).catch(() => {}); }
+    if (s.idleSince && Date.now() - s.idleSince > 120000) { guard.active.delete(sid); agent('guardElic', gscope(s.project), sid, false).catch(() => {}); agent('guardQueue', gscope(s.project), sid, false).catch(() => {}); }
   }
   if (guard.answered.size > 5000) guard.answered.clear();
 }
@@ -3060,11 +3080,156 @@ function runEntries(v) {
   return Object.entries(m).map(([sid, s]) => [sid, typeof s === 'string' ? s : String((s && (s.status || s.type || (s.runState && (s.runState.status || s.runState.type)))) || '')]).filter(([sid, st]) => sid && st);
 }
 
+// --instant-override: the last run state of every chat the guard follows, and the machinery that lets a
+// message Kyle sends while a chat runs land immediately instead of waiting for Bionic's queue.
+// Bionic delivers a queued message at the next step boundary of the run (or, after a stop, on a ~30 s
+// timer). Measured 2026-12-25: interruptSession settles a running chat in ~20 ms and kills the tool's
+// shell tree, but the queued message still sat ~35 s. So the guard stops the run itself and re-delivers
+// the message as its own turn, the way the phone's Send-now button does, for every chat it follows.
+const G_IDLE_RE = /^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i;
+function rememberRunStates(v) {
+  if (!v || typeof v !== 'object') return;
+  const m = v.runStatesBySessionId || v.statesBySessionId || v.bySessionId || v.sessions || v;
+  for (const [sid, s] of Object.entries(m)) {
+    if (!sid || !s || typeof s !== 'object') continue;
+    guard.states.set(sid, { status: String(s.status || ''), activity: String((s.activity && s.activity.type) || ''), tool: String((s.activity && s.activity.toolName) || ''), actStart: Number(s.activityStartedTimestamp) || 0, at: Date.now() });
+  }
+}
+const stateOf = (sid) => guard.states.get(sid) || null;
+const isBusyState = (sid) => { const s = stateOf(sid); return !!s && !G_IDLE_RE.test(s.status); };
+
+// --instant-override helpers (see rememberRunStates above)
+let bionicMainCache = { pid: 0, at: 0 };
+function bionicMainPid() {
+  // Bionic's main process (the one without --type=): the shell tools hang directly under it.
+  if (bionicMainCache.pid && Date.now() - bionicMainCache.at < 60000) return bionicMainCache.pid;
+  try {
+    const ps = "$a = Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'Bionic.exe' -and $_.CommandLine -notmatch '--type=' } | Select-Object -First 1 -ExpandProperty ProcessId";
+    const pid = parseInt(execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 8000, windowsHide: true }).trim(), 10);
+    if (pid > 0) bionicMainCache = { pid, at: Date.now() };
+  } catch {}
+  return bionicMainCache.pid;
+}
+
+// Stop the run and wait for it to settle. A tool that survives two interrupts (zombie) gets its shell
+// tree killed: the direct child of Bionic main created within +/-2s of the stuck activity start.
+async function stopRunAndSettle(scope, sid, tries) {
+  let actStart = (stateOf(sid) || {}).actStart || 0;
+  for (let t = 0; t < tries; t++) {
+    try { await agent('rpc', 'interruptSession', { ...scope, sessionId: sid }); } catch (e) { glog(`override: stop ${sid}: ${e.message}`); }
+    for (let i = 0; i < 30; i++) {
+      await sleep(200);
+      const s = stateOf(sid);
+      if (s && G_IDLE_RE.test(s.status)) return true;
+      if (i === 29 && s && s.actStart) actStart = s.actStart;
+    }
+    glog(`override: ${sid} still running after a stop; trying again`);
+  }
+  if (actStart) await killStuckShells(actStart, sid);
+  return false;
+}
+
+// Kill the shell host that started at actStart (+/-2s) and is still alive under Bionic's main process.
+// Only shells: bash/sh/wxc-exec/cmd/conhost, direct children only, tree via taskkill /T.
+async function killStuckShells(actStart, sid) {
+  const main = bionicMainPid();
+  if (!main) { glog(`override: ${sid} stuck; Bionic main pid unknown, nothing killed`); return; }
+  const ps = [
+    "$a = Get-CimInstance Win32_Process",
+    "$main = ($a | Where-Object { $_.Name -eq 'Bionic.exe' -and $_.CommandLine -notmatch '--type=' } | Select-Object -First 1)",
+    "if (-not $main) { exit }",
+    `$lo = [DateTimeOffset]::FromUnixTimeMilliseconds(${actStart} - 2000).LocalDateTime`,
+    `$hi = [DateTimeOffset]::FromUnixTimeMilliseconds(${actStart} + 2000).LocalDateTime`,
+    "$kids = $a | Where-Object { $_.ParentProcessId -eq $main.ProcessId -and $_.Name -match '^(bash|sh|wxc-exec|cmd|conhost)' -and $_.CreationDate -ge $lo -and $_.CreationDate -le $hi }",
+    "foreach ($k in $kids) { taskkill /PID $k.ProcessId /T /F | Out-Null; '{0}|{1}' -f $k.ProcessId, $k.Name }",
+  ].join('; ');
+  try {
+    const out = execFileSync('powershell', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 15000, windowsHide: true }).trim();
+    glog(out ? `override: killed the stuck shell tree of ${sid}: ${out.split('\n').join(', ')}` : `override: ${sid} stuck; no shell child matched the activity start`);
+  } catch (e) { glog(`override: stuck shell kill for ${sid} failed: ${e.message}`); }
+}
+
+// One queued message -> its own turn now. Images ride along in the queued parts; if this Bionic build
+// rejects them the message goes text-only and the log says so. Returns true when Bionic took it.
+async function deliverOneQueued(scope, sid, entry) {
+  const msg = entry && entry.message;
+  if (!msg || !Array.isArray(msg.parts) || !msg.parts.length) return false;
+  const attempt = async (parts, retried) => {
+    let rejected = null;
+    const p = agent('rpc', 'appendUserMessageAndRunUntilWaiting', { ...scope, sessionId: sid, message: { role: 'user', parts } }, 0)
+      .then(() => { rejected = 'done'; }, (e) => { rejected = String((e && e.message) || e); });
+    for (let i = 0; i < 15 && rejected == null; i++) await sleep(200); // accepted = no quick rejection
+    if (rejected == null || rejected === 'done') return true;
+    if (/interrupt/i.test(rejected)) {
+      // The stop was still finishing when the message arrived: the driver's own retry window.
+      if (retried) return false;
+      await sleep(1500);
+      return attempt(parts, true);
+    }
+    glog(`override: ${sid} append rejected: ${rejected.slice(0, 160)}`);
+    return false;
+  };
+  if (await attempt(msg.parts, false)) return true;
+  const textOnly = msg.parts.filter((x) => x && x.type === 'text' && String(x.text || '').trim());
+  if (textOnly.length && textOnly.length !== msg.parts.length) {
+    glog(`override: ${sid} re-delivering text only (the image parts were rejected)`);
+    if (await attempt(textOnly, false)) return true;
+  }
+  return false;
+}
+
+const textOfParts = (parts) => (Array.isArray(parts) ? parts : []).filter((x) => x && x.type === 'text' && String(x.text || '').trim()).map((x) => String(x.text)).join(' ').trim();
+
+async function overrideQueuedMessage(project, sid) {
+  if (guard.overriding.has(sid)) return; // one pass at a time; the loop re-reads the queue
+  guard.overriding.set(sid, true);
+  const scope = gscope(project);
+  try {
+    for (let pass = 0; pass < 6; pass++) {
+      const snap = await agent('rpc', 'getSessionQueuedInputSnapshots', { ...scope, sessionId: sid });
+      const entries = (snap && snap.inputs) || [];
+      if (!entries.length) return;
+      const busy = isBusyState(sid);
+      if (busy || pass === 0) {
+        if (!await stopRunAndSettle(scope, sid, busy ? 2 : 1)) glog(`override: ${sid} did not settle after two stops; delivering anyway`);
+      }
+      const first = entries[0];
+      // Remove the queue entry before appending: Bionic flushes a queued steering message at a turn boundary,
+      // and a fast re-delivered turn can complete before a remove issued after the append lands (observed
+      // 2026-12-25 in the e2e test: the message ran twice). If the append then fails, the text goes back to
+      // the queue and the queuedUserTurns signal starts a fresh pass, so nothing is lost.
+      let removed = true;
+      try { await agent('rpc', 'removeQueuedUserTurn', { ...scope, sessionId: sid, queuedUserTurnId: first.queuedUserTurnId }); }
+      catch (e) { removed = false; glog(`override: ${sid} could not remove the queue entry first: ${e.message}`); }
+      if (!await deliverOneQueued(scope, sid, first)) {
+        const text = textOfParts(first.message && first.message.parts);
+        const fails = (guard.refail.get(sid) || 0) + 1;
+        guard.refail.set(sid, fails);
+        if (removed && text && fails <= 3) {
+          try {
+            await agent('rpc', 'enqueueUserTurn', { ...scope, sessionId: sid, draft: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] }, isSteering: true });
+            glog(`override: ${sid} append failed after the remove; the text is back in the queue (pass ${fails})`);
+          } catch (e2) { glog(`override: ${sid} append failed and the re-queue failed too: ${e2.message}`); }
+        } else {
+          glog(removed ? `override: ${sid} append failed; re-queue gave up (pass ${fails}): "${text.slice(0, 80)}"` : `override: ${sid} could not deliver the queued message; Bionic's own queue keeps it`);
+        }
+        return;
+      }
+      guard.refail.delete(sid);
+      const what = textOfParts(first.message && first.message.parts);
+      glog(`override: ${sid} interrupted the run and delivered now: "${what.slice(0, 90)}"${entries.length > 1 ? ` (+${entries.length - 1} more queued)` : ''}`);
+      if (entries.length <= 1) return;
+      // More messages were sent while this one lands: the next pass stops that run too (Kyle's rule: always now).
+    }
+  } finally { guard.overriding.delete(sid); }
+}
+
 async function guardChatActive(project, sid) {
   const s = guard.active.get(sid);
   if (s) { s.idleSince = 0; return; }
   guard.active.set(sid, { project, idleSince: 0 });
   try { await agent('guardElic', gscope(project), sid, true); } catch (e) { glog(`cannot follow chat ${sid}: ${e.message}`); }
+  try { await agent('guardQueue', gscope(project), sid, true); } catch (e) { glog(`cannot follow the queue of ${sid}: ${e.message}`); }
 }
 
 async function guardQuestion(project, sid, v) {
@@ -3091,12 +3256,16 @@ async function guardQuestion(project, sid, v) {
 function guardEvent(o) {
   if (o.k === 'gRuns') {
     if (!guard.shapeLogged && o.v) { guard.shapeLogged = true; glog(`run states sample: ${JSON.stringify(o.v).slice(0, 300)}`); }
+    rememberRunStates(o.v);
     for (const [sid, st] of runEntries(o.v)) {
       if (/^(idle|stopped|errored|error|finished|done|completed|interrupted)$/i.test(st)) { const s = guard.active.get(sid); if (s && !s.idleSince) s.idleSince = Date.now(); }
       else guardChatActive(o.p, sid).catch((e) => glog(`chat ${sid}: ${e.message}`));
     }
   } else if (o.k === 'gElic') {
     guardQuestion(o.p, o.gsid, o.v).catch((e) => glog(`question in ${o.gsid}: ${e.message}`));
+  } else if (o.k === 'gQueue') {
+    // A message was queued for a chat that is running: Kyle sent it, so it goes in now.
+    overrideQueuedMessage(o.p, o.gsid).catch((e) => glog(`instant override in ${o.gsid}: ${e.message}`));
   }
 }
 
