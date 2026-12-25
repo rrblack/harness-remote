@@ -23,7 +23,9 @@ Start-Process -FilePath $node `
   -RedirectStandardOutput (Join-Path $logDir 'bridge.log') `
   -RedirectStandardError (Join-Path $logDir 'bridge.err')
 Log ("started hidden: {0}" -f $node)
-# Bring the Bionic guard back too (hidden; no-op when it already runs).
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $base 'start-guard-if-down.ps1')
+# Bring the Bionic guard back too (hidden; no-op when it already runs). Own console, so nothing
+# downstream inherits this caller's stdout handle and outlives the script (the old foreground nested
+# powershell kept the caller's pipe open and read as a hung restart).
+Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $base 'start-guard-if-down.ps1') -WindowStyle Hidden
 Log 'guard check done'
 exit 0
