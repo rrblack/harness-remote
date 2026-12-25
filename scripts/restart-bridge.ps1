@@ -48,8 +48,11 @@ if ($stopped.Count) { Log ("stopped: {0}" -f ($stopped -join ',')) } else { Log 
 for ($i = 0; $i -lt 20; $i++) { if (-not (Port8787)) { break }; Start-Sleep -Milliseconds 500 }
 if (Port8787) { Write-Host 'ABORT: port 8787 still in use. Not starting.'; Log 'ABORT: port 8787 still in use'; exit 1 }
 
-# 4. Start the bridge hidden (its own script refuses if 8787 got bound again meanwhile).
-powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $base 'start-bridge-hidden.ps1')
+# 4. Start the bridge hidden in its OWN console (its own script refuses if 8787 got bound again
+# meanwhile). A foreground nested powershell would share this shell's stdout handle with everything
+# it spawns, and any child that outlives the script keeps the caller's pipe open, which reads as a
+# dead restart for two minutes; Start-Process gives the child a fresh console instead.
+Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $base 'start-bridge-hidden.ps1') -WindowStyle Hidden
 
 # 5. Bring the Bionic guard back (it died with the node processes; Bionic itself is untouched).
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
@@ -76,10 +79,12 @@ if (-not $injUp.Count) {
   }
 }
 
-# 6. Verify.
-Start-Sleep -Seconds 2
+# 6. Verify, bounded: the bridge binds a second or two after its start.
 $ok = $false
-try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', 8787); $ok = $true; $c.Close() } catch {}
+for ($i = 0; $i -lt 15; $i++) {
+  try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', 8787); $c.Close(); $ok = $true; break } catch {}
+  Start-Sleep -Milliseconds 1000
+}
 Write-Host ("bridge up on 8787: {0}" -f $ok)
 Log ("bridge up on 8787: {0}" -f $ok)
 if (-not $ok) { exit 1 }
