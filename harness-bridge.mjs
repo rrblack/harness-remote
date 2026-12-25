@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.46';
+const VERSION = '1.5.47';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1290,6 +1290,24 @@ for (const s of loadJson(sessionsPath, [])) {
   s.wasBusy = s.state === 'running' || s.state === 'waiting'; // the previous bridge died mid-turn: keep its worker out of the orphan sweep
   s.state = s.state === 'running' || s.state === 'waiting' ? 'idle' : s.state || 'idle';
   if (!s.events) s.events = [];
+  // The previous bridge is gone, so no ask can still be live: settle any unanswered ask in the
+  // persisted transcript, or phones keep docking panels for questions dead for hours (an ask
+  // answered on the PC before the restart never got its answer event).
+  {
+    const seen = new Set();
+    let settleSeq = s.events.length ? s.events[s.events.length - 1].seq : 0;
+    let settled = false;
+    for (let i = s.events.length - 1; i >= 0; i--) {
+      const e = s.events[i];
+      if (e.kind === 'answer') seen.add(e.askId);
+      else if (e.kind === 'ask' && !seen.has(e.askId)) {
+        seen.add(e.askId); // only the latest occurrence needs settling
+        s.events.push({ kind: 'answer', askId: e.askId, text: 'No longer waiting for an answer', seq: ++settleSeq, ts: Date.now() });
+        settled = true;
+      }
+    }
+    if (settled) s.seq = settleSeq;
+  }
   if (s.provider == null) s.provider = OLLAMA;
   if (!s.seq) s.seq = s.events.length ? s.events[s.events.length - 1].seq : 0;
   sessions.set(s.id, s);
