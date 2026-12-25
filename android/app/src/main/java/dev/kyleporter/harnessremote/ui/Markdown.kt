@@ -79,7 +79,9 @@ private sealed interface Block {
     data class Table(val header: List<String>, val rows: List<List<String>>) : Block
 }
 
-private val imageRe = Regex("!\\[([^\\]]*)\\]\\(([^)\\s]+)(?:\\s+\"[^\"]*\")?\\)")
+// URL may contain spaces: local file paths (C:\…\My Folder\file.mp4) do, even though
+// bionic-attached:// URLs never do. Non-greedy up to the closing paren, as in Markdown.
+private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?\\)")
 
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
