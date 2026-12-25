@@ -81,9 +81,35 @@ const KF_CACHE_DIR = path.join(dataDir, 'kf-cache');
 const KF_VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm']);
 const kfInFlight = new Map();
 
+// ffmpeg/ffprobe resolution: PATH first, then the winget package folder (the bridge can run
+// with a PATH that predates a winget install — the first live probe served the original bytes
+// with the error swallowed, so failures get logged now too).
+const kfBinCache = {};
+function kfResolve(bin) {
+  if (kfBinCache[bin]) return kfBinCache[bin];
+  const candidates = [];
+  try {
+    const pkgs = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Packages');
+    for (const d of fs.readdirSync(pkgs)) {
+      if (/^Gyan\.FFmpeg/i.test(d)) {
+        for (const sub of fs.readdirSync(path.join(pkgs, d))) {
+          candidates.push(path.join(pkgs, d, sub, 'bin', bin + '.exe'));
+        }
+      }
+    }
+  } catch {}
+  candidates.push(bin);
+  for (const c of candidates) {
+    if (c === bin) continue;
+    try { fs.statSync(c); kfBinCache[bin] = c; return c; } catch {}
+  }
+  kfBinCache[bin] = bin; // last resort: let execFile try PATH
+  return bin;
+}
+
 function kfRun(bin, args) {
   return new Promise((resolve) => {
-    execFile(bin, args, { timeout: 30000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : String(stdout)));
+    execFile(kfResolve(bin), args, { timeout: 30000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : String(stdout)));
   });
 }
 
@@ -106,11 +132,13 @@ async function kfVariantFor(real, st) {
   try { if (fs.statSync(out).size > 0) return out; } catch {}
   if (kfInFlight.has(key)) return kfInFlight.get(key);
   const job = (async () => {
-    const tmp = out + '.' + process.pid + '.part';
+    // The .mp4 suffix matters: ffmpeg's muxer picks the container from the output extension,
+    // and a bare ".part" made it fail with "Error opening output files: Invalid argument".
+    const tmp = out.replace(/\.mp4$/, '') + '.' + process.pid + '.part.mp4';
     try {
       fs.mkdirSync(KF_CACHE_DIR, { recursive: true });
       await new Promise((resolve, reject) => {
-        execFile('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', real,
+        execFile(kfResolve('ffmpeg'), ['-hide_banner', '-loglevel', 'error', '-y', '-i', real,
           '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
           '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
           '-force_key_frames', 'expr:gte(t,n_forced*1)',
@@ -119,7 +147,8 @@ async function kfVariantFor(real, st) {
       });
       fs.renameSync(tmp, out);
       return out;
-    } catch {
+    } catch (err) {
+      console.error('[kf] variant failed for ' + real + ': ' + (err && (err.message || err.code || String(err))));
       try { fs.unlinkSync(tmp); } catch {}
       return null;
     } finally {
