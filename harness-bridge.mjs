@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.53';
+const VERSION = '1.5.54';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -384,7 +384,10 @@ function harnessList() {
     if (h.models && !h.backends) delete merged.backends;
     byId.set(h.id, merged);
   }
-  return [...byId.values()].filter((h) => !h.disabled && h.command);
+  // Display order: Bionic on top (it is the harness Kyle starts chats from), Pi right under it, the rest
+  // in preset order. Array.sort is stable, so the tail keeps its preset order.
+  const rank = (id) => (id === 'bionic' ? 0 : id === 'pi' ? 1 : 2);
+  return [...byId.values()].filter((h) => !h.disabled && h.command).sort((a, b) => rank(a.id) - rank(b.id));
 }
 
 const whichCache = new Map();
