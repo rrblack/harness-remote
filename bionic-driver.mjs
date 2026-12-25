@@ -306,7 +306,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
       return { iface: ifc, client: new d.T.ClientPort(ifc, d.T.GenericClientTransport.createFactory(r1, r2, chan), {}) };
     };
     A.ns = { sessions: connectNs('multiplexedNGSessions', iface), projects: connectNs('projects', pIface), launcher: connectNs('projectLauncher', lIface) };
-    if (sIface) A.ns.settings = connectNs('bionicSettingsLink', sIface);
+    if (sIface) A.ns.settings = connectNs('multiplexedBionicSettings', sIface);
     A.iface = iface;
     A.client = A.ns.sessions.client;
     A.device = d.L.localDeviceLocation;
