@@ -3,9 +3,13 @@ package dev.kyleporter.harnessremote.ui
 import android.util.Base64
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,11 +26,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -46,8 +50,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import dev.kyleporter.harnessremote.net.BridgeClient
 import kotlinx.coroutines.Dispatchers
@@ -603,8 +612,24 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                             texture
                         },
                     )
-                    // Tap the picture itself to play/pause.
-                    Box(Modifier.fillMaxSize().clickable { ctl.toggle() })
+                    // Tap the picture to play/pause; double-tap the left/right half jumps ∓5s
+                    // (YouTube convention). detectTapGestures holds a single tap briefly to rule out
+                    // a second one — that small delay is the trade for double-tap working.
+                    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                        detectTapGestures(
+                            onTap = { ctl.toggle() },
+                            onDoubleTap = { offset ->
+                                val p = ctl.player
+                                if (p != null) {
+                                    val cur = runCatching { p.currentPosition.toLong() }.getOrDefault(pos)
+                                    val delta = if (offset.x < size.width / 2f) -5_000L else 5_000L
+                                    val target = (cur + delta).coerceIn(0L, ctl.duration.coerceAtLeast(0L))
+                                    ctl.seek(target)
+                                    pos = target
+                                }
+                            },
+                        )
+                    })
                 }
             }
             // Controls: scrub preview bubble while dragging, then play/pause + time + slider.
@@ -620,23 +645,71 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { ctl.toggle() }) {
-                        Text(if (playing) "⏸" else "▶", color = Color.White, fontSize = 20.sp)
+                    // Play/pause drawn on a Canvas in the app red: the old "⏸" text glyph isn't in
+                    // Roboto, so it fell back to the emoji font and rendered in whatever color that
+                    // font draws (orange on Kyle's phone) no matter what color was requested.
+                    Box(
+                        Modifier.size(44.dp).clip(CircleShape).clickable { ctl.toggle() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(Modifier.size(20.dp)) {
+                            val w = size.width
+                            val h = size.height
+                            if (playing) {
+                                val barW = w * 0.3f
+                                val r = CornerRadius(barW * 0.35f)
+                                drawRoundRect(color = Red, topLeft = Offset.Zero, size = Size(barW, h), cornerRadius = r)
+                                drawRoundRect(color = Red, topLeft = Offset(w - barW, 0f), size = Size(barW, h), cornerRadius = r)
+                            } else {
+                                val path = Path()
+                                path.moveTo(w * 0.2f, 0f)
+                                path.lineTo(w, h / 2f)
+                                path.lineTo(w * 0.2f, h)
+                                path.close()
+                                drawPath(path, Red)
+                            }
+                        }
                     }
                     Text(fmtMs(if (scrubbing) scrubPos else pos), color = Color.White, fontSize = 12.sp)
-                    Slider(
-                        value = (if (scrubbing) scrubPos else pos).toFloat().coerceIn(0f, duration.toFloat().coerceAtLeast(1f)),
-                        onValueChange = { scrubbing = true; scrubPos = it.toLong() },
-                        onValueChangeFinished = {
-                            ctl.seek(scrubPos)
-                            pos = scrubPos
-                            scrubbing = false
-                            preview = null
-                        },
-                        valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
-                        enabled = duration > 0,
-                        modifier = Modifier.weight(1f),
-                    )
+                    // Custom scrubber: the Material slider's tap-to-seek sent playback back to the
+                    // start instead of to the tapped point, so the track is drawn and handled
+                    // directly — press, drag and tap all map x → time through the same path.
+                    Box(
+                        Modifier.weight(1f).height(36.dp).pointerInput(duration) {
+                            if (duration > 0L) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    fun valueAt(x: Float): Long =
+                                        ((x / size.width).coerceIn(0f, 1f) * duration).toLong()
+                                    scrubbing = true
+                                    scrubPos = valueAt(down.position.x)
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.first()
+                                        if (!ch.pressed) break
+                                        scrubPos = valueAt(ch.position.x)
+                                        ch.consume()
+                                    }
+                                    ctl.seek(scrubPos)
+                                    pos = scrubPos
+                                    scrubbing = false
+                                    preview = null
+                                }
+                            }
+                        }
+                    ) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val w = size.width.toFloat()
+                            val cy = size.height / 2f
+                            val frac = ((if (scrubbing) scrubPos else pos).toFloat() / duration.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                            val trackH = 3.dp.toPx()
+                            val r = CornerRadius(trackH / 2f)
+                            val top = Offset(0f, cy - trackH / 2f)
+                            drawRoundRect(color = Color.White.copy(alpha = 0.25f), topLeft = top, size = Size(w, trackH), cornerRadius = r)
+                            drawRoundRect(color = Red, topLeft = top, size = Size(w * frac, trackH), cornerRadius = r)
+                            drawCircle(color = Red, radius = 7.dp.toPx(), center = Offset(w * frac, cy))
+                        }
+                    }
                     Text(fmtMs(duration), color = Color.White, fontSize = 12.sp)
                 }
             }
