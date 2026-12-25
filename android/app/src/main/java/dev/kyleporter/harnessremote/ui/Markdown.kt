@@ -484,25 +484,30 @@ fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
  */
 @Composable
 private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File) -> Unit, onSave: (file: File, name: String) -> Unit) {
-    var file by remember(url) { mutableStateOf<File?>(null) }
-    var poster by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    val cached = if (client != null && cacheDir != null) {
+        remember(url, client, sessionId, cacheDir) {
+            client.cachedImageFile(url, sessionId, cacheDir)?.takeIf { it.isFile && it.length() > 0 }
+        }
+    } else null
+    // The chat list composes rows ~1.3 screens beyond the viewport (beyondViewportOffset), so the
+    // poster decode below lands while the row is still off-screen: scrolling up to a video shows
+    // its poster already there instead of a black box. The poster also lives in the shared
+    // StripCache, so a row scrolled out and back re-seeds from memory instantly instead of
+    // decoding again.
+    var file by remember(url) { mutableStateOf(cached) }
+    var poster by remember(url, cached) { mutableStateOf(cached?.let { StripCache.poster(it.path) }) }
     var failed by remember(url) { mutableStateOf(false) }
     var aspect by remember(url) { mutableStateOf<Float?>(null) }
     Regex("(?:^|[?&])w=(\\d+)(?:[?&]h=(\\d+))?").find(url)?.let { m ->
         val w = m.groupValues[1].toFloatOrNull(); val h = m.groupValues.getOrNull(2)?.toFloatOrNull()
         if (w != null && h != null && h > 0f) aspect = w / h
     }
-    if (client != null && cacheDir != null) {
-        val cached = remember(url, client, sessionId, cacheDir) {
-            client.cachedImageFile(url, sessionId, cacheDir)?.takeIf { it.isFile && it.length() > 0 }
-        }
-        if (cached != null) {
-            // Read the dimensions right here when the file is already cached (the scroll-up case):
-            // the space is reserved at the video's real aspect on the very first frame, so scrolling
-            // past it does not shove the chat around a beat later.
-            if (aspect == null) aspect = videoAspectFile(cached)
-            if (file != cached) file = cached
-        }
+    if (cached != null) {
+        // Read the dimensions right here when the file is already cached (the scroll-up case):
+        // the space is reserved at the video's real aspect on the very first frame, so scrolling
+        // past it does not shove the chat around a beat later.
+        if (aspect == null) aspect = videoAspectFile(cached)
+        if (file != cached) file = cached
     }
     LaunchedEffect(url, file) {
         val f = file ?: run {
@@ -511,7 +516,10 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
                 ?: run { failed = true; return@LaunchedEffect }
         }
         if (aspect == null) aspect = withContext(Dispatchers.IO) { videoAspectFile(f) }
-        if (poster == null) poster = withContext(Dispatchers.IO) { videoPoster(f) }
+        if (poster == null) {
+            val p = StripCache.poster(f.path) ?: withContext(Dispatchers.IO) { videoPoster(f) }
+            if (p != null) { poster = p; StripCache.putPoster(f.path, p) }
+        }
         // Warm the scrub-preview strip now, while the row sits in the chat: by the time the
         // fullscreen player opens, its bubble already has frames on the very first touch
         // instead of extracting one under the finger (~1s on a single-keyframe clip).
@@ -864,6 +872,20 @@ private object StripCache {
     private val stripScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val order = ArrayDeque<String>()
     private val maps = HashMap<String, HashMap<Long, ImageBitmap>>()
+    // Inline-row posters (maxEdge 1200), separate from the 360px scrub strip: the chat row shows
+    // the poster full-width, so it keeps its own resolution. Bounded like the strips.
+    private const val MAX_POSTERS = 6
+    private val posters = HashMap<String, ImageBitmap>()
+    private val posterOrder = ArrayDeque<String>()
+
+    /** The cached inline poster for [path], if an earlier visit already decoded one. */
+    fun poster(path: String): ImageBitmap? = synchronized(this) { posters[path] }
+
+    fun putPoster(path: String, bmp: ImageBitmap) = synchronized(this) {
+        posters[path] = bmp
+        if (!posterOrder.contains(path)) posterOrder.addLast(path)
+        while (posterOrder.size > MAX_POSTERS) posters.remove(posterOrder.removeFirst())
+    }
 
     private fun mapFor(path: String): HashMap<Long, ImageBitmap> = synchronized(this) {
         maps.getOrPut(path) {
