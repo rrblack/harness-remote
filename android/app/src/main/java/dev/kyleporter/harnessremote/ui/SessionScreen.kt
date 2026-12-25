@@ -893,8 +893,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             bionicCreating = bionicCreating,
             bionicError = bionicError,
             onBionicNewChat = { model, effort ->
-                // Effort-only: Bionic CAN change this chat's effort in place (setSessionModel), so no new
-                // chat is needed - set it right here. A model choice still starts a new chat in the project.
+                // Effort-only: set this chat's effort in place (setSessionModel), no new chat needed. A model
+                // choice here starts a separate NEW chat in the project; the open chat's own model changes
+                // in place from the MODEL chips above.
                 if (model.isBlank()) {
                     act { client.bionicSetEffort(id, effort); snackbar.showSnackbar("Effort set to $effort") }
                 } else if (!bionicCreating) {
@@ -902,7 +903,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     bionicError = null
                     scope.launch {
                         val r = runCatching {
-                            client.bionicNewChatWithModel(id, model, effort)
+                            client.bionicCreate(session.bionicProject, model, effort)
                         }
                         bionicCreating = false
                         r.onSuccess { ns ->
@@ -920,7 +921,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
             },
             onDismiss = { showSettings = false; bionicError = null },
-            onModel = { model, provider -> act { client.setModel(id, model, provider) } },
+            onModel = if (isBionic) {
+                model, _ -> act { client.bionicSetModel(id, model); snackbar.showSnackbar("Model switched to $model") }
+            } else {
+                model, provider -> act { client.setModel(id, model, provider) }
+            },
             onEffort = { level -> act { client.setEffort(id, level) } },
             onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
             onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated") } } else null,

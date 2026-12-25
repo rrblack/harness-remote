@@ -325,7 +325,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                                 )
                             }
                         }
-                        Text("A new chat's model cannot be changed in place, so picking one here is permanent for that chat. Effort can be changed later, in the chat's settings.", color = Gray, fontSize = 11.sp)
+                        Text("You can change the model later in the chat's settings, in place - the conversation carries over. Effort can be changed there too.", color = Gray, fontSize = 11.sp)
                     }
                 }
             } else {

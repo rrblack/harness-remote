@@ -92,8 +92,16 @@ fun SessionSettingsDialog(
     var failed by remember { mutableStateOf<String?>(null) }
     var approvalSel by remember { mutableStateOf<String?>(null) }
     var bionicEffortSel by remember { mutableStateOf<String?>(null) } // optimistic highlight for the effort chips
+    var bionicCatalog by remember { mutableStateOf<BionicCatalog?>(null) }
+    var bionicModelsErr by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         runCatching { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
+    }
+    LaunchedEffect(bionic) {
+        if (!bionic) return@LaunchedEffect
+        runCatching { parseBionicList(client.bionicList()) }
+            .onSuccess { bionicCatalog = it }
+            .onFailure { bionicModelsErr = it.message ?: "Could not read Bionic's models" }
     }
     val chipColors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f))
 
@@ -145,7 +153,29 @@ fun SessionSettingsDialog(
                         color = Gray, fontSize = 11.sp,
                     )
                 }
-                if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
+                if (bionic) {
+                    // The chat's own model, changed IN PLACE via Bionic setSessionModel - same pattern as the
+                    // effort chips and the cloud harness MODEL section: the conversation carries over.
+                    Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    val knownBionic = bionicCatalog?.let { saneModelNames(it.sessionsByProject.values.flatten().map { chat -> chat.model }, it.externalModels) }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        (knownBionic ?: emptyList()).forEach { m ->
+                            FilterChip(
+                                selected = currentModel == m,
+                                onClick = { if (currentModel != m) onModel(m, "") },
+                                label = { Text(m, fontSize = 12.sp) },
+                                colors = chipColors,
+                            )
+                        }
+                    }
+                    if (knownBionic == null) Text(bionicModelsErr ?: "Loading models…", color = Gray, fontSize = 12.sp)
+                    Text(
+                        if (busy) "The new model answers from the next message; a cold model loads first. The conversation carries over."
+                        else "Switches right away: the new model answers the next message and the conversation carries over.",
+                        color = Gray, fontSize = 11.sp,
+                    )
+                }
+                if (bionic) BionicSection(client, cwd, busy, bionicEffortLevels, bionicCatalog, bionicModelsErr, bionicCreating, bionicError, onBionicNewChat, onBionicDownload)
                 if (apiModels != null) {
                     // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
@@ -251,10 +281,10 @@ private fun fmtSize(b: Long): String = when {
 }
 
 /**
- * Bionic cannot change an existing chat's model or effort, so this section never edits the open chat:
- * it starts a NEW chat in the same project with the chosen model and/or effort. The model chips are the
- * models already in use in Bionic on this computer; the effort chips are only the levels this Bionic
- * accepts for a new chat (it reports them on bionic-list), so nothing offered here gets dropped.
+ * Starts a NEW chat in the same project with the chosen model and/or effort. The open chat itself can now
+ * switch both in place (the MODEL and EFFORT sections above), so this is only for a fresh history. The model
+ * chips are the models already in use in Bionic on this computer; the effort chips are only the levels this
+ * Bionic accepts for a new chat (it reports them on bionic-list), so nothing offered here gets dropped.
  * The file browser lists a folder's files and taps one to download it through the bridge.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -264,6 +294,8 @@ private fun BionicSection(
     cwd: String,
     busy: Boolean,
     helloEffortLevels: List<String>?,
+    catalog: BionicCatalog?,
+    modelsErr: String?,
     creating: Boolean,
     createError: String?,
     onNewChat: (model: String, effort: String) -> Unit,
@@ -272,13 +304,6 @@ private fun BionicSection(
     val scope = rememberCoroutineScope()
     var model by remember { mutableStateOf("") }
     var effort by remember { mutableStateOf("") }
-    var catalog by remember { mutableStateOf<BionicCatalog?>(null) }
-    var modelsErr by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        runCatching { parseBionicList(client.bionicList()) }
-            .onSuccess { catalog = it }
-            .onFailure { modelsErr = it.message ?: "Could not read Bionic's models" }
-    }
     // Models offered as chips: usable models in use in Bionic, plus Bionic's enabled external API
     // models (e.g. a local Basalt engine) which no existing chat shows. Stale names are filtered out.
     val knownModels = catalog?.let { saneModelNames(it.sessionsByProject.values.flatten().map { chat -> chat.model }, it.externalModels) }
@@ -286,7 +311,7 @@ private fun BionicSection(
     LaunchedEffect(levels) { if (effort.isNotEmpty() && effort !in levels) effort = "" } // never keep a level this Bionic would drop
 
     Text("NEW CHAT WITH…", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-    Text("A chat's model cannot be changed in place, so picking one here starts a new chat in the same project. Effort needs no new chat - use the EFFORT chips above.", color = Gray, fontSize = 11.sp)
+    Text("This starts a NEW chat with a fresh history. The open chat keeps its model and effort above (both change in place); use this only when you want a separate conversation.", color = Gray, fontSize = 11.sp)
     when (val m = knownModels) {
         null -> Text(modelsErr ?: "Loading models…", color = Gray, fontSize = 13.sp)
         else -> if (m.isEmpty()) {

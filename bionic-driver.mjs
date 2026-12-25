@@ -64,7 +64,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -77,7 +77,7 @@ function externalApiModelNames() {
     return Object.entries(j.models || {}).filter(([, c]) => c && c.enabled === true).map(([name]) => name);
   } catch { return []; }
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'chat-status', 'parts'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -784,7 +784,7 @@ async function openSession() {
     bionic.restored = true;
     return;
   }
-  // A new Bionic chat can carry a model + effort (the existing session can't change them later).
+  // A new Bionic chat can carry a model + effort; an existing chat changes both in place (--set-model / --set-effort).
   // A value this Bionic rejects is dropped on its own (the other one is kept) and the phone is told.
   let model = String(process.env.BIONIC_NEW_MODEL || '').trim();
   let effort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
@@ -3517,6 +3517,27 @@ async function oneShotWork() {
     if (modelSpecifier !== undefined) params.modelSpecifier = modelSpecifier;
     const r = await agent('rpc', 'setSessionModel', params);
     return { effortSet: level, modelKept: modelSpecifier === undefined ? null : modelSpecifier, result: r === undefined ? null : r };
+  }
+  if (MODE === 'set-model') {
+    const model = String(extra || '').trim();
+    if (!projectIdentifier || !sessionId || !model) throw new Error('Usage: --set-model <projectId> <sessionId> <model>');
+    // In-place model switch, the phone-side twin of the desktop composer's model dropdown. setSessionModel
+    // takes modelSpecifier as an object (zod) while sessionsList exposes a plain "provider/model" string, so
+    // build the same specifier shape create-in uses. Effort is read back from the chat and passed along so a
+    // model switch never drops it (an omitted field means "keep", as set-effort above verifies).
+    const specifier = externalApiModelNames().includes(model)
+      ? { type: 'externalApi', model }
+      : { type: 'indexed', indexedModelIdentifier: model };
+    let reasoningLevel;
+    try {
+      const list = await agent('sessionsList', { device, projectIdentifier }, 10000);
+      const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
+      if (s && s.effort) reasoningLevel = String(s.effort);
+    } catch { /* no effort to keep */ }
+    const params = { device, projectIdentifier, sessionId, modelSpecifier: specifier };
+    if (reasoningLevel) params.reasoningLevel = reasoningLevel;
+    const r = await agent('rpc', 'setSessionModel', params);
+    return { modelSet: model, effortKept: reasoningLevel || null, result: r === undefined ? null : r };
   }
   if (MODE === 'chat-status') {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --chat-status <projectId> <sessionId>');
