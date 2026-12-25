@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -64,10 +65,12 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import dev.kyleporter.harnessremote.net.BridgeClient
 import kotlin.math.abs
+import kotlin.math.max
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -691,9 +694,15 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 var pw = maxW
                 var ph = pw / a
                 if (ph > maxH) { ph = maxH; pw = ph * a }
+                // Pinch-zoom state: two fingers scale the picture around their centroid and pan it
+                // while zoomed; a single finger keeps tapping to play/pause. The scale rides on a
+                // graphicsLayer over the picture Box, so the controls column stays put.
+                var zoomScale by remember(file) { mutableFloatStateOf(1f) }
+                var zoomOffset by remember(file) { mutableStateOf(Offset.Zero) }
                 Box(
                     Modifier.align(Alignment.Center)
                         .size((pw / density.density).dp, (ph / density.density).dp)
+                        .graphicsLayer(scaleX = zoomScale, scaleY = zoomScale, translationX = zoomOffset.x, translationY = zoomOffset.y)
                 ) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
@@ -709,11 +718,23 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                     // spot undoes that toggle and skips ∓5s instead (left/right half, YouTube-style).
                     // detectTapGestures would wait out the double-tap timeout before firing a single
                     // tap — a ~0.5s pause delay — so the two taps are told apart here directly.
-                    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+                    Box(Modifier.fillMaxSize().pointerInput(pw, ph, maxW, maxH) {
                         awaitEachGesture {
                             var firstAt = 0L
                             var firstX = 0f
                             var firstY = 0f
+                            // How far the zoomed picture may move before its edge leaves the screen.
+                            fun clampZoom(o: Offset, s: Float): Offset {
+                                val mx = max(0f, pw * s / 2f - maxW / 2f)
+                                val my = max(0f, ph * s / 2f - maxH / 2f)
+                                return Offset(o.x.coerceIn(-mx, mx), o.y.coerceIn(-my, my))
+                            }
+                            fun spanOf(cs: List<androidx.compose.ui.input.pointer.PointerInputChange>): Float {
+                                if (cs.size < 2) return 1f
+                                val dx = cs[0].position.x - cs[1].position.x
+                                val dy = cs[0].position.y - cs[1].position.y
+                                return max(1f, kotlin.math.sqrt(dx * dx + dy * dy))
+                            }
                             while (true) {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 val now = System.currentTimeMillis()
@@ -737,9 +758,47 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                     firstX = down.position.x
                                     firstY = down.position.y
                                 }
-                                do {
-                                    val ev = awaitPointerEvent()
-                                } while (ev.changes.any { it.pressed })
+                                // Wait for the hand to lift. A second finger joining turns the rest
+                                // of this gesture into a pinch: zoom around the centroid plus pan,
+                                // consumed so the tap logic above never reads a pinch as a tap.
+                                var ev = awaitPointerEvent()
+                                while (ev.changes.any { it.pressed }) {
+                                    val pressed = ev.changes.filter { it.pressed }
+                                    if (pressed.size < 2) { ev = awaitPointerEvent(); continue }
+                                    var anchorC = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
+                                    var anchorSpan = spanOf(pressed)
+                                    var s = zoomScale
+                                    var t = zoomOffset
+                                    var pinching = true
+                                    while (pinching) {
+                                        ev = awaitPointerEvent()
+                                        val p2 = ev.changes.filter { it.pressed }
+                                        if (p2.size >= 2) {
+                                            val c = p2.fold(Offset.Zero) { a, ch -> a + ch.position } / p2.size.toFloat()
+                                            val spanNow = spanOf(p2)
+                                            val z = (spanNow / anchorSpan).coerceAtLeast(0.001f)
+                                            val ns = (s * z).coerceIn(1f, 6f)
+                                            val zEff = ns / s
+                                            // Keep the content point under the centroid pinned to the
+                                            // finger, then follow the centroid's own movement.
+                                            t = clampZoom(
+                                                t + Offset(
+                                                    s * (c.x * (1f - zEff) + (c.x - anchorC.x)),
+                                                    s * (c.y * (1f - zEff) + (c.y - anchorC.y)),
+                                                ), ns,
+                                            )
+                                            s = ns
+                                            anchorC = c
+                                            anchorSpan = spanNow
+                                        }
+                                        zoomScale = s
+                                        zoomOffset = t
+                                        if (!ev.changes.any { it.pressed }) pinching = false
+                                        else ev.changes.forEach { ch -> if (ch.pressed) ch.consume() }
+                                    }
+                                    firstAt = 0L
+                                    break
+                                }
                             }
                         }
                     })
