@@ -53,7 +53,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $base 'start-brid
 
 # 5. Bring the Bionic guard back (it died with the node processes; Bionic itself is untouched).
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-$driver = Join-Path $root 'bionic-driver.mjs'
+$driver = Join-Path $root 'guard\bionic-driver.mjs'
 Start-Sleep -Seconds 1
 $guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'bionic-driver\.mjs' } |

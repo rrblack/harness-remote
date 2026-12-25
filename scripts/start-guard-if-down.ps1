@@ -5,7 +5,7 @@
 # script so manual restarts do not leave the permission guard down.
 $base = Split-Path -Parent $MyInvocation.MyCommand.Path; $root = Split-Path -Parent $base
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-$driver = Join-Path $root 'bionic-driver.mjs'
+$driver = Join-Path $root 'guard\bionic-driver.mjs'
 $injector = Join-Path $root 'hide-confirm-card.mjs'
 # The confirm-card injector is idempotent too: one instance hides the per-command card; extra instances would just idle.
 $injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
