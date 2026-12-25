@@ -558,7 +558,9 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     var pos by remember(file) { mutableStateOf(0L) }
     var scrubbing by remember(file) { mutableStateOf(false) }
     var scrubPos by remember(file) { mutableStateOf(0L) }
-    var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
+    // Keep the bubble up ~0.7s after the finger lifts, so a tap shows the target frame while
+    // the picture catches up instead of the controls blinking empty.
+    var holdBubble by remember(file) { mutableStateOf(false) }
     // Frames for the scrub bubble, keyed by time. These clips carry a single keyframe at t=0
     // (ffprobe-verified on the ComfyUI outputs), so fetching the frame at time t decodes forward
     // from 0 every time — far too slow to do per finger move. Pre-extract a strip once the
@@ -575,13 +577,20 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 r.setDataSource(file.path)
                 var t = 0L
                 var made = 0
-                while (made < n) {
-                    val f = r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: break
-                    val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
-                        android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
-                    } ?: break
-                    withContext(Dispatchers.Main) { strip[t] = bmp }
-                    made++
+                // A single bad frame must not end the strip (that was "the preview works for the
+                // first couple of seconds then disappears"): skip it and keep going, and stop at
+                // the end of the file rather than at the frame count.
+                while (t <= duration && made < n) {
+                    val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                    if (f != null) {
+                        val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
+                            android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+                        }
+                        if (bmp != null) {
+                            withContext(Dispatchers.Main) { strip[t] = bmp }
+                            made++
+                        }
+                    }
                     t += step
                 }
             } finally { runCatching { r.release() } }
@@ -627,7 +636,12 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
         lastTopUp = System.currentTimeMillis()
         val target = scrubPos
         val bmp = withContext(Dispatchers.IO) { videoFrameAt(file, target) }
-        if (bmp != null && scrubPos == target) preview = bmp
+        // Written straight into the strip: every spot the finger visits stays cached, and a
+        // frame extracted for a position the finger has since moved past still helps later.
+        if (bmp != null) strip[target] = bmp
+    }
+    LaunchedEffect(holdBubble) {
+        if (holdBubble) { kotlinx.coroutines.delay(700); holdBubble = false }
     }
     val density = LocalDensity.current
     // Default decorFitsSystemWindows on purpose: opting out made the back gesture land in the wrong
@@ -703,7 +717,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 Modifier.fillMaxWidth().align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                val pv = if (scrubbing) stripFrameAt(scrubPos) ?: preview else null
+                val pv = if (scrubbing || holdBubble) stripFrameAt(scrubPos) else null
                 if (pv != null) {
                     Column(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Image(pv, null, Modifier.height(150.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
@@ -773,7 +787,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                     if (lastLiveTarget < 0L || abs(lastLiveTarget - scrubPos) > 300L) exo.seekTo(scrubPos)
                                     pos = scrubPos
                                     scrubbing = false
-                                    preview = null
+                                    holdBubble = true
                                 }
                             }
                         }

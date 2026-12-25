@@ -632,9 +632,13 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()
             else -> "jpg"
         }
+        // Videos get their own cache name ("-kf"): the bridge serves keyframe-dense re-encodes
+        // so the phone can seek without decoding from t=0, and phones still holding the original
+        // bytes under the old name must not keep serving them.
+        val kf = if (isVideoUrl(url)) "-kf" else ""
         return java.io.File(
             java.io.File(cacheDir, "images"),
-            safe(server.id) + "-" + safe(sessionId) + "-" + java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + "." + ext,
+            safe(server.id) + "-" + safe(sessionId) + "-" + java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) } + kf + "." + ext,
         )
     }
 
@@ -665,6 +669,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             try {
                 body.byteStream().use { input -> part.outputStream().use { input.copyTo(it) } }
                 if (!part.renameTo(dest)) return@withContext null
+                // Drop the pre-"-kf" twin (the original single-keyframe bytes) so the cache
+                // doesn't keep a stale copy of every video around.
+                if (dest.name.contains("-kf.")) runCatching { java.io.File(dir, dest.name.replace("-kf.", ".")).delete() }
             } finally { part.delete() }
             dest
         }
