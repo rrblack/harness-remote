@@ -9,12 +9,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.49';
+const VERSION = '1.5.50';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -66,6 +66,69 @@ const dataDir = path.join(os.homedir(), '.harness-remote');
 const configPath = path.resolve(flag('--config') || path.join(dataDir, 'config.json'));
 const sessionsPath = path.join(path.dirname(configPath), 'sessions.json');
 fs.mkdirSync(path.dirname(configPath), { recursive: true });
+
+// ---------------------------------------------------------------- keyframe re-encode (scrub)
+//
+// MiniMax/ComfyUI clips ship with a single keyframe at t=0 (ffprobe-verified), so on the phone
+// every scrub seek decodes forward from the start — a ~1s stall mid-clip — and thumbnail
+// extraction snaps to frame 0. When a video is requested, re-encode it once with a keyframe
+// every second (libx264 crf 20 veryfast, audio stream-copied, +faststart) into
+// ~/.harness-remote/kf-cache, keyed by source path+mtime+size, and serve that. Sources that
+// are already keyframe-dense (screen recordings etc.) are served untouched; anything that
+// fails (no ffmpeg, odd codec, timeout) falls back to the original bytes.
+
+const KF_CACHE_DIR = path.join(dataDir, 'kf-cache');
+const KF_VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm']);
+const kfInFlight = new Map();
+
+function kfRun(bin, args) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { timeout: 30000, maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => resolve(err ? null : String(stdout)));
+  });
+}
+
+async function kfAlreadyDense(real) {
+  // Keyframes roughly every ≤2s already? Leave the original alone — no re-encode, no quality pass.
+  const durOut = await kfRun('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', real]);
+  if (durOut === null) return true; // can't tell → don't touch it
+  const dur = Number(durOut.trim());
+  const pktOut = await kfRun('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=flags', '-of', 'csv=p=0', real]);
+  if (pktOut === null) return true;
+  const keys = pktOut.split('\n').filter((l) => l.includes('K')).length;
+  return Number.isFinite(dur) && dur > 0 && keys >= Math.max(2, dur / 2);
+}
+
+async function kfVariantFor(real, st) {
+  if (st.size > 100 * 1024 * 1024) return null;
+  if (await kfAlreadyDense(real)) return null;
+  const key = crypto.createHash('sha256').update(real + '|' + st.mtimeMs + '|' + st.size).digest('hex').slice(0, 32) + '.mp4';
+  const out = path.join(KF_CACHE_DIR, key);
+  try { if (fs.statSync(out).size > 0) return out; } catch {}
+  if (kfInFlight.has(key)) return kfInFlight.get(key);
+  const job = (async () => {
+    const tmp = out + '.' + process.pid + '.part';
+    try {
+      fs.mkdirSync(KF_CACHE_DIR, { recursive: true });
+      await new Promise((resolve, reject) => {
+        execFile('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', real,
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+          '-g', '24', '-keyint_min', '24', '-sc_threshold', '0',
+          '-force_key_frames', 'expr:gte(t,n_forced*1)',
+          '-c:a', 'copy', '-movflags', '+faststart', tmp],
+          { timeout: 180000 }, (err) => (err ? reject(err) : resolve()));
+      });
+      fs.renameSync(tmp, out);
+      return out;
+    } catch {
+      try { fs.unlinkSync(tmp); } catch {}
+      return null;
+    } finally {
+      kfInFlight.delete(key);
+    }
+  })();
+  kfInFlight.set(key, job);
+  return job;
+}
 
 // ---------------------------------------------------------------- config
 
@@ -3202,8 +3265,18 @@ async function routeRequest(req, res) {
       : head[0] === 0x47 && head[1] === 0x49 ? 'image/gif' : head[0] === 0x52 && head[3] === 0x46 ? 'image/webp'
       : head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3 ? 'video/webm'
       : isFtyp ? (head[8] === 0x71 && head[9] === 0x74 ? 'video/quicktime' : 'video/mp4') : 'image/jpeg';
-    res.writeHead(200, { 'content-type': mime, 'content-length': st.size, 'cache-control': 'private, max-age=86400' });
-    const stream = fs.createReadStream(file);
+    // Same keyframe-dense treatment as /file for videos the model attached.
+    let serveFile = file;
+    let serveSt = st;
+    let serveMime = mime;
+    if (mime === 'video/mp4' || mime === 'video/quicktime' || mime === 'video/webm') {
+      const variant = await kfVariantFor(file, st);
+      if (variant) {
+        try { serveSt = fs.statSync(variant); serveFile = variant; serveMime = 'video/mp4'; } catch {}
+      }
+    }
+    res.writeHead(200, { 'content-type': serveMime, 'content-length': serveSt.size, 'cache-control': 'private, max-age=86400' });
+    const stream = fs.createReadStream(serveFile);
     stream.on('error', () => { try { res.destroy(); } catch {} });
     return stream.pipe(res);
   }
@@ -3231,15 +3304,27 @@ async function routeRequest(req, res) {
     if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
     const ext = path.extname(real).toLowerCase();
     const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive' };
+    // Videos are served as a keyframe-dense re-encode when one is cached or can be made
+    // (kfVariantFor): the phone's scrubber then seeks without decoding from t=0 every time.
+    // The filename in the headers stays the source's; only the bytes change.
+    let serveFile = real;
+    let serveSt = st;
+    let serveMime = MIME[ext] || 'application/octet-stream';
+    if (KF_VIDEO_EXTS.has(ext)) {
+      const variant = await kfVariantFor(real, st);
+      if (variant) {
+        try { serveSt = fs.statSync(variant); serveFile = variant; serveMime = 'video/mp4'; } catch {}
+      }
+    }
     // Header values must be Latin-1 (Node throws ERR_INVALID_CHAR otherwise), so filename= is plain ASCII
     // and filename* (RFC 6266 / 5987) carries the real UTF-8 name for clients that read it.
     const name = path.basename(real);
     const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_').trim() || 'download';
     const utf8Name = encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-    const total = st.size;
-    const lastModified = st.mtime.toUTCString();
+    const total = serveSt.size;
+    const lastModified = serveSt.mtime.toUTCString();
     const headers = {
-      'content-type': MIME[ext] || 'application/octet-stream',
+      'content-type': serveMime,
       'content-disposition': `attachment; filename="${asciiName}"; filename*=UTF-8''${utf8Name}`,
       'cache-control': 'no-store',
       'accept-ranges': 'bytes',
@@ -3273,7 +3358,7 @@ async function routeRequest(req, res) {
     } else {
       res.writeHead(200, { ...headers, 'content-length': total });
     }
-    const stream = range !== undefined ? fs.createReadStream(real, { start, end }) : fs.createReadStream(real);
+    const stream = range !== undefined ? fs.createReadStream(serveFile, { start, end }) : fs.createReadStream(serveFile);
     stream.on('error', () => { try { res.destroy(); } catch {} });
     return stream.pipe(res);
   }
