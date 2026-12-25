@@ -245,7 +245,7 @@ fun imageAspectFile(file: java.io.File): Float? = runCatching {
 /** Decode near [maxEdge], then finish with a filtering resize. inSampleSize alone drops pixels
  *  (jagged/aliased on PNGs, which model images are); decoding to at most 2x the target and scaling
  *  with a filter keeps the chat preview smooth without decoding full-size. */
-private fun filteredDownsample(w: Int, h: Int, maxEdge: Int, decode: (sample: Int) -> Bitmap?): ImageBitmap? {
+internal fun filteredDownsample(w: Int, h: Int, maxEdge: Int, decode: (sample: Int) -> Bitmap?): ImageBitmap? {
     var sample = 1
     while (maxOf(w, h) / sample > maxEdge * 2) sample *= 2
     val bmp = decode(sample) ?: return null
