@@ -29,6 +29,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.ui.draw.rotate
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -935,6 +936,20 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         onClose = { sidePanel = false },
         onDelete = { sidePanel = false; confirmDelete = true },
     )
+
+    // Deterministic back handling for the fullscreen overlays: back closes the topmost one instead
+    // of navigating away from the chat. Registered after MainActivity's nav BackHandler, so it wins.
+    BackHandler(
+        enabled = viewFile != null || zoomVideo != null || zoomGif != null || zoomImage != null || zoomPhoto != null
+    ) {
+        when {
+            viewFile != null -> viewFile = null
+            zoomVideo != null -> zoomVideo = null
+            zoomGif != null -> zoomGif = null
+            zoomImage != null -> zoomImage = null
+            zoomPhoto != null -> zoomPhoto = null
+        }
+    }
 
     viewFile?.let { p -> FileViewerDialog(client, p) { viewFile = null } }
 

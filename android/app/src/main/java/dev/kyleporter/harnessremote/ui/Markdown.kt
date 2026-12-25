@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -25,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -32,10 +34,12 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.layout.size
 import android.view.ViewGroup
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -436,7 +440,7 @@ fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
     LaunchedEffect(file) {
         bytes = withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() }
     }
-    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
         Box(
             Modifier.fillMaxSize().background(Color.Black).clickable(onClick = onDismiss),
             contentAlignment = Alignment.Center,
@@ -499,69 +503,194 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 
 @Composable
 private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
-    // Fade the poster in when it arrives instead of letting it pop over the black box.
+    // A poster preview with a play affordance: tapping the video opens the fullscreen player (the
+    // requested default), so there is no inline VideoView and no separate expand icon anymore.
     val posterFade by animateFloatAsState(if (poster != null) 1f else 0f, tween(200), label = "poster fade")
-    // The 1.6.18 player, verbatim: it worked. The 1.6.19/1.6.20 inline MediaController crashed the
-    // chat: addView() on a MediaController throws (its constructor already parents it to its own
-    // internal window). Scrubbing lives in the fullscreen dialog instead.
-    val context = LocalContext.current
-    var playing by remember(file) { mutableStateOf(false) }
-    val view = remember(file) {
-        android.widget.VideoView(context).apply {
-            setOnCompletionListener { playing = false }
-            setOnErrorListener { _, _, _ -> playing = false; true }
-        }
-    }
-    var loadedPath by remember(file) { mutableStateOf<String?>(null) }
-    Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
-        AndroidView(modifier = Modifier.fillMaxSize(), factory = { view }, update = {
-            if (loadedPath != file.path) { it.setVideoPath(file.path); loadedPath = file.path; playing = false }
-        }, onRelease = { it.stopPlayback() })
-        // Poster until first play, then a tap toggles play/pause.
-        Box(Modifier.fillMaxSize().clickable {
-            if (view.isPlaying) view.pause() else view.start()
-            playing = view.isPlaying
-        }) {
-            if (!playing && poster != null) Image(poster, null, Modifier.fillMaxSize().alpha(posterFade), contentScale = ContentScale.Fit)
-            if (!playing) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
-                }
-            }
-        }
-        if (onExpand != null) {
-            IconButton(onClick = onExpand, modifier = Modifier.align(Alignment.TopEnd)) {
-                Text("⤢", color = Color.White, fontSize = 22.sp)
-            }
+    Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black).clickable { onExpand?.invoke() }) {
+        if (poster != null) Image(poster, null, Modifier.fillMaxSize().alpha(posterFade), contentScale = ContentScale.Fit)
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
         }
     }
 }
 
-/** Full-screen video player with system controls. Dismissing pauses and releases it. */
+/** Full-screen video player. TextureView (a SurfaceView lands in the wrong place inside a dialog
+ *  window — that was the "picture on the top half, black underneath" bug), sized to the video's own
+ *  aspect ratio and centered, with custom controls: play/pause and a scrubber that shows the frame
+ *  at the touched second while dragging. Dismissing releases the player. */
 @Composable
 fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    var videoAspect by remember(file) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(file) {
+        videoAspect = withContext(Dispatchers.IO) { videoAspectFile(file) }
+    }
+    val ctl = remember(file) { VideoCtl() }
+    var playing by remember(file) { mutableStateOf(false) }
+    var duration by remember(file) { mutableStateOf(0L) }
+    var pos by remember(file) { mutableStateOf(0L) }
+    var scrubbing by remember(file) { mutableStateOf(false) }
+    var scrubPos by remember(file) { mutableStateOf(0L) }
+    var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
+    ctl.onPlaying = { playing = it }
+    ctl.onDuration = { duration = it }
+    DisposableEffect(file) { onDispose { ctl.release() } }
+    // Keep the scrubber in step with playback while it plays.
+    LaunchedEffect(ctl, playing) {
+        while (playing) {
+            pos = ctl.player?.currentPosition?.toLong() ?: pos
+            kotlinx.coroutines.delay(250)
+        }
+    }
+    // While the finger is on the scrubber, show the frame at that second (debounced: extract once
+    // the drag pauses, not on every tick).
+    LaunchedEffect(scrubbing, scrubPos) {
+        if (!scrubbing) return@LaunchedEffect
+        kotlinx.coroutines.delay(150)
+        preview = withContext(Dispatchers.IO) { videoFrameAt(file, scrubPos) }
+    }
+    val density = LocalDensity.current
+    // Default decorFitsSystemWindows on purpose: opting out made the back gesture land in the wrong
+    // window (it took two swipes to dismiss) — the photo viewer, which dismisses on the first
+    // swipe, uses the default.
+    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
-                android.widget.FrameLayout(ctx).apply {
-                    val player = android.widget.VideoView(ctx)
-                    addView(player, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-                    // Never addView() the controller: its constructor already parents it to its own
-                    // internal PhoneWindow (initFloatingWindow -> setContentView(this)) and it floats
-                    // above the anchor via WindowManager. addView() here throws
-                    // "The specified child already has a parent" — that is the video-dialog crash.
-                    val controller = android.widget.MediaController(ctx).apply { setAnchorView(player) }
-                    player.setMediaController(controller)
-                    player.setVideoPath(file.path)
-                    player.start()
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                // Fit the video inside the screen at its own aspect ratio, centered: letterbox
+                // bars on whichever sides are left over, never a top-anchored picture.
+                val a = (videoAspect ?: 16f / 9f).coerceIn(0.3f, 3f)
+                val maxW = constraints.maxWidth.toFloat()
+                val maxH = constraints.maxHeight.toFloat()
+                var pw = maxW
+                var ph = pw / a
+                if (ph > maxH) { ph = maxH; pw = ph * a }
+                Box(
+                    Modifier.align(Alignment.Center)
+                        .size((pw / density.density).dp, (ph / density.density).dp)
+                ) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            val texture = android.view.TextureView(ctx)
+                            val player = android.media.MediaPlayer()
+                            ctl.player = player
+                            var surfaceReady = false
+                            var prepared = false
+                            texture.surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                                    surfaceReady = true
+                                    runCatching { player.setSurface(android.view.Surface(surface)) }
+                                    if (prepared) { runCatching { player.start() }; ctl.onPlaying?.invoke(true) }
+                                }
+                                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {}
+                                override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
+                                    surfaceReady = false
+                                    return true
+                                }
+                                override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
+                            }
+                            player.setOnPreparedListener {
+                                prepared = true
+                                ctl.duration = it.duration.toLong()
+                                ctl.onDuration?.invoke(it.duration.toLong())
+                                if (surfaceReady) { runCatching { player.start() }; ctl.onPlaying?.invoke(true) }
+                            }
+                            player.setOnCompletionListener { ctl.onPlaying?.invoke(false) }
+                            player.setOnErrorListener { _, _, _ -> ctl.onPlaying?.invoke(false); true }
+                            runCatching {
+                                player.setDataSource(file.path)
+                                player.prepareAsync()
+                            }
+                            texture
+                        },
+                    )
+                    // Tap the picture itself to play/pause.
+                    Box(Modifier.fillMaxSize().clickable { ctl.toggle() })
                 }
-            })
+            }
+            // Controls: scrub preview bubble while dragging, then play/pause + time + slider.
+            Column(
+                Modifier.fillMaxWidth().align(Alignment.BottomCenter)
+                    .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                val pv = preview
+                if (scrubbing && pv != null) {
+                    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Image(pv, null, Modifier.height(150.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
+                        Text(fmtMs(scrubPos), color = Color.White, fontSize = 12.sp)
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { ctl.toggle() }) {
+                        Text(if (playing) "⏸" else "▶", color = Color.White, fontSize = 20.sp)
+                    }
+                    Text(fmtMs(if (scrubbing) scrubPos else pos), color = Color.White, fontSize = 12.sp)
+                    Slider(
+                        value = (if (scrubbing) scrubPos else pos).toFloat().coerceIn(0f, duration.toFloat().coerceAtLeast(1f)),
+                        onValueChange = { scrubbing = true; scrubPos = it.toLong() },
+                        onValueChangeFinished = {
+                            ctl.seek(scrubPos)
+                            pos = scrubPos
+                            scrubbing = false
+                            preview = null
+                        },
+                        valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
+                        enabled = duration > 0,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(fmtMs(duration), color = Color.White, fontSize = 12.sp)
+                }
+            }
             IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
                 Icon(Icons.Filled.Close, "Close", tint = Color.White)
             }
         }
     }
 }
+
+/** Owns the fullscreen dialog's [android.media.MediaPlayer]; the composable mirrors its state via
+ *  [onPlaying]/[onDuration] and drives it through [toggle]/[seek]. */
+private class VideoCtl {
+    var player: android.media.MediaPlayer? = null
+    var onPlaying: ((Boolean) -> Unit)? = null
+    var onDuration: ((Long) -> Unit)? = null
+    var duration: Long = 0
+    fun toggle() {
+        val p = player ?: return
+        runCatching {
+            if (p.isPlaying) { p.pause(); onPlaying?.invoke(false) }
+            else { p.start(); onPlaying?.invoke(true) }
+        }
+    }
+    fun seek(ms: Long) {
+        val p = player ?: return
+        runCatching { p.seekTo(ms.toInt().coerceAtLeast(0)) }
+    }
+    fun release() {
+        val p = player ?: return
+        player = null
+        runCatching { p.stop() }
+        runCatching { p.release() }
+    }
+}
+
+/** m:ss from milliseconds. */
+private fun fmtMs(ms: Long): String {
+    val s = (ms / 1000).coerceAtLeast(0)
+    return "${s / 60}:${(s % 60).toString().padStart(2, '0')}"
+}
+
+/** The frame at [timeMs] of [file], downsampled for a scrub-preview bubble. Call off the main thread. */
+private fun videoFrameAt(file: File, timeMs: Long, maxEdge: Int = 360): ImageBitmap? = runCatching {
+    val r = android.media.MediaMetadataRetriever()
+    try {
+        r.setDataSource(file.path)
+        val f = r.getFrameAtTime(timeMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: return@runCatching null
+        filteredDownsample(f.width, f.height, maxEdge) { sample ->
+            android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+        }
+    } finally { runCatching { r.release() } }
+}.getOrNull()
 
 @Composable
 fun MarkdownText(
