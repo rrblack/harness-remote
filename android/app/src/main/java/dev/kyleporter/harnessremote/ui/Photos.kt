@@ -219,14 +219,28 @@ fun imageAspectFile(file: java.io.File): Float? = runCatching {
     if (o.outWidth > 0 && o.outHeight > 0) o.outWidth.toFloat() / o.outHeight else null
 }.getOrNull()
 
+/** Decode near [maxEdge], then finish with a filtering resize. inSampleSize alone drops pixels
+ *  (jagged/aliased on PNGs, which model images are); decoding to at most 2x the target and scaling
+ *  with a filter keeps the chat preview smooth without decoding full-size. */
+private fun filteredDownsample(w: Int, h: Int, maxEdge: Int, decode: (sample: Int) -> Bitmap?): ImageBitmap? {
+    var sample = 1
+    while (maxOf(w, h) / sample > maxEdge * 2) sample *= 2
+    val bmp = decode(sample) ?: return null
+    val scale = maxEdge.toFloat() / maxOf(bmp.width, bmp.height)
+    return if (scale >= 1f) bmp.asImageBitmap()
+        else Bitmap.createScaledBitmap(
+            bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true
+        ).asImageBitmap()
+}
+
 /** Decodes [bytes] downsampled so no side exceeds [maxEdge] (a 4K model image must not decode full-size in a chat row). Null when not a readable image. */
 fun decodeDownsampled(bytes: ByteArray, maxEdge: Int): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxEdge) sample *= 2
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    filteredDownsample(bounds.outWidth, bounds.outHeight, maxEdge) { s ->
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = s })
+    }
 }.getOrNull()
 
 /** Like [decodeDownsampled] but reads from a file (a cached picture fetched from the bridge). */
@@ -234,9 +248,9 @@ fun decodeDownsampledFile(file: java.io.File, maxEdge: Int): ImageBitmap? = runC
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-    var sample = 1
-    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > maxEdge) sample *= 2
-    BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    filteredDownsample(bounds.outWidth, bounds.outHeight, maxEdge) { s ->
+        BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = s })
+    }
 }.getOrNull()
 
 /** A small JPEG preview of [file] as base64, for opening the full-screen viewer on a picture fetched from the bridge. */
