@@ -561,6 +561,8 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     // Keep the bubble up ~0.7s after the finger lifts, so a tap shows the target frame while
     // the picture catches up instead of the controls blinking empty.
     var holdBubble by remember(file) { mutableStateOf(false) }
+    // Last frame any extraction landed: the bubble's last-resort image while the strip is cold.
+    var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
     // Frames for the scrub bubble, keyed by time. These clips carry a single keyframe at t=0
     // (ffprobe-verified on the ComfyUI outputs), so fetching the frame at time t decodes forward
     // from 0 every time — far too slow to do per finger move. Pre-extract a strip once the
@@ -575,23 +577,26 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
             val r = android.media.MediaMetadataRetriever()
             try {
                 r.setDataSource(file.path)
-                var t = 0L
-                var made = 0
                 // A single bad frame must not end the strip (that was "the preview works for the
                 // first couple of seconds then disappears"): skip it and keep going, and stop at
-                // the end of the file rather than at the frame count.
-                while (t <= duration && made < n) {
-                    val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
-                    if (f != null) {
-                        val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
-                            android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+                // the end of the file rather than at the frame count. runCatching so nothing else
+                // in here can silently kill the warmer either.
+                runCatching {
+                    var t = 0L
+                    var made = 0
+                    while (t <= duration && made < n) {
+                        val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                        if (f != null) {
+                            val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
+                                android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
+                            }
+                            if (bmp != null) {
+                                withContext(Dispatchers.Main) { strip[t] = bmp }
+                                made++
+                            }
                         }
-                        if (bmp != null) {
-                            withContext(Dispatchers.Main) { strip[t] = bmp }
-                            made++
-                        }
+                        t += step
                     }
-                    t += step
                 }
             } finally { runCatching { r.release() } }
         }
@@ -624,21 +629,26 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
             kotlinx.coroutines.delay(250)
         }
     }
-    // Frame under the finger: the strip supplies it instantly once warm; while the strip is
-    // still catching up, top up on demand — at most one extraction per 150ms, so a fast drag
-    // keeps updating the bubble instead of freezing on the first frame.
+    // Frame under the finger. One loop for the whole drag — keyed on scrubbing alone, so finger
+    // movement never cancels a pending extraction (the old per-position effect restarted on every
+    // tick and its work was thrown away mid-drag, which is how the bubble went blank past the
+    // first seconds). While the strip is cold it pulls the frame at ~150ms intervals into
+    // `preview`, the bubble's last-resort image, and writes hits into the strip so every spot the
+    // finger visits stays cached for later.
     var lastTopUp by remember(file) { mutableStateOf(0L) }
-    LaunchedEffect(scrubbing, scrubPos) {
+    LaunchedEffect(scrubbing) {
         if (!scrubbing) return@LaunchedEffect
-        if (stripFrameAt(scrubPos) != null) return@LaunchedEffect
-        val wait = 150L - (System.currentTimeMillis() - lastTopUp)
-        if (wait > 0) kotlinx.coroutines.delay(wait)
-        lastTopUp = System.currentTimeMillis()
-        val target = scrubPos
-        val bmp = withContext(Dispatchers.IO) { videoFrameAt(file, target) }
-        // Written straight into the strip: every spot the finger visits stays cached, and a
-        // frame extracted for a position the finger has since moved past still helps later.
-        if (bmp != null) strip[target] = bmp
+        while (scrubbing) {
+            val target = scrubPos
+            if (stripFrameAt(target) == null) {
+                val wait = 150L - (System.currentTimeMillis() - lastTopUp)
+                if (wait > 0) kotlinx.coroutines.delay(wait)
+                lastTopUp = System.currentTimeMillis()
+                val bmp = withContext(Dispatchers.IO) { videoFrameAt(file, target) }
+                if (bmp != null) { preview = bmp; strip[target] = bmp }
+            }
+            kotlinx.coroutines.delay(60)
+        }
     }
     LaunchedEffect(holdBubble) {
         if (holdBubble) { kotlinx.coroutines.delay(700); holdBubble = false }
@@ -717,7 +727,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 Modifier.fillMaxWidth().align(Alignment.BottomCenter)
                     .background(Color.Black.copy(alpha = 0.45f)).padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
-                val pv = if (scrubbing || holdBubble) stripFrameAt(scrubPos) else null
+                val pv = if (scrubbing || holdBubble) stripFrameAt(scrubPos) ?: preview else null
                 if (pv != null) {
                     Column(Modifier.fillMaxWidth().padding(bottom = 4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Image(pv, null, Modifier.height(150.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Fit)
