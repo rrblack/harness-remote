@@ -377,7 +377,12 @@ data class BionicCatalog(
     val sessionsByProject: Map<String, List<BionicChat>>,
     val effortLevels: List<String> = emptyList(),
     val externalModels: List<String> = emptyList(),
+    /** Per-model reasoning tiers as Bionic's settings define them; the effort chips follow the model. */
+    val modelReasoning: Map<String, List<String>> = emptyMap(),
 )
+
+/** The selected model's own effort levels, or null when Bionic does not say. */
+fun BionicCatalog.levelsFor(model: String): List<String>? = modelReasoning[model]?.ifEmpty { null }
 
 /** Used when neither bionic-list nor hello has said which levels Bionic accepts: levels every Bionic takes. */
 val BIONIC_FALLBACK_EFFORTS = listOf("low", "medium", "high")
@@ -400,5 +405,10 @@ fun parseBionicList(o: JSONObject): BionicCatalog {
             BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"), it.optBoolean("running"))
         }.sortedByDescending { it.updatedAt }
     }
-    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings())
+    val reasoning = o.optJSONObject("modelReasoning")?.let { jo ->
+        jo.keys().asSequence().mapNotNull { k ->
+            jo.optJSONArray(k)?.strings()?.ifEmpty { null }?.let { k to it }
+        }?.toMap()
+    }.orEmpty()
+    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings(), reasoning)
 }

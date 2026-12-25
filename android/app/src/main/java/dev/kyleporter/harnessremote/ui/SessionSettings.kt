@@ -43,6 +43,7 @@ import kotlinx.coroutines.launch
 import dev.kyleporter.harnessremote.net.EFFORT_LEVELS
 import dev.kyleporter.harnessremote.net.ModelCatalog
 import dev.kyleporter.harnessremote.net.childPath
+import dev.kyleporter.harnessremote.net.levelsFor
 import dev.kyleporter.harnessremote.net.providerLabel
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -130,10 +131,20 @@ fun SessionSettingsDialog(
                 if (bionic && onBionicEffort != null) {
                     // The chat's own effort, changed IN PLACE via Bionic setSessionModel - no new chat needed.
                     // Same optimistic pattern as approvalSel: the tap highlights immediately, the bridge write follows.
-                    Text("EFFORT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    // The chips are the selected model's own tiers (Bionic's settings define them per model),
+                    // so a model with xhigh offers xhigh and one without an off tier never shows off.
                     val currentBionicEffort = bionicEffortSel ?: bionicCurrentEffort
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        (bionicEffortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
+                    val bionicLevels = bionicCatalog?.levelsFor(currentModel)
+                        ?: bionicCatalog?.effortLevels?.ifEmpty { null }
+                        ?: bionicEffortLevels?.ifEmpty { null }
+                        ?: BIONIC_FALLBACK_EFFORTS
+                    Text("EFFORT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    if (bionicCatalog == null) {
+                        // The per-model tiers live in the catalog; show its loading state instead of flashing
+                        // the fallback list before the fetch lands.
+                        Text(bionicModelsErr ?: "Loading models…", color = Gray, fontSize = 12.sp)
+                    } else FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        bionicLevels.forEach { level ->
                             FilterChip(
                                 selected = currentBionicEffort == level,
                                 onClick = { bionicEffortSel = level; onBionicEffort(level) },

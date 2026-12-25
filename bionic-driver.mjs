@@ -77,6 +77,19 @@ function externalApiModelNames() {
     return Object.entries(j.models || {}).filter(([, c]) => c && c.enabled === true).map(([name]) => name);
   } catch { return []; }
 }
+// Per-model reasoning tiers from the same file (Bionic's settings read reasoningLevels per entry):
+// the phone's effort chips offer the selected model's levels, not Bionic's global enum (the Qwen4
+// packs carry off..xhigh, Glimmer has no off tier, etc.).
+function externalApiModelReasoning() {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'external-api-models.json'), 'utf8'));
+    const map = {};
+    for (const [name, c] of Object.entries(j.models || {})) {
+      if (c && c.enabled === true && Array.isArray(c.reasoningLevels)) map[name] = c.reasoningLevels.map(String);
+    }
+    return map;
+  } catch { return {}; }
+}
 const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
@@ -802,8 +815,12 @@ async function openSession() {
   let effort = String(process.env.BIONIC_NEW_EFFORT || '').trim();
   const dropped = [];
   const levels = (meta.createEnums && meta.createEnums.reasoningLevel) || [];
-  if (effort && levels.length && !levels.includes(effort)) {
-    dropped.push(`effort "${effort}" (this Bionic accepts ${levels.join(', ')})`);
+  const reasoning = externalApiModelReasoning();
+  // The model's own tiers win over Bionic's global enum: an effort the chosen model does not expose
+  // would be dropped by Bionic anyway (or served wrong), so it never goes on the request.
+  const targetLevels = model && Array.isArray(reasoning[model]) && reasoning[model].length ? reasoning[model] : levels;
+  if (effort && targetLevels.length && !targetLevels.includes(effort)) {
+    dropped.push(`effort "${effort}" (${model ? `"${model}" accepts ` : 'this Bionic accepts '}${targetLevels.join(', ')})`);
     effort = '';
   }
   let placeholder = false;
@@ -3593,6 +3610,7 @@ async function oneShotWork() {
     return {
       projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
       effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
+      modelReasoning: externalApiModelReasoning(), // per-model tiers (name -> levels) from Bionic's settings file
       externalModels: externalApiModelNames(), // enabled entries of Bionic's external API model settings (e.g. Basalt)
     };
   }
@@ -3721,6 +3739,13 @@ async function oneShotWork() {
       if (s && s.model && typeof s.model === 'object') modelSpecifier = s.model;
       else if (s && s.model && s.modelType && s.modelType !== 'indexed') modelSpecifier = { type: s.modelType, model: s.model };
     } catch { /* no model to preserve */ }
+    // The level has to be one the chat's own model exposes: per-model tiers from Bionic's settings
+    // file (Glimmer has no off tier, the Qwen4 packs carry xhigh), not just Bionic's global enum.
+    const chatModel = modelSpecifier && modelSpecifier.type === 'externalApi' ? String(modelSpecifier.model || '') : '';
+    const chatLevels = chatModel && Array.isArray(externalApiModelReasoning()[chatModel]) ? externalApiModelReasoning()[chatModel] : null;
+    if (chatLevels && chatLevels.length && !chatLevels.includes(level)) {
+      throw new Error(`"${chatModel}" thinks at ${chatLevels.join(', ')}; ${level} is not one of its levels`);
+    }
     const params = { device, projectIdentifier, sessionId, reasoningLevel: level };
     if (modelSpecifier !== undefined) params.modelSpecifier = modelSpecifier;
     const r = await agent('rpc', 'setSessionModel', params);
@@ -3736,6 +3761,8 @@ async function oneShotWork() {
     const specifier = externalApiModelNames().includes(model)
       ? { type: 'externalApi', model }
       : { type: 'indexed', indexedModelIdentifier: model };
+    const reasoning = externalApiModelReasoning();
+    const targetLevels = Array.isArray(reasoning[model]) && reasoning[model].length ? reasoning[model] : null;
     let reasoningLevel;
     try {
       const list = await agent('sessionsList', { device, projectIdentifier }, 10000);
@@ -3743,7 +3770,9 @@ async function oneShotWork() {
       if (s && s.effort) reasoningLevel = String(s.effort);
     } catch { /* no effort to keep */ }
     const params = { device, projectIdentifier, sessionId, modelSpecifier: specifier };
-    if (reasoningLevel) params.reasoningLevel = reasoningLevel;
+    // The carried effort has to be one the target model exposes (Glimmer has no off tier, etc.); when it
+    // is not, omit the field so Bionic keeps the chat's value instead of being handed an unknown level.
+    if (reasoningLevel && (!targetLevels || targetLevels.includes(reasoningLevel))) params.reasoningLevel = reasoningLevel;
     const r = await agent('rpc', 'setSessionModel', params);
     return { modelSet: model, effortKept: reasoningLevel || null, result: r === undefined ? null : r };
   }

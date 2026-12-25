@@ -60,6 +60,7 @@ import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.parseBionicList
+import dev.kyleporter.harnessremote.net.levelsFor
 import dev.kyleporter.harnessremote.net.saneModelNames
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.ModelCatalog
@@ -141,9 +142,9 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
             .onSuccess { c -> bCatalog = c; bProject = c.projects.firstOrNull()?.id }
             .onFailure { bErr = it.message ?: "Could not read Bionic's projects" }
     }
-    // A level Bionic would drop for a new chat is never offered selected.
-    LaunchedEffect(bEffort, harness) {
-        val levels = harness?.effortLevels ?: BIONIC_FALLBACK_EFFORTS
+    // A level the selected model would drop for a new chat is never offered selected.
+    LaunchedEffect(bEffort, bModel, bCatalog, harness) {
+        val levels = bCatalog?.levelsFor(bModel) ?: bCatalog?.effortLevels?.ifEmpty { null } ?: harness?.effortLevels ?: BIONIC_FALLBACK_EFFORTS
         if (bEffort.isNotEmpty() && bEffort !in levels) bEffort = ""
     }
 
@@ -316,7 +317,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                         )
                         Section("Effort (optional)")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            (harness?.effortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
+                            (bCatalog?.levelsFor(bModel) ?: bCatalog?.effortLevels?.ifEmpty { null } ?: harness?.effortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
                                 FilterChip(
                                     selected = bEffort == level,
                                     onClick = { bEffort = if (bEffort == level) "" else level },
