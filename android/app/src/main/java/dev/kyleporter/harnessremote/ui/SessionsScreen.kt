@@ -269,6 +269,15 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                         .joinToString(" · "),
                                 color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             )
+                            if (s.state == "waiting" && s.ask.isNotBlank()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "Waiting: " + plainText(s.ask).trim().lines().firstOrNull().orEmpty(),
+                                    Modifier.fillMaxWidth().background(Black).padding(8.dp),
+                                    fontFamily = Mono, fontSize = 11.sp, color = Amber,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             if (s.preview.isNotBlank()) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(

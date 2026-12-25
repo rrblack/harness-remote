@@ -1292,7 +1292,7 @@ private fun ApprovalPanel(
     // nudging, and buttons that stay greyed out look broken.
     LaunchedEffect(item.key) {
         armed = false
-        delay(600)
+        delay(250) // brief: an ask can be answered on the PC within a second of appearing
         armed = true
     }
     var text by rememberSaveable(item.key + "text") { mutableStateOf(item.placeholder) }
