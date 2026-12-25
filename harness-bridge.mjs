@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.48';
+const VERSION = '1.5.49';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2973,6 +2973,9 @@ function fileScopeDirs() {
   add(BIONIC_PROJECTS_DIR);
   // Each project's workspace by its real path too, in case it is a link to a folder elsewhere.
   try { for (const id of fs.readdirSync(BIONIC_PROJECTS_DIR)) add(path.join(BIONIC_PROJECTS_DIR, id, 'workspace')); } catch {}
+  // Extra folders the owner explicitly allows (config.json: extraFileScopeDirs), e.g. the
+  // media-generation folders whose videos the model posts by local path.
+  for (const p of Array.isArray(config.extraFileScopeDirs) ? config.extraFileScopeDirs : []) add(p);
   let home = '';
   try { home = realpath(os.homedir()); } catch {}
   for (const s of sessions.values()) {
@@ -3213,7 +3216,7 @@ async function routeRequest(req, res) {
     if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
     if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
     const ext = path.extname(real).toLowerCase();
-    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive' };
+    const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive' };
     // Header values must be Latin-1 (Node throws ERR_INVALID_CHAR otherwise), so filename= is plain ASCII
     // and filename* (RFC 6266 / 5987) carries the real UTF-8 name for clients that read it.
     const name = path.basename(real);
