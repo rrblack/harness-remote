@@ -105,8 +105,11 @@ private sealed interface Block {
 }
 
 // URL may contain spaces: local file paths (C:\…\My Folder\file.mp4) do, even though
-// bionic-attached:// URLs never do. Non-greedy up to the closing paren, as in Markdown.
-private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?\\)")
+// bionic-attached:// URLs never do. Non-greedy up to the closing paren, as in Markdown,
+// but the paren is optional at end of line: a model message sometimes emits
+// ![alt](bionic-attached://id.png?w=… with the closing paren missing (verified in the
+// stored transcript), and strict Markdown would drop the picture entirely.
+private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?(?:\\)|$)")
 
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
