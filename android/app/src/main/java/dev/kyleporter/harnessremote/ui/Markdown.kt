@@ -395,12 +395,22 @@ private fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifie
         Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
         return
     }
-    val frameBitmap = remember(movie) { android.graphics.Bitmap.createBitmap(movie.width(), movie.height(), android.graphics.Bitmap.Config.ARGB_8888) }
+    if (movie.width() <= 0 || movie.height() <= 0) {
+        Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+        return
+    }
+    val frameBitmap = remember(movie) { runCatching { android.graphics.Bitmap.createBitmap(movie.width(), movie.height(), android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
+    if (frameBitmap == null) {
+        Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+        return
+    }
     val frame = remember(frameBitmap, frameTime) {
-        val c = android.graphics.Canvas(frameBitmap)
-        c.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
-        movie.setTime(frameTime.toInt())
-        movie.draw(c, 0f, 0f)
+        runCatching {
+            val c = android.graphics.Canvas(frameBitmap)
+            c.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+            movie.setTime(frameTime.toInt())
+            movie.draw(c, 0f, 0f)
+        }
         frameBitmap.asImageBitmap()
     }
     Image(frame, alt.ifBlank { "GIF" }, modifier, contentScale = ContentScale.Fit)
@@ -451,22 +461,29 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
 private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
     val context = LocalContext.current
     var prepared by remember(file) { mutableStateOf(false) }
-    val container = remember(file) {
-        android.widget.FrameLayout(context).apply {
-            val player = android.widget.VideoView(context)
-            addView(player, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
-            val controller = android.widget.MediaController(context).apply { setAnchorView(player) }
-            addView(controller)
-            player.setMediaController(controller)
-            player.setOnPreparedListener { prepared = true }
-        }
-    }
     var loadedPath by remember(file) { mutableStateOf<String?>(null) }
     Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
-        AndroidView(modifier = Modifier.fillMaxSize(), factory = { container }, update = {
-            val player = it.getChildAt(0) as android.widget.VideoView
-            if (loadedPath != file.path) { player.setVideoPath(file.path); loadedPath = file.path; prepared = false }
-        })
+        // Factory creates a fresh view every time; never remember() a View and hand it to
+        // AndroidView (recycling the row re-parents a still-attached view and crashes).
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                android.widget.FrameLayout(ctx).apply {
+                    val player = android.widget.VideoView(ctx)
+                    addView(player, android.view.ViewGroup.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
+                    val controller = android.widget.MediaController(ctx).apply { setAnchorView(player) }
+                    addView(controller)
+                    player.setMediaController(controller)
+                    player.setOnPreparedListener { prepared = true }
+                    tag = player
+                }
+            },
+            update = { container ->
+                val player = container.tag as? android.widget.VideoView
+                if (player != null && loadedPath != file.path) { player.setVideoPath(file.path); loadedPath = file.path; prepared = false }
+            },
+            onRelease = { (it.tag as? android.widget.VideoView)?.stopPlayback() },
+        )
         // Poster while the first frame loads; non-interactive so taps reach the player controls.
         if (!prepared && poster != null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
