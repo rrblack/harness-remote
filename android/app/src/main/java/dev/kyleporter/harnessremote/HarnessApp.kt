@@ -39,6 +39,7 @@ class HarnessApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        installCrashHandler()
         hub = Hub(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private var started = 0
@@ -50,6 +51,22 @@ class HarnessApp : Application() {
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {}
         })
+    }
+
+    /** Last-resort data collection: an uncaught exception used to vanish into logcat with no phone
+     *  attached. Write the trace to a file so the next launch can show it (see MainActivity's
+     *  crash dialog) and hand it on to the system handler so the app still dies like usual. */
+    private fun installCrashHandler() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, err ->
+            runCatching {
+                val sw = java.io.StringWriter()
+                err.printStackTrace(java.io.PrintWriter(sw))
+                java.io.File(filesDir, "last-crash.txt").writeText("Thread ${thread.name}\n$sw")
+            }
+            android.util.Log.e("HarnessRemote", "Uncaught exception", err)
+            previous?.uncaughtException(thread, err)
+        }
     }
 }
 
