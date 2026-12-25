@@ -1,5 +1,6 @@
 package dev.kyleporter.harnessremote.ui
 
+import android.net.Uri
 import android.util.Base64
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -35,6 +36,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
@@ -543,28 +547,36 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     LaunchedEffect(file) {
         videoAspect = withContext(Dispatchers.IO) { videoAspectFile(file) }
     }
-    val ctl = remember(file) { VideoCtl() }
+    val context = LocalContext.current
+    // ExoPlayer (media3), not android's MediaPlayer: MediaPlayer's seekTo is decode-bound and the
+    // new frame only reached the surface ~half a second after a seek, so the picture visibly lagged
+    // the scrubber. ExoPlayer lands a seek in tens of ms and survives rapid scrub seeks.
+    val exo = remember(file) { ExoPlayer.Builder(context).build() }
     var playing by remember(file) { mutableStateOf(false) }
     var duration by remember(file) { mutableStateOf(0L) }
     var pos by remember(file) { mutableStateOf(0L) }
     var scrubbing by remember(file) { mutableStateOf(false) }
     var scrubPos by remember(file) { mutableStateOf(0L) }
     var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
-    // Time of the most recent manual seek. After seekTo, the player keeps reporting the old
-    // position for a beat, so the poll below must not overwrite pos until the seek lands —
-    // otherwise the thumb/head visibly snaps back to where it was.
-    var lastSeekAt by remember(file) { mutableStateOf(0L) }
-    fun markSeek() { lastSeekAt = System.currentTimeMillis() }
-    ctl.onPlaying = { playing = it }
-    ctl.onDuration = { duration = it }
-    DisposableEffect(file) { onDispose { ctl.release() } }
-    // Keep the scrubber in step with playback while it plays.
-    LaunchedEffect(ctl, playing) {
-        while (playing) {
-            val p = ctl.player
-            if (p != null && System.currentTimeMillis() - lastSeekAt > 400) {
-                pos = runCatching { p.currentPosition.toLong() }.getOrNull() ?: pos
+    LaunchedEffect(file) {
+        exo.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+        exo.prepare()
+        exo.playWhenReady = true
+    }
+    DisposableEffect(exo) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY && exo.duration > 0) duration = exo.duration
             }
+        }
+        exo.addListener(listener)
+        onDispose { exo.removeListener(listener); exo.release() }
+    }
+    // Keep the scrubber in step with playback while it plays.
+    LaunchedEffect(exo, playing) {
+        while (playing) {
+            pos = exo.currentPosition.coerceAtLeast(0L)
             kotlinx.coroutines.delay(250)
         }
     }
@@ -601,36 +613,10 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
+                            // TextureView, not SurfaceView: a SurfaceView lands in the wrong place
+                            // inside a dialog window (the old top-half picture, black underneath).
                             val texture = android.view.TextureView(ctx)
-                            val player = android.media.MediaPlayer()
-                            ctl.player = player
-                            var surfaceReady = false
-                            var prepared = false
-                            texture.surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
-                                    surfaceReady = true
-                                    runCatching { player.setSurface(android.view.Surface(surface)) }
-                                    if (prepared) { runCatching { player.start() }; ctl.onPlaying?.invoke(true) }
-                                }
-                                override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {}
-                                override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean {
-                                    surfaceReady = false
-                                    return true
-                                }
-                                override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
-                            }
-                            player.setOnPreparedListener {
-                                prepared = true
-                                ctl.duration = it.duration.toLong()
-                                ctl.onDuration?.invoke(it.duration.toLong())
-                                if (surfaceReady) { runCatching { player.start() }; ctl.onPlaying?.invoke(true) }
-                            }
-                            player.setOnCompletionListener { ctl.onPlaying?.invoke(false) }
-                            player.setOnErrorListener { _, _, _ -> ctl.onPlaying?.invoke(false); true }
-                            runCatching {
-                                player.setDataSource(file.path)
-                                player.prepareAsync()
-                            }
+                            exo.setVideoTextureView(texture)
                             texture
                         },
                     )
@@ -650,22 +636,18 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                     abs(down.position.x - firstX) < 120f && abs(down.position.y - firstY) < 120f
                                 ) {
                                     // Second tap: undo the toggle the first one made, then skip.
-                                    ctl.toggle()
-                                    val p = ctl.player
-                                    if (p != null) {
-                                        // Skip from the UI's own position, not player.currentPosition:
-                                        // right after a seek the player still reports the old spot,
-                                        // which made the skip land relative to where we came from.
-                                        val cur = pos
-                                        val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
-                                        val target = (cur + delta).coerceIn(0L, ctl.duration.coerceAtLeast(0L))
-                                        ctl.seek(target)
-                                        pos = target
-                                        markSeek()
-                                    }
+                                    exo.playWhenReady = !exo.playWhenReady
+                                    // Skip from the UI's own position: right after a seek the player
+                                    // may still report the old spot, which made the skip land
+                                    // relative to where we came from.
+                                    val cur = pos
+                                    val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
+                                    val target = (cur + delta).coerceIn(0L, duration.coerceAtLeast(0L))
+                                    exo.seekTo(target)
+                                    pos = target
                                     firstAt = 0L
                                 } else {
-                                    ctl.toggle()
+                                    exo.playWhenReady = !exo.playWhenReady
                                     firstAt = now
                                     firstX = down.position.x
                                     firstY = down.position.y
@@ -695,7 +677,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                     // Roboto, so it fell back to the emoji font and rendered in whatever color that
                     // font draws (orange on Kyle's phone) no matter what color was requested.
                     Box(
-                        Modifier.size(44.dp).clip(CircleShape).clickable { ctl.toggle() },
+                        Modifier.size(44.dp).clip(CircleShape).clickable { exo.playWhenReady = !exo.playWhenReady },
                         contentAlignment = Alignment.Center,
                     ) {
                         Canvas(Modifier.size(20.dp)) {
@@ -740,13 +722,12 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                             // Live-seek while dragging (throttled to ~8/s) so the
                                             // picture follows the finger instead of waiting for release.
                                             val now = System.currentTimeMillis()
-                                            if (now - lastLive > 120) { lastLive = now; ctl.seek(scrubPos) }
+                                            if (now - lastLive > 120) { lastLive = now; exo.seekTo(scrubPos) }
                                         }
                                         ch.consume()
                                     }
-                                    ctl.seek(scrubPos)
+                                    exo.seekTo(scrubPos)
                                     pos = scrubPos
-                                    markSeek()
                                     scrubbing = false
                                     preview = null
                                 }
@@ -772,32 +753,6 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 Icon(Icons.Filled.Close, "Close", tint = Color.White)
             }
         }
-    }
-}
-
-/** Owns the fullscreen dialog's [android.media.MediaPlayer]; the composable mirrors its state via
- *  [onPlaying]/[onDuration] and drives it through [toggle]/[seek]. */
-private class VideoCtl {
-    var player: android.media.MediaPlayer? = null
-    var onPlaying: ((Boolean) -> Unit)? = null
-    var onDuration: ((Long) -> Unit)? = null
-    var duration: Long = 0
-    fun toggle() {
-        val p = player ?: return
-        runCatching {
-            if (p.isPlaying) { p.pause(); onPlaying?.invoke(false) }
-            else { p.start(); onPlaying?.invoke(true) }
-        }
-    }
-    fun seek(ms: Long) {
-        val p = player ?: return
-        runCatching { p.seekTo(ms.toInt().coerceAtLeast(0)) }
-    }
-    fun release() {
-        val p = player ?: return
-        player = null
-        runCatching { p.stop() }
-        runCatching { p.release() }
     }
 }
 
