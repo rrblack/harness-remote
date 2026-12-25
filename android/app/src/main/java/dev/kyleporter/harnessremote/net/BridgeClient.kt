@@ -302,7 +302,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         adopt(request("bionic-open") { put("project", project); put("session", session); put("title", title) })
 
     /** Starts a new chat in a Bionic project. */
-    /** New chat in a Bionic project. Model/effort are optional; a model cannot be changed in place later, effort can. */
+    /** New chat in a Bionic project. Model/effort are optional; both can also be changed in place later. */
     suspend fun bionicCreate(project: String, model: String = "", effort: String = "", title: String = ""): SessionSummary =
         adopt(request("bionic-create", timeoutMs = 60_000) {
             put("project", project)
@@ -542,12 +542,10 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     suspend fun bionicSideChatIn(project: String, session: String): SessionSummary =
         adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("project", project); put("session", session) })
 
-    /** Bionic cannot change an existing chat's MODEL, so a model switch starts a new chat in the same project. Effort changes in place - see bionicSetEffort below. */
-    suspend fun bionicNewChatWithModel(id: String, model: String, effort: String = ""): SessionSummary =
-        adopt(request("bionic-set-model", timeoutMs = 45_000) {
-            put("id", id); put("model", model)
-            if (effort.isNotBlank()) put("effort", effort)
-        })
+    /** Sets this chat's MODEL in place (no new chat): bridge -> driver -> Bionic setSessionModel(modelSpecifier). */
+    suspend fun bionicSetModel(id: String, model: String) {
+        request("bionic-set-model", timeoutMs = 45_000) { put("id", id); put("model", model) }
+    }
 
     /** Sets this chat's effort IN PLACE (no new chat): bridge -> driver -> Bionic setSessionModel(reasoningLevel). */
     suspend fun bionicSetEffort(id: String, level: String) {

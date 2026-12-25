@@ -1361,7 +1361,7 @@ function summary(s) {
   // a create-in session only learns its chat id through the driver's mapping file.
   const b = resolveBionicSession(s);
   return {
-    id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model, provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
+    id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model || s.bionicModel || '', provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
     createdAt: s.createdAt, updatedAt: s.updatedAt, turns: s.turns, state: s.state, seq: s.seq,
     preview: clipText(last.text, 160, true),
     reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
@@ -1474,7 +1474,7 @@ function startProcess(s, harness, prompt) {
     if (since) env.BIONIC_CATCH_UP_SINCE = String(since);
     const recent = s.events.filter((e) => e.kind === 'user' && typeof e.text === 'string' && e.text.trim()).slice(-3).map((e) => e.text.slice(0, 2000));
     if (recent.length) env.BIONIC_RECENT_USER = JSON.stringify(recent);
-    if (s.bionicMode === 'create-in') { // a new chat can carry a model + effort; an existing one cannot change them
+    if (s.bionicMode === 'create-in') { // a new chat can carry a model + effort; an existing chat changes them in place
       if (s.bionicModel) env.BIONIC_NEW_MODEL = s.bionicModel;
       if (s.bionicEffort) env.BIONIC_NEW_EFFORT = s.bionicEffort;
     }
@@ -2690,6 +2690,16 @@ async function handle(c, raw) {
         const externalModels = Array.isArray(r.externalModels) ? r.externalModels.map(String).filter(Boolean) : [];
         applyBionicListNames(r.sessionsByProject); // the list has every chat's current name
         bionicNameSyncAt = Date.now();
+        // Keep the bridge's view of each chat's model true to Bionic (the settings dialog highlights it).
+        let modelChanged = false;
+        for (const x of [...sessions.values()]) {
+          if (x.harness !== 'bionic') continue;
+          const b = resolveBionicSession(x);
+          if (!b || !b.project || !b.sessionId) continue;
+          const chat = (Array.isArray(r.sessionsByProject[b.project]) ? r.sessionsByProject[b.project] : []).find((y) => y && y.id === b.sessionId);
+          if (chat && typeof chat.model === 'string' && chat.model && chat.model !== x.model) { x.model = chat.model; modelChanged = true; }
+        }
+        if (modelChanged) broadcastSessions();
         return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels, externalModels });
       }
       // Brings the titles of the bridge's Bionic sessions up to date with Bionic (the main list asks on connect).
@@ -2821,15 +2831,19 @@ async function handle(c, raw) {
         return reply({ t: 'created', session: summary(ns) });
       }
       case 'bionic-set-model': {
-        const s = need(msg.id);
-        if (s.harness !== 'bionic' || !s.bionicProject) throw new Error('This is not a Bionic chat open on the bridge');
+        const t = bionicTarget(msg, need);
         const model = String(msg.model ?? '').trim();
         if (!model) throw new Error('Pick a model');
         if (/[\x00-\x1f]/.test(model) || model.length > 200) throw new Error('The model id is invalid or too long');
-        const effort = typeof msg.effort === 'string' ? msg.effort.trim() : '';
-        pushEvent(s, { kind: 'status', text: `Bionic can't change a chat's model in place, so a new chat is starting with ${model}` });
-        const ns = createBionicSession(c, { project: s.bionicProject, model, ...(effort ? { effort } : {}) }, 'create-in');
-        return reply({ t: 'created', session: summary(ns) });
+        // In place, like the PC's model dropdown: bridge -> driver -> Bionic setSessionModel. The chat keeps
+        // its history, so the new model answers the next message with the conversation carried over.
+        const r = await bionicOneShot(['--set-model', t.project, t.sessionId, model]);
+        if (!r.ok) throw new Error(r.error);
+        const s = need(msg.id);
+        s.model = model;
+        pushEvent(s, { kind: 'status', text: `Model: ${model} - the next message uses it (a cold model loads first)` });
+        broadcastSessions();
+        return reply({ t: 'ok', model: String(r.modelSet ?? model) });
       }
       case 'bionic-set-effort': {
         const t = bionicTarget(msg, need);
