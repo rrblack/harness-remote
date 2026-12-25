@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.45';
+const VERSION = '1.5.46';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1215,10 +1215,16 @@ function piRecordHandler(s, p) {
         if (['select', 'confirm', 'input', 'editor'].includes(o.method)) {
           streamFlush();
           p.asks.set(o.id, o.method);
-          pushEvent(s, {
-            kind: 'ask', askId: o.id, method: o.method, text: o.title || '', message: o.message || '',
-            options: Array.isArray(o.options) ? o.options : [], placeholder: o.placeholder || o.prefill || '',
-          });
+          // A restarted driver re-emits a still-live elicitation with the same askId. The persisted
+          // transcript already has it pending: re-register it above, but do not push a second ask
+          // event (the phone would dock a duplicate panel that no answer event ever settles).
+          const lastForAsk = [...s.events].reverse().find((e) => e.askId === o.id && (e.kind === 'ask' || e.kind === 'answer'));
+          if (!lastForAsk || lastForAsk.kind !== 'ask') {
+            pushEvent(s, {
+              kind: 'ask', askId: o.id, method: o.method, text: o.title || '', message: o.message || '',
+              options: Array.isArray(o.options) ? o.options : [], placeholder: o.placeholder || o.prefill || '',
+            });
+          }
           setState(s, 'waiting');
         } else if (o.method === 'notify' && o.message) {
           const rv = /^\[review:(start|ok|concern|error)\]\s*([\s\S]*)$/.exec(o.message);
@@ -1257,7 +1263,13 @@ function piRecordHandler(s, p) {
 
 function answerAsk(s, askId, msg) {
   const p = procs.get(s.id);
-  if (!p || !p.asks || !p.asks.has(askId)) throw new Error('That question is no longer waiting for an answer');
+  if (!p || !p.asks || !p.asks.has(askId)) {
+    // The ask died (answered elsewhere, driver restarted): settle the transcript so phones drop
+    // their panel instead of showing a dead question forever, then report it.
+    const lastForAsk = [...s.events].reverse().find((e) => e.askId === askId && (e.kind === 'ask' || e.kind === 'answer'));
+    if (lastForAsk && lastForAsk.kind === 'ask') pushEvent(s, { kind: 'answer', askId, text: 'No longer waiting for an answer' });
+    throw new Error('That question is no longer waiting for an answer');
+  }
   const method = p.asks.get(askId);
   p.asks.delete(askId);
   const resp = { type: 'extension_ui_response', id: askId };

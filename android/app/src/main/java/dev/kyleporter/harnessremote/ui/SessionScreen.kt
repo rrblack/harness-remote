@@ -580,7 +580,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val busy = session?.busy == true
     // From the transcript, not the session state: a state broadcast can lag the ask event, and the
     // ask is the thing that actually needs answering. Answered-elsewhere asks settle via an answer event.
-    val pendingAsk = items.lastOrNull { it is Item.Ask && it.answer == null && sent[it.askId] == null } as? Item.Ask
+    // An idle session cannot legitimately be waiting on a question: an unanswered Ask left over from
+    // before a restart is dead, and the panel must not stay docked over a finished chat.
+    val pendingAsk = if (session?.state == "idle") null
+        else items.lastOrNull { it is Item.Ask && it.answer == null && sent[it.askId] == null } as? Item.Ask
 
     Scaffold(
         containerColor = Black,
@@ -738,7 +741,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     sent[ask.askId] = label
                     follow = true
                     act {
-                        try { client.answer(id, ask.askId, value, confirmed, cancelled) } catch (e: Exception) { sent.remove(ask.askId); throw e }
+                        try { client.answer(id, ask.askId, value, confirmed, cancelled) } catch (e: Exception) {
+                            // A dead ask must stay marked as sent, or the panel comes straight back.
+                            if (e.message?.contains("no longer waiting") != true) sent.remove(ask.askId)
+                            throw e
+                        }
                     }
                 }
             }
