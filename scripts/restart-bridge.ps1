@@ -19,14 +19,29 @@ if ($live.Count) {
 }
 
 # 2. Stop bridge + drivers (command-line matched; nothing else is touched).
+# Snapshot first, then Stop-Process -Force one PID at a time, children before parents. Never
+# taskkill /T here: it waits on the whole tree, and with the guard running that stalls
+# indefinitely (a descendant holding a CDP evaluate / pipe never lets it return), leaving the
+# bridge dead and this script hung. Stop-Process -Force is TerminateProcess on one PID only;
+# repeat passes so a parent dying first cannot orphan its children, and cap the whole thing
+# so one stuck PID can never hold the restart hostage.
 $stopped = @()
-Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.CommandLine -match 'harness-bridge\.mjs|bionic-driver\.mjs' } |
-  ForEach-Object {
+$killDeadline = (Get-Date).AddSeconds(15)
+while ((Get-Date) -lt $killDeadline) {
+  $targets = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'harness-bridge\.mjs|bionic-driver\.mjs' })
+  if (-not $targets.Count) { break }
+  $targetIds = @($targets.ProcessId)
+  $targets | Sort-Object { if ($targetIds -contains $_.ParentProcessId) { 0 } else { 1 } } | ForEach-Object {
     $stopped += [string]$_.ProcessId
-    Write-Host "Stopping $($_.ProcessId)"
-    taskkill /PID $_.ProcessId /T /F | Out-Null
+    Write-Host "Stopping $($_.ProcessId) ($($_.CommandLine.Substring(0, [Math]::Min(60, $_.CommandLine.Length))))"
+    try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch { Write-Host "  already gone or denied: $($_.Exception.Message)" }
   }
+  Start-Sleep -Milliseconds 300
+}
+$survivors = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
+  Where-Object { $_.CommandLine -match 'harness-bridge\.mjs|bionic-driver\.mjs' })
+if ($survivors.Count) { Log ("still alive after kill passes: {0}" -f ($survivors.ProcessId -join ',')) }
 if ($stopped.Count) { Log ("stopped: {0}" -f ($stopped -join ',')) } else { Log 'nothing to stop' }
 
 # 3. Wait for 8787 to free (max ~10 s).
@@ -45,7 +60,7 @@ $guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorActio
   Where-Object { $_.CommandLine -match '--guard' })
 if (-not $guardUp.Count) {
   if ($node -and (Test-Path $driver)) {
-    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden
+    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir 'guard.out.log') -RedirectStandardError (Join-Path $logDir 'guard.err.log')
     Log 'guard restarted'
   }
 }
@@ -56,7 +71,7 @@ $injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction 
   Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
 if (-not $injUp.Count) {
   if ($node -and (Test-Path $injector)) {
-    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden
+    Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir 'injector.out.log') -RedirectStandardError (Join-Path $logDir 'injector.err.log')
     Log 'confirm-card injector restarted'
   }
 }

@@ -10,11 +10,14 @@ $injector = Join-Path $root 'hide-confirm-card.mjs'
 # The confirm-card injector is idempotent too: one instance hides the per-command card; extra instances would just idle.
 $injUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'hide-confirm-card.mjs' })
-if (-not $injUp.Count) { if ($node -and (Test-Path $injector)) { Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden } }
+# Redirect output: an unredirected child inherits this script's stdout, which can hold an
+# Out-File pipeline (restart-bridge-logged.ps1) open forever and look like a hang.
+$logDir = Join-Path $env:USERPROFILE '.harness-remote'
+if (-not $injUp.Count) { if ($node -and (Test-Path $injector)) { Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $injector) -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir 'injector.out.log') -RedirectStandardError (Join-Path $logDir 'injector.err.log') } }
 $guardUp = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
   Where-Object { $_.CommandLine -match 'bionic-driver\.mjs' } |
   Where-Object { $_.CommandLine -match '--guard' })
 if ($guardUp.Count) { exit 0 }
 if (-not $node -or -not (Test-Path $driver)) { exit 0 }
-Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden
+Start-Process -FilePath $node -ArgumentList ('"{0}"' -f $driver), '--guard' -WindowStyle Hidden -RedirectStandardOutput (Join-Path $logDir 'guard.out.log') -RedirectStandardError (Join-Path $logDir 'guard.err.log')
 exit 0
