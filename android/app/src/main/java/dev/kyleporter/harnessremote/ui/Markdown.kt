@@ -753,45 +753,71 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                 // never toggle playback (the "zooming pauses it" bug); for a quick
                                 // tap the lift is the same instant the finger lands and leaves.
                                 var secondJoined = false
+                                var panned = false
+                                var prev = down.position
                                 var ev = awaitPointerEvent()
                                 while (ev.changes.any { it.pressed }) {
                                     val pressed = ev.changes.filter { it.pressed }
-                                    if (pressed.size < 2) { ev = awaitPointerEvent(); continue }
-                                    secondJoined = true
-                                    var anchorC = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
-                                    var anchorSpan = spanOf(pressed)
-                                    var s = zoomScale
-                                    var t = zoomOffset
-                                    var pinching = true
-                                    while (pinching) {
-                                        ev = awaitPointerEvent()
-                                        val p2 = ev.changes.filter { it.pressed }
-                                        if (p2.size >= 2) {
-                                            val c = p2.fold(Offset.Zero) { a, ch -> a + ch.position } / p2.size.toFloat()
-                                            val spanNow = spanOf(p2)
-                                            val z = (spanNow / anchorSpan).coerceAtLeast(0.001f)
-                                            val ns = (s * z).coerceIn(1f, 6f)
-                                            val zEff = ns / s
-                                            // Keep the content point under the centroid pinned to the
-                                            // finger, then follow the centroid's own movement.
-                                            t = clampZoom(
-                                                t + Offset(
-                                                    s * (c.x * (1f - zEff) + (c.x - anchorC.x)),
-                                                    s * (c.y * (1f - zEff) + (c.y - anchorC.y)),
-                                                ), ns,
-                                            )
-                                            s = ns
-                                            anchorC = c
-                                            anchorSpan = spanNow
+                                    if (pressed.size >= 2) {
+                                        secondJoined = true
+                                        var anchorC = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
+                                        var anchorSpan = spanOf(pressed)
+                                        var s = zoomScale
+                                        var t = zoomOffset
+                                        var pinching = true
+                                        while (pinching) {
+                                            ev = awaitPointerEvent()
+                                            val p2 = ev.changes.filter { it.pressed }
+                                            if (p2.size >= 2) {
+                                                val c = p2.fold(Offset.Zero) { a, ch -> a + ch.position } / p2.size.toFloat()
+                                                val spanNow = spanOf(p2)
+                                                val z = (spanNow / anchorSpan).coerceAtLeast(0.001f)
+                                                val ns = (s * z).coerceIn(1f, 6f)
+                                                val zf = ns / s
+                                                // Pinch math in view space: the view transform scales
+                                                // around the picture's own center C, so holding the
+                                                // content point under the centroid fixed while the
+                                                // centroid moves gives t' = zf*t + (c - anchorC) +
+                                                // (zf - 1)*(C - anchorC). Anchoring around the local
+                                                // origin instead made the picture slide right as it
+                                                // scaled (the "zooms in on the right" bug).
+                                                val center = Offset(pw / 2f, ph / 2f)
+                                                val dPan = c - anchorC
+                                                val dCtr = center - anchorC
+                                                val k = zf - 1f
+                                                t = clampZoom(
+                                                    Offset(
+                                                        zf * t.x + dPan.x + k * dCtr.x,
+                                                        zf * t.y + dPan.y + k * dCtr.y,
+                                                    ),
+                                                    ns,
+                                                )
+                                                s = ns
+                                                anchorC = c
+                                                anchorSpan = spanNow
+                                            }
+                                            zoomScale = s
+                                            zoomOffset = t
+                                            if (!ev.changes.any { it.pressed }) pinching = false
+                                            else ev.changes.forEach { ch -> if (ch.pressed) ch.consume() }
                                         }
-                                        zoomScale = s
-                                        zoomOffset = t
-                                        if (!ev.changes.any { it.pressed }) pinching = false
-                                        else ev.changes.forEach { ch -> if (ch.pressed) ch.consume() }
+                                        break
                                     }
-                                    break
+                                    // One finger while zoomed in: dragging pans the picture instead of
+                                    // counting as a tap.
+                                    val p = pressed.firstOrNull()?.position
+                                    if (p != null && zoomScale > 1f) {
+                                        val d = p - prev
+                                        prev = p
+                                        if ((p - down.position).getDistance() > 12f) {
+                                            panned = true
+                                            zoomOffset = clampZoom(zoomOffset + d, zoomScale)
+                                        }
+                                    }
+                                    ev = awaitPointerEvent()
                                 }
                                 if (secondJoined) { firstAt = 0L; continue }
+                                if (panned) { firstAt = 0L; continue }
                                 val now = System.currentTimeMillis()
                                 if (firstAt != 0L && now - firstAt in 0..400 &&
                                     abs(down.position.x - firstX) < 120f && abs(down.position.y - firstY) < 120f
