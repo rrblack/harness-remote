@@ -2284,6 +2284,13 @@ function writesLabel(ws) {
   const labels = [...new Set(ws.map((w) => w.label))];
   return labels.length <= 2 ? labels.join(' + ') : `${labels.slice(0, 2).join(' + ')} + ${labels.length - 2} more`;
 }
+// Target-rule notes (2026-12-25, after the v1.6.21 release deny): a curl/wget write whose URL token is a shell
+// variable (whole URL or host) is unreadable and stays a hard deny; the reviewer may not overrule it. Verified
+// safe and already standing-allowed: a literal https host + rrblack/<repo> path with variable path/query segments
+// (https://uploads.github.com/repos/rrblack/<repo>/releases/$ID/assets?name=... verifies fine because only
+// host/owner/repo are checked). Do NOT "fix" the deny by regex dataflow-tracing variable assignments: GitHub
+// echoes -d fields back in the release JSON, so an injected command can plant an evil URL in a variable via
+// grep/sed extraction and no regex chain can rule that out. The passing forms are the literal ones above.
 const firstBadWrite = (command, cwd) => netWrites(command, cwd).find((w) => w.problem);
 // Whole-repo delete: never standing-approved (rrblack ones go to the reviewer, others are denied by target).
 const REPO_DELETE = (ws) => ws.some((w) => /^delete the whole repo /.test(w.label));
@@ -2474,7 +2481,19 @@ function standingAllow(command) {
 // Decision for one shell command (sync part): { action: 'allow' | 'deny' | 'review', reason, level }.
 function classifyCommand(command, bionicSaysDestructive, cwd) {
   const badWrite = firstBadWrite(command, cwd);
-  if (badWrite) return { action: 'deny', reason: `not an allowlisted write target: ${badWrite.problem}`, level: 'destructive', rule: 'target' };
+  if (badWrite) {
+    // A write URL the parser cannot read (whole URL or host held in a shell variable) is never allowed, by design:
+    // nothing statically readable means nothing to verify, and the reviewer may not overrule a bad write either.
+    // The routine op this usually breaks is create-release + upload-asset; the deny note now carries the exact
+    // passing form so the retry does not need a human: only host/owner/repo are verified, so a literal
+    // https host + rrblack/<repo> path with variable path/query segments verifies fine, and pasting the release
+    // id into the upload URL (or splitting the two calls) is always readable.
+    let hint = '';
+    if (badWrite.problem.startsWith('the target is not readable') && /releases|assets|upload/i.test(command)) {
+      hint = '; safe form: keep a literal https://api.github.com or https://uploads.github.com host + rrblack/<repo> path and paste the release id in (variable path segments after a verified host+repo are fine), or split the create-release and asset-upload calls so every URL is literal';
+    }
+    return { action: 'deny', reason: `not an allowlisted write target: ${badWrite.problem}${hint}`, level: 'destructive', rule: 'target' };
+  }
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
   if (claudeCliCleanup(command)) return { action: 'allow', reason: 'leftover vibe-session cleanup (verified claude_cli.py PIDs, standing approval)', level: 'normal' };
