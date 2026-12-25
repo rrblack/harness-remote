@@ -417,6 +417,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var viewFile by remember { mutableStateOf<String?>(null) } // a text file from the computer open in the viewer
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
     var zoomImage by remember { mutableStateOf<ZoomImage?>(null) } // a picture the model put in the chat, open full screen
+    var zoomVideo by remember { mutableStateOf<java.io.File?>(null) } // a video open full screen
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     val snackbar = remember { SnackbarHostState() }
@@ -551,6 +552,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
         val path = localPathOf(u, session?.cwd) ?: return
         if (fileExtension(path) in VIEWABLE_TEXT_EXTS) { viewFile = path; return }
+        if (fileExtension(path) in BridgeClient.VIDEO_EXTS) { // a video linked in chat: play it in-app, not a system app
+            scope.launch {
+                val name = baseName(path)
+                val dest = java.io.File(context.cacheDir, "links/${name.hashCode()}-$name")
+                runCatching { client.downloadFile(path, dest) }.onSuccess { zoomVideo = it }.onFailure { error = it.message }
+            }
+            return
+        }
         // Anything else (an APK, a picture, a PDF…) downloads to the app cache and opens with its app:
         // an APK goes straight to the installer, no save to Downloads first.
         scope.launch {
@@ -662,6 +671,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         imageClient = client,
                         imageSessionId = id,
                         imageCacheDir = context.cacheDir,
+                        onOpenVideo = { _, file -> zoomVideo = file },
                         onOpenImage = { url, file ->
                             if (file != null) {
                                 scope.launch {
@@ -929,6 +939,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         ZoomableImageDialog(base64 = z.base64, loadFull = z.file?.let { f -> suspend { f } }, onDismiss = { zoomImage = null })
     }
 
+    zoomVideo?.let { f -> VideoFullscreenDialog(f) { zoomVideo = null } }
+
     zoomPhoto?.let { z ->
         // A sent photo opens on its thumb and swaps to the full-resolution file from the bridge once it is here.
         // Several photos in one message open as a swipeable pager starting at the tapped one; unsent ones are single.
@@ -1023,7 +1035,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1053,7 +1065,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         }
         is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
-            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage) }
+            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo) }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)

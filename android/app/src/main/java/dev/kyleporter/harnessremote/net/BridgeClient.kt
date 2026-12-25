@@ -625,8 +625,13 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     private fun imageCacheDest(url: String, sessionId: String, cacheDir: java.io.File, fetchUrl: String): java.io.File {
         val safe = { s: String -> s.replace(Regex("[^A-Za-z0-9._-]"), "_") }
-        val ext = when (val e = fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()) {
-            "png", "webp", "gif", "svg" -> e
+        // Prefer the extension on the URL itself: the /attached fetch URL has none, so a video
+        // would otherwise be cached as .jpg and a player would not recognize it.
+        val urlExt = url.substringBefore('?').substringBefore('#').substringAfterLast('.', "").lowercase()
+        val ext = when {
+            urlExt in KNOWN_EXTS -> urlExt
+            fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase() in KNOWN_EXTS ->
+                fetchUrl.substringAfterLast('.', "").substringBefore('?').lowercase()
             else -> "jpg"
         }
         return java.io.File(
@@ -646,6 +651,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
      * callers decode it downsampled for the chat row and full-size only in the zoom viewer.
      */
     suspend fun loadImageFile(url: String, sessionId: String, cacheDir: java.io.File): java.io.File? = withContext(Dispatchers.IO) {
+        // (Also used for videos: same fetch-and-cache, the caller plays the file.)
         val fetchUrl = imageFetchUrl(url, sessionId) ?: return@withContext null
         val dest = imageCacheDest(url, sessionId, cacheDir, fetchUrl)
         val dir = dest.parentFile.apply { mkdirs() }
@@ -708,6 +714,13 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
         /** Largest message the phone sends over the WebSocket: under OkHttp's fixed 16 MiB send-queue limit. */
         const val MAX_SEND_BYTES = 15L * 1024 * 1024
+
+        val VIDEO_EXTS = setOf("mp4", "mov", "webm", "mkv")
+
+        /** True when [url] names a playable video (by extension, ignoring any ?w=&h= query). */
+        fun isVideoUrl(url: String): Boolean =
+            url.substringBefore('?').substringBefore('#').substringAfterLast('.', "").lowercase() in VIDEO_EXTS
+        val KNOWN_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "svg", "mp4", "mov", "webm", "mkv")
 
         suspend fun pair(http: OkHttpClient, baseUrl: String, code: String, device: String): Pair<String, String> =
             withContext(Dispatchers.IO) {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.aspectRatio
@@ -22,7 +23,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.layout.size
+import android.view.ViewGroup
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,6 +73,8 @@ private sealed interface Block {
     data object Rule : Block
     /** A picture in the chat (`![alt](url)`): rendered inline, tap opens the full-screen viewer. */
     data class Image(val alt: String, val url: String) : Block
+    /** A video in the chat (`![alt](url.mp4)`): rendered inline with a player, tap expands full-screen. */
+    data class Video(val alt: String, val url: String) : Block
     /** GFM pipe table: header cells + body rows (cells are padded to a common width at render time). */
     data class Table(val header: List<String>, val rows: List<List<String>>) : Block
 }
@@ -172,7 +186,9 @@ private fun parseBlocks(md: String): List<Block> {
                             if (seg.isNotEmpty()) { if (para.isNotEmpty()) para.append('\n'); para.append(seg) }
                         }
                         endPara()
-                        out += Block.Image(m.groupValues[1], m.groupValues[2])
+                        val embedUrl = m.groupValues[2]
+                        if (BridgeClient.isVideoUrl(embedUrl)) out += Block.Video(m.groupValues[1], embedUrl)
+                        else out += Block.Image(m.groupValues[1], embedUrl)
                         pos = m.range.last + 1
                     }
                     if (pos < line.length) {
@@ -337,6 +353,105 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     }
 }
 
+/**
+ * A video in assistant text (`![alt](url.mp4)`): fetched once into the app cache (same as pictures)
+ * and played inline. Tap toggles play/pause; the fullscreen button opens it full-screen. Nothing
+ * is downloaded to the phone's storage.
+ */
+@Composable
+private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File) -> Unit) {
+    var file by remember(url) { mutableStateOf<File?>(null) }
+    var poster by remember(url) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(url) { mutableStateOf(false) }
+    var aspect by remember(url) { mutableStateOf<Float?>(null) }
+    Regex("(?:^|[?&])w=(\\d+)(?:[?&]h=(\\d+))?").find(url)?.let { m ->
+        val w = m.groupValues[1].toFloatOrNull(); val h = m.groupValues.getOrNull(2)?.toFloatOrNull()
+        if (w != null && h != null && h > 0f) aspect = w / h
+    }
+    if (client != null && cacheDir != null) {
+        val cached = remember(url, client, sessionId, cacheDir) {
+            client.cachedImageFile(url, sessionId, cacheDir)?.takeIf { it.isFile && it.length() > 0 }
+        }
+        if (cached != null && file != cached) file = cached
+    }
+    LaunchedEffect(url, file) {
+        val f = file ?: run {
+            if (client == null || cacheDir == null) { failed = true; return@LaunchedEffect }
+            runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()?.also { file = it }
+                ?: run { failed = true; return@LaunchedEffect }
+        }
+        if (aspect == null) aspect = withContext(Dispatchers.IO) { videoAspectFile(f) }
+        if (poster == null) poster = withContext(Dispatchers.IO) { videoPoster(f) }
+    }
+    val sized = Modifier.fillMaxWidth().aspectRatio((aspect ?: 16f / 9f).coerceIn(0.4f, 2.5f)).heightIn(max = 600.dp)
+    val f = file
+    if (f != null) {
+        VideoPlayer(f, sized, poster = poster, onExpand = { onOpen(url, f) })
+    } else if (failed) {
+        Text((if (alt.isNotBlank()) alt else "Video") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+    } else {
+        Box(sized.clip(RoundedCornerShape(10.dp)).background(SurfaceHigh))
+    }
+}
+
+@Composable
+private fun VideoPlayer(file: File, modifier: Modifier = Modifier, poster: ImageBitmap?, onExpand: (() -> Unit)? = null) {
+    val context = LocalContext.current
+    var playing by remember(file) { mutableStateOf(false) }
+    val view = remember(file) {
+        android.widget.VideoView(context).apply {
+            setOnCompletionListener { playing = false }
+            setOnErrorListener { _, _, _ -> playing = false; true }
+        }
+    }
+    var loadedPath by remember(file) { mutableStateOf<String?>(null) }
+    Box(modifier.clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
+        AndroidView(modifier = Modifier.fillMaxSize(), factory = { view }, update = {
+            if (loadedPath != file.path) { it.setVideoPath(file.path); loadedPath = file.path; playing = false }
+        })
+        // Poster until first play, then a tap toggles play/pause.
+        Box(Modifier.fillMaxSize().clickable {
+            if (view.isPlaying) view.pause() else view.start()
+            playing = view.isPlaying
+        }) {
+            if (!playing && poster != null) Image(poster, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+            if (!playing) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.PlayArrow, "Play", tint = Color.White, modifier = Modifier.size(56.dp))
+                }
+            }
+        }
+        if (onExpand != null) {
+            IconButton(onClick = onExpand, modifier = Modifier.align(Alignment.TopEnd)) {
+                Text("⤢", color = Color.White, fontSize = 22.sp)
+            }
+        }
+    }
+}
+
+/** Full-screen video player with system controls. Dismissing pauses and releases it. */
+@Composable
+fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            AndroidView(modifier = Modifier.fillMaxSize(), factory = { ctx ->
+                android.widget.FrameLayout(ctx).apply {
+                    val player = android.widget.VideoView(ctx)
+                    addView(player, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    val controller = android.widget.MediaController(ctx).apply { setAnchorView(player) }
+                    addView(controller)
+                    player.setMediaController(controller)
+                    player.setVideoPath(file.path)
+                    player.start()
+                }
+            })
+            IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
+                Icon(Icons.Filled.Close, "Close", tint = Color.White)
+            }
+        }
+    }
+}
+
 @Composable
 fun MarkdownText(
     text: String,
@@ -347,6 +462,7 @@ fun MarkdownText(
     imageSessionId: String = "",
     imageCacheDir: File? = null,
     onOpenImage: (url: String, file: File?) -> Unit = { _, _ -> },
+    onOpenVideo: (url: String, file: File) -> Unit = { _, _ -> },
 ) {
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -395,6 +511,7 @@ fun MarkdownText(
                     }
                 }
                 is Block.Image -> MarkdownImage(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage)
+                is Block.Video -> MarkdownVideo(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenVideo)
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
         }
