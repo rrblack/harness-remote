@@ -65,7 +65,6 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import dev.kyleporter.harnessremote.net.BridgeClient
@@ -695,14 +694,13 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 var ph = pw / a
                 if (ph > maxH) { ph = maxH; pw = ph * a }
                 // Pinch-zoom state: two fingers scale the picture around their centroid and pan it
-                // while zoomed; a single finger keeps tapping to play/pause. The scale rides on a
-                // graphicsLayer over the picture Box, so the controls column stays put.
+                // while zoomed; a single finger keeps tapping to play/pause. The scale rides on the
+                // TextureView's own view transforms, so the controls column stays put.
                 var zoomScale by remember(file) { mutableFloatStateOf(1f) }
                 var zoomOffset by remember(file) { mutableStateOf(Offset.Zero) }
                 Box(
                     Modifier.align(Alignment.Center)
                         .size((pw / density.density).dp, (ph / density.density).dp)
-                        .graphicsLayer(scaleX = zoomScale, scaleY = zoomScale, translationX = zoomOffset.x, translationY = zoomOffset.y)
                 ) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
@@ -712,6 +710,17 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                             val texture = android.view.TextureView(ctx)
                             exo.setVideoTextureView(texture)
                             texture
+                        },
+                        // The zoom lives on the view itself, not a Compose graphicsLayer: a layer
+                        // transform over an AndroidView double-composites (the view hierarchy draws
+                        // the picture at its layout spot AND the layer draws a transformed second
+                        // copy: the "two images apart" zoom bug). View transforms scale the
+                        // TextureView in the view system's own compositor: one copy, right place.
+                        update = { tv ->
+                            tv.scaleX = zoomScale
+                            tv.scaleY = zoomScale
+                            tv.translationX = zoomOffset.x
+                            tv.translationY = zoomOffset.y
                         },
                     )
                     // Tap the picture to play/pause instantly; a second tap within 400ms at the same
@@ -737,34 +746,18 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                             }
                             while (true) {
                                 val down = awaitFirstDown(requireUnconsumed = false)
-                                val now = System.currentTimeMillis()
-                                if (firstAt != 0L && now - firstAt in 0..400 &&
-                                    abs(down.position.x - firstX) < 120f && abs(down.position.y - firstY) < 120f
-                                ) {
-                                    // Second tap: undo the toggle the first one made, then skip.
-                                    exo.playWhenReady = !exo.playWhenReady
-                                    // Skip from the UI's own position: right after a seek the player
-                                    // may still report the old spot, which made the skip land
-                                    // relative to where we came from.
-                                    val cur = pos
-                                    val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
-                                    val target = (cur + delta).coerceIn(0L, duration.coerceAtLeast(0L))
-                                    exo.seekTo(target)
-                                    pos = target
-                                    firstAt = 0L
-                                } else {
-                                    exo.playWhenReady = !exo.playWhenReady
-                                    firstAt = now
-                                    firstX = down.position.x
-                                    firstY = down.position.y
-                                }
-                                // Wait for the hand to lift. A second finger joining turns the rest
-                                // of this gesture into a pinch: zoom around the centroid plus pan,
-                                // consumed so the tap logic above never reads a pinch as a tap.
+                                // Wait for the hand to lift FIRST. A second finger joining turns the
+                                // rest of this gesture into a pinch: zoom around the centroid plus
+                                // pan, consumed, and never read as a tap. The tap/double-tap decision
+                                // happens at lift, so a pinch that starts with one finger down can
+                                // never toggle playback (the "zooming pauses it" bug); for a quick
+                                // tap the lift is the same instant the finger lands and leaves.
+                                var secondJoined = false
                                 var ev = awaitPointerEvent()
                                 while (ev.changes.any { it.pressed }) {
                                     val pressed = ev.changes.filter { it.pressed }
                                     if (pressed.size < 2) { ev = awaitPointerEvent(); continue }
+                                    secondJoined = true
                                     var anchorC = pressed.fold(Offset.Zero) { a, c -> a + c.position } / pressed.size.toFloat()
                                     var anchorSpan = spanOf(pressed)
                                     var s = zoomScale
@@ -796,8 +789,29 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                         if (!ev.changes.any { it.pressed }) pinching = false
                                         else ev.changes.forEach { ch -> if (ch.pressed) ch.consume() }
                                     }
-                                    firstAt = 0L
                                     break
+                                }
+                                if (secondJoined) { firstAt = 0L; continue }
+                                val now = System.currentTimeMillis()
+                                if (firstAt != 0L && now - firstAt in 0..400 &&
+                                    abs(down.position.x - firstX) < 120f && abs(down.position.y - firstY) < 120f
+                                ) {
+                                    // Second tap: undo the toggle the first one made, then skip.
+                                    exo.playWhenReady = !exo.playWhenReady
+                                    // Skip from the UI's own position: right after a seek the player
+                                    // may still report the old spot, which made the skip land
+                                    // relative to where we came from.
+                                    val cur = pos
+                                    val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
+                                    val target = (cur + delta).coerceIn(0L, duration.coerceAtLeast(0L))
+                                    exo.seekTo(target)
+                                    pos = target
+                                    firstAt = 0L
+                                } else {
+                                    exo.playWhenReady = !exo.playWhenReady
+                                    firstAt = now
+                                    firstX = down.position.x
+                                    firstY = down.position.y
                                 }
                             }
                         }
