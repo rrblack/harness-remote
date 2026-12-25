@@ -154,7 +154,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
     // The three backend-interface factories are arity-0 exports that return an object
     // exposing rpcEndpoints / signalEndpoints / channelEndpoints Maps. Identify each by
     // the rpc names it must carry. First match wins.
-    let Sfn = null, Pfn = null, PLfn = null;
+    let Sfn = null, Pfn = null, PLfn = null, SettingsFn = null;
     for (const id of ids) {
       const m = exOf(id);
       if (!m || typeof m !== 'object') continue;
@@ -170,6 +170,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
         if (!Sfn && rpc.indexOf('createSession') !== -1 && rpc.indexOf('appendUserMessageAndRunUntilWaiting') !== -1 && chan.indexOf('watchSession') !== -1) { Sfn = v; found.sessions = id; }
         if (!Pfn && rpc.indexOf('createProject') !== -1 && rpc.indexOf('deleteProject') !== -1) { Pfn = v; found.projects = id; }
         if (!PLfn && rpc.indexOf('openProjectLauncher') !== -1 && sig.indexOf('allProjects') !== -1) { PLfn = v; found.projectLauncher = id; }
+        if (!SettingsFn && rpc.indexOf('confirmMCPConfigurationDraft') !== -1) { SettingsFn = v; found.settings = id; }
       }
     }
 
@@ -232,6 +233,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
       L: { localDeviceLocation: LOC },
       P: { createProjectsBackendInterface: Pfn },
       PL: { createProjectLauncherBackendInterface: PLfn },
+      SET: SettingsFn ? { createSettingsBackendInterface: SettingsFn } : null,
       found, modules: ids.length,
     };
   };
@@ -254,6 +256,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
     const iface = d.S.createMultiplexedNGSessionsBackendInterface();
     const pIface = d.P.createProjectsBackendInterface();
     const lIface = d.PL.createProjectLauncherBackendInterface();
+    const sIface = d.SET ? d.SET.createSettingsBackendInterface() : null;
     const problems = [];
     const check = (kind, map, param, on) => {
       for (const [name, keys] of Object.entries(map)) {
@@ -303,11 +306,12 @@ const AGENT = String.raw`(function (ID, BINDING) {
       return { iface: ifc, client: new d.T.ClientPort(ifc, d.T.GenericClientTransport.createFactory(r1, r2, chan), {}) };
     };
     A.ns = { sessions: connectNs('multiplexedNGSessions', iface), projects: connectNs('projects', pIface), launcher: connectNs('projectLauncher', lIface) };
+    if (sIface) A.ns.settings = connectNs('bionicSettingsLink', sIface);
     A.iface = iface;
     A.client = A.ns.sessions.client;
     A.device = d.L.localDeviceLocation;
     A.pingTimer = setInterval(() => { if (Date.now() - A.lastPing > 45000) A.dispose(); }, 15000);
-    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, createEnums, device: A.device };
+    A.attached = { ok: true, found: d.found, modules: d.modules, answerEnums, createEnums, device: A.device, settings: !!sIface };
     return A.attached;
   };
 
@@ -325,6 +329,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
   A.rpc = (name, params) => nsRpc('sessions', name, params);
   A.projectRpc = (name, params) => nsRpc('projects', name, params);
   A.launcherRpc = (name, params) => nsRpc('launcher', name, params);
+  A.settingsRpc = (name, params) => nsRpc('settings', name, params);
 
   // First non-null emission of a signal (signals replay their current value on subscribe).
   const signalOnce = (ns, name, param, ms) => new Promise((resolve, reject) => {
@@ -345,6 +350,10 @@ const AGENT = String.raw`(function (ID, BINDING) {
   });
   // allProjects takes a void parameter: undefined, not {}.
   A.launcherSignal = (name, ms) => signalOnce('launcher', name, undefined, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  // The MCP draft an installMcp/updateMcp elicitation asks about (its state carries the config
+  // confirmMCPConfigurationDraft takes). This PC is the "local" device.
+  A.mcpDraft = (draftId) => signalOnce('settings', 'mcpConfigurationDraft', { draftId, deviceIdentifier: 'local' }, 10000)
+    .then((v) => JSON.parse(JSON.stringify(v)));
 
   // The chats the Bionic UI lists for a project. itemsBySessionId is a Map.
   A.sessionsList = async (scope, ms) => {
@@ -2858,6 +2867,13 @@ function mapStep(st) {
       return { kind: 'model', request: { method: 'select', title, message: `${message}\n\nPicking a model from the phone is not supported yet; choose it in the Bionic app or skip.`.trim(), options: [say(st.skipLabel) || 'Skip'] } };
     case 'connectConnector':
       return { kind: 'connector', request: { method: 'select', title, message: `${message}\n\nConnectors can only be connected in the Bionic app.`.trim(), options: ['Skip'] } };
+    case 'installMcp':
+    case 'updateMcp':
+      // The step only carries a draftId; the phone just says yes or no, and the driver confirms
+      // the draft (or skips it) itself, exactly as the Bionic window does.
+      if (!meta.settings || !st.draftId) return null;
+      return { kind: 'mcpInstall', mcpType: st.type, draftId: st.draftId,
+        request: { method: 'select', title, message: message || (st.type === 'updateMcp' ? 'Update this MCP connection?' : 'Install this MCP connection?'), options: ['Install', 'Skip'] } };
     default:
       return null;
   }
@@ -2905,7 +2921,7 @@ function applyMapped(mapped) {
   out({ type: 'extension_ui_request', id: ask.askId, options: [], placeholder: '', ...mapped.request });
 }
 
-function answerFor(m, r) {
+async function answerFor(m, r) {
   const find = (label) => (m.opts || []).find((o) => o.label.toLowerCase() === String(label).trim().toLowerCase());
   switch (m.kind) {
     case 'permission': {
@@ -2928,15 +2944,29 @@ function answerFor(m, r) {
     }
     case 'model': return { type: 'modelSpecifier', modelSpecifier: null };
     case 'connector': return { type: 'connectConnector', connectorId: null };
+    case 'mcpInstall': {
+      if (String(r.value).toLowerCase() === 'skip' || r.cancelled) return { type: m.mcpType, serverId: null };
+      const state = await agent('mcpDraft', m.draftId);
+      const config = state && state.config;
+      if (!config) throw new Error('the MCP draft is not ready yet');
+      const serverId = await agent('settingsRpc', 'confirmMCPConfigurationDraft', { draftId: m.draftId, config, deviceIdentifier: 'local' });
+      return { type: m.mcpType, serverId };
+    }
     default: return null;
   }
 }
 
-function onAnswer(r) {
+async function onAnswer(r) {
   if (!ask || r.id !== ask.askId) { debug(`ignoring answer for ${r.id}`); return; }
   // Cancelling a question Bionic must have answered stops the run (permissions just get denied).
   if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return onAbort(); }
-  ask.answers.push(answerFor(ask.step, r));
+  try {
+    ask.answers.push(await answerFor(ask.step, r));
+  } catch (e) {
+    out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
+    ask = null;
+    return;
+  }
   ask.idx++;
   nextStep();
 }
