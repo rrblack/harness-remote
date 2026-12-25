@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.44';
+const VERSION = '1.5.45';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1230,10 +1230,16 @@ function piRecordHandler(s, p) {
           }
         }
         return;
-      case 'ask_resolved': // bionic-driver: a question was answered outside the bridge (guard or Bionic app)
+      case 'ask_resolved': { // bionic-driver: a question was answered outside the bridge (guard or Bionic app)
         p.asks.delete(o.askId);
+        // Settle the transcript ask too: without an answer event it reads as still waiting, and the
+        // phone keeps the approval panel docked above an already-answered question.
+        const askIdx = [...s.events].reverse().findIndex((e) => e.kind === 'ask' && e.askId === o.askId);
+        if (askIdx >= 0 && !s.events.slice(s.events.length - askIdx).some((e) => e.kind === 'answer' && e.askId === o.askId)) {
+          pushEvent(s, { kind: 'answer', askId: o.askId, text: 'Answered in Bionic app' });
+        }
         if (!p.asks.size && s.state === 'waiting') setState(s, 'running');
-        return;
+        return; }
       case 'extension_error':
         pushEvent(s, { kind: 'err', text: `${p.harness && p.harness.id === 'bionic' ? 'Bionic' : 'Extension error'} (${o.event}): ${o.error}\n` });
         return;
