@@ -167,7 +167,7 @@ Notes:
 
 - **Models and effort:** a new chat can pick a model up front. Chips include the models your chats already use plus Bionic's enabled **external API models** (e.g. a local Basalt engine), or type any `publisher/name`. Bionic can't change an existing chat's model in place, so picking one there starts a new chat in the same project. Effort changes in place, no new chat.
 - **Questions** arrive as approval cards with Bionic's own choices. Shell mode (off / manual review / auto review / allow all) is per chat, set from the chat's settings.
-- **Messages sent while Bionic works** queue as steering messages; ⚡ stops the current run first.
+- **Messages sent while Bionic works** go in immediately: the guard interrupts the run and re-delivers your message as its own turn (the interrupt settles in ~20 ms; Bionic's own queue would sit on it ~35 s). A tool that ignores two interrupts gets its shell tree killed so the run can settle. ⚡ does the same from the phone's send button.
 - **Photos / files:** same as other harnesses; Bionic's agent sees photo paths and attached files in the message.
 - **File downloads:** the chat settings list files in the project workspace (max 256 MB, only inside Bionic workspaces or open-session folders; the bridge config folder is refused). Tapping a file downloads it to the phone; saved files keep a **Saved** badge.
 - **Bionic renames a chat after its first message;** the phone keeps the title it had when you opened it. Rename on either side.
