@@ -9,7 +9,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +58,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import dev.kyleporter.harnessremote.net.BridgeClient
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -540,13 +540,21 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
     var scrubbing by remember(file) { mutableStateOf(false) }
     var scrubPos by remember(file) { mutableStateOf(0L) }
     var preview by remember(file) { mutableStateOf<ImageBitmap?>(null) }
+    // Time of the most recent manual seek. After seekTo, the player keeps reporting the old
+    // position for a beat, so the poll below must not overwrite pos until the seek lands —
+    // otherwise the thumb/head visibly snaps back to where it was.
+    var lastSeekAt by remember(file) { mutableStateOf(0L) }
+    fun markSeek() { lastSeekAt = System.currentTimeMillis() }
     ctl.onPlaying = { playing = it }
     ctl.onDuration = { duration = it }
     DisposableEffect(file) { onDispose { ctl.release() } }
     // Keep the scrubber in step with playback while it plays.
     LaunchedEffect(ctl, playing) {
         while (playing) {
-            pos = ctl.player?.currentPosition?.toLong() ?: pos
+            val p = ctl.player
+            if (p != null && System.currentTimeMillis() - lastSeekAt > 400) {
+                pos = runCatching { p.currentPosition.toLong() }.getOrNull() ?: pos
+            }
             kotlinx.coroutines.delay(250)
         }
     }
@@ -612,23 +620,44 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                             texture
                         },
                     )
-                    // Tap the picture to play/pause; double-tap the left/right half jumps ∓5s
-                    // (YouTube convention). detectTapGestures holds a single tap briefly to rule out
-                    // a second one — that small delay is the trade for double-tap working.
+                    // Tap the picture to play/pause instantly; a second tap within 400ms at the same
+                    // spot undoes that toggle and skips ∓5s instead (left/right half, YouTube-style).
+                    // detectTapGestures would wait out the double-tap timeout before firing a single
+                    // tap — a ~0.5s pause delay — so the two taps are told apart here directly.
                     Box(Modifier.fillMaxSize().pointerInput(Unit) {
-                        detectTapGestures(
-                            onTap = { ctl.toggle() },
-                            onDoubleTap = { offset ->
-                                val p = ctl.player
-                                if (p != null) {
-                                    val cur = runCatching { p.currentPosition.toLong() }.getOrDefault(pos)
-                                    val delta = if (offset.x < size.width / 2f) -5_000L else 5_000L
-                                    val target = (cur + delta).coerceIn(0L, ctl.duration.coerceAtLeast(0L))
-                                    ctl.seek(target)
-                                    pos = target
+                        awaitEachGesture {
+                            var firstAt = 0L
+                            var firstX = 0f
+                            var firstY = 0f
+                            while (true) {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val now = System.currentTimeMillis()
+                                if (firstAt != 0L && now - firstAt in 0..400 &&
+                                    abs(down.position.x - firstX) < 120f && abs(down.position.y - firstY) < 120f
+                                ) {
+                                    // Second tap: undo the toggle the first one made, then skip.
+                                    ctl.toggle()
+                                    val p = ctl.player
+                                    if (p != null) {
+                                        val cur = runCatching { p.currentPosition.toLong() }.getOrDefault(pos)
+                                        val delta = if (down.position.x < size.width / 2f) -5_000L else 5_000L
+                                        val target = (cur + delta).coerceIn(0L, ctl.duration.coerceAtLeast(0L))
+                                        ctl.seek(target)
+                                        pos = target
+                                        markSeek()
+                                    }
+                                    firstAt = 0L
+                                } else {
+                                    ctl.toggle()
+                                    firstAt = now
+                                    firstX = down.position.x
+                                    firstY = down.position.y
                                 }
-                            },
-                        )
+                                do {
+                                    val ev = awaitPointerEvent()
+                                } while (ev.changes.any { it.pressed })
+                            }
+                        }
                     })
                 }
             }
@@ -644,7 +673,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                         Text(fmtMs(scrubPos), color = Color.White, fontSize = 12.sp)
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     // Play/pause drawn on a Canvas in the app red: the old "⏸" text glyph isn't in
                     // Roboto, so it fell back to the emoji font and rendered in whatever color that
                     // font draws (orange on Kyle's phone) no matter what color was requested.
@@ -692,6 +721,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                                     }
                                     ctl.seek(scrubPos)
                                     pos = scrubPos
+                                    markSeek()
                                     scrubbing = false
                                     preview = null
                                 }
