@@ -2014,10 +2014,10 @@ function deleteTargets(command, cwd) {
 const OWNER = 'rrblack';
 const GH_HOSTS = new Set(['github.com', 'api.github.com', 'uploads.github.com']);
 // Loopback services Kyle runs on this machine (approved 2026-12-25): basalt inference server (8080, e.g. POST /v1/unload)
-// and ComfyUI (8188). Only literal http://127.0.0.1|localhost|::1:<allowed port> writes pass; every other target
+// and ComfyUI (8188), old Forge API (7860). Only literal http://127.0.0.1|localhost|::1:<allowed port> writes pass; every other target
 // keeps the GitHub rules unchanged. Variable/unreadable hosts are still denied (httpTarget returns null for those).
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
-const LOOPBACK_PORTS = new Set(['8080', '8188']);
+const LOOPBACK_PORTS = new Set(['8080', '8188', '7860']); // 7860 = old Forge API (options/clip skip), Kyle-approved 2026-12-25
 const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
 const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
 const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -2997,7 +2997,7 @@ async function answerFor(m, r) {
 async function onAnswer(r) {
   if (!ask || r.id !== ask.askId) { debug(`ignoring answer for ${r.id}`); return; }
   // Cancelling a question Bionic must have answered stops the run (permissions just get denied).
-  if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return onAbort(); }
+  if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return abortRun(); }
   try {
     ask.answers.push(await answerFor(ask.step, r));
   } catch (e) {
@@ -3018,6 +3018,36 @@ async function submitAnswers() {
     if (!a.phone) { debug(`auto answer not taken (already answered?): ${e.message}`); return; }
     out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
   }
+}
+
+// --interrupt serialization (2026-12-25): a stop must not race the question machinery. Cancelling the ask
+// in memory left Bionic's elicitation open on the transcript, and a stop landing on top of that (or on top
+// of a guard answer still in flight over CDP) forks the chain: an interrupted sibling beside the
+// elicitation response. The next turn's verify walk chokes on the fork and Bionic writes a critical error
+// entry ("verify: a device wait timed out (mid chain: kind 2, line 94, block 94); the window is discarded;
+// restart the engine") plus a thrown-away context window. Observed 2026-12-25 12:03 in the hentai chat
+// (entry 89433) right after a guard YES over CDP and a phone stop. So: resolve an open question with a
+// submitted deny BEFORE interruptSession, wait out any guard submit for this session, then stop.
+const gPendingSubmit = new Map(); // sid -> timestamp of the in-flight guard submit
+async function drainOpenAsk() {
+  const a = ask;
+  if (!a) return;
+  ask = null;
+  if (a.deferred) clearTimeout(a.deferred);
+  const st = (a.steps && a.steps[a.idx]) || (a.steps && a.steps[0]) || { choices: [] };
+  try {
+    await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: [denyAnswer(st, 'Cancelled by the phone stop before it was answered.')] } });
+  } catch (e) { debug(`drain: question already resolved elsewhere (${e.message})`); }
+  await sleep(250); // let Bionic commit the response before the interrupted entry is written
+}
+async function waitForGuardSubmit(capMs = 2500) {
+  const t0 = Date.now();
+  while (gPendingSubmit.size && Date.now() - t0 < capMs) await sleep(100);
+}
+async function abortRun() {
+  await drainOpenAsk();
+  await waitForGuardSubmit();
+  onAbort();
 }
 
 // ---------------------------------------------------------------- --guard (chats used in the Bionic window)
@@ -3115,6 +3145,7 @@ function bionicMainPid() {
 // tree killed: the direct child of Bionic main created within +/-2s of the stuck activity start.
 async function stopRunAndSettle(scope, sid, tries) {
   let actStart = (stateOf(sid) || {}).actStart || 0;
+  if (sid === bionic.sessionId) { await drainOpenAsk(); await waitForGuardSubmit(); }
   for (let t = 0; t < tries; t++) {
     try { await agent('rpc', 'interruptSession', { ...scope, sessionId: sid }); } catch (e) { glog(`override: stop ${sid}: ${e.message}`); }
     for (let i = 0; i < 30; i++) {
@@ -3237,6 +3268,11 @@ async function guardQuestion(project, sid, v) {
   const steps = v.steps || [];
   const command = steps.length === 1 ? shellCommandOf(steps[0]) : '';
   if (!command) return; // not a shell question: the person at the PC answers it
+  // A stop in flight, or a run that already ended, means the question is resolving (or gone) on its own:
+  // answering over CDP at that moment is what forked the chain (see abortRun above).
+  if (run.interrupting && sid === bionic.sessionId) { glog(`skipped answer in ${sid}: the phone stop is in flight`); return; }
+  const stNow = stateOf(sid);
+  if (stNow && !isBusyState(sid)) { glog(`question in ${sid} after the run ended: left for the PC`); return; }
   guard.answered.add(v.requestId);
   const opts = { bionicSaysDestructive: /destructive/i.test(`${say(v.title)}\n${say(v.description)}`), cwd: questionCwd(v) };
   const quick = classifyCommand(command, opts.bionicSaysDestructive, opts.cwd);
@@ -3248,9 +3284,12 @@ async function guardQuestion(project, sid, v) {
   if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
   logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)));
   const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd));
+  const at = Date.now();
+  gPendingSubmit.set(sid, at);
   try {
     await agent('rpc', 'submitElicitationResponse', { ...gscope(project), sessionId: sid, response: { requestId: v.requestId, answers: [answer] } });
   } catch (e) { glog(`Bionic did not take the answer (answered elsewhere?): ${e.message}`); }
+  finally { if (gPendingSubmit.get(sid) === at) gPendingSubmit.delete(sid); }
 }
 
 function guardEvent(o) {
@@ -3361,7 +3400,7 @@ async function sendPrompt(msg) {
     if (images.length) {
       // A queued steering message is text only, so a photo can't ride along: stop the run and send it as its own turn.
       afterSettle = { message: text, images };
-      onAbort();
+      abortRun();
       return;
     }
     // Busy: hand it to Bionic's own queue as a steering message (delivered at the next step).
@@ -3372,7 +3411,7 @@ async function sendPrompt(msg) {
     } catch (e) {
       debug(`enqueueUserTurn failed (${e.message}); interrupting and resending`);
       afterSettle = { message: text };
-      onAbort();
+      abortRun();
     }
     return;
   }
@@ -3482,7 +3521,7 @@ function onLine(line) {
     case 'prompt': queue(() => sendPrompt(msg)); return;
     case 'abort':
       // Ordered with prompts, so the bridge's "abort, then prompt" lands as stop-then-send.
-      queue(() => { if (run.active) afterSettle = null; onAbort(); });
+      queue(() => { if (run.active) afterSettle = null; abortRun(); });
       return;
     case 'extension_ui_response': queue(() => onAnswer(msg)); return;
     case 'set_thinking_level': return; // Bionic keeps its own reasoning setting (phase 2)
