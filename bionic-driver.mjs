@@ -950,6 +950,20 @@ function noteAttachment(e) {
   }
 }
 
+// attach_file's markdown lives in the tool result text, and the phone renders pictures only in assistant
+// text, so lift every bionic-attached picture out of a tool result into the transcript as its own line.
+const liftedAttached = new Set(); // URLs already lifted for this driver process (replay + live share it)
+function liftAttachedImages(text, emit) {
+  if (!text || !text.includes('bionic-attached://')) return;
+  const re = /!\[([^\]]*)\]\((bionic-attached:\/\/[^)\s]+)\)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    if (liftedAttached.has(m[2])) continue;
+    liftedAttached.add(m[2]);
+    emit(m[0]);
+  }
+}
+
 function replayEntries(entries) {
   const names = new Map();
   let ci = 0, last = null;
@@ -983,9 +997,11 @@ function replayEntries(entries) {
       for (const p of m.parts || []) {
         if (!isToolResult(p)) continue;
         const id = toolIdOf(p);
+        const rt = toolResultOf(p);
         out({ type: 'tool_execution_end', toolCallId: id, toolName: names.get(id) || p.name || p.toolName || 'tool',
-          isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: toolResultOf(p) }] } });
+          isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: rt }] } });
         last = null;
+        liftAttachedImages(rt, (md) => text('text_delta', md));
       }
     }
   }
@@ -1645,6 +1661,7 @@ function onEntry(e) {
       t.result = resultText(p.result);
       t.isError = !!(p.details && p.details.isError);
       if (t.finished) endTool(p.uniqueToolCallId, t.isError, t.result);
+      liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`));
     }
   } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
