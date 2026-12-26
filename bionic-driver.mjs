@@ -997,7 +997,13 @@ function liftAttachedImages(text, emit) {
   while ((m = re.exec(text))) {
     // Only real attachment ids: a quoted example (an ![alt](bionic-attached://<id>.png) comment in a
     // source file echoed by a tool result) would otherwise lift into the stream as a dead image.
-    if (!/^bionic-attached:\/\/([A-Za-z0-9_-]{1,64})(?:\.[A-Za-z0-9]+)?$/.test(m[2])) continue;
+    const idM = /^bionic-attached:\/\/([A-Za-z0-9_-]{1,64})(?:\.[A-Za-z0-9]+)?$/.exec(m[2]);
+    if (!idM) continue;
+    // Placeholder ids in prose (bionic-attached://id or //xxx.mp4 quoted in commit messages and
+    // docs) are not attachments: lifting them pushed a dead "alt (could not be shown)" row into
+    // the chat stamped at open time (the 19:30 example Kyle saw on 1.6.59). Real ids are
+    // hex-ish and at least six chars.
+    if (idM[1].length < 6 || /^(id|ids|xxx|foo|bar|baz|abc|def|example|examples|placeholder|token|uuid|guid|sha|hash|test|tmp|temp|sample|your[-_]?id)$/i.test(idM[1])) continue;
     if (liftedAttached.has(m[2])) continue;
     liftedAttached.add(m[2]);
     emit(m[0]);
@@ -1774,7 +1780,7 @@ function onEntry(e) {
       t.result = resultText(p.result);
       t.isError = !!(p.details && p.details.isError);
       if (t.finished) endTool(p.uniqueToolCallId, t.isError, t.result);
-      liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`));
+      liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
     }
   } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
