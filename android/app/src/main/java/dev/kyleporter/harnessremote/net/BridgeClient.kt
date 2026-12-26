@@ -495,8 +495,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     suspend fun rename(id: String, title: String) { request("rename") { put("id", id); put("title", title) } }
 
-    suspend fun delete(id: String) {
-        request("delete") { put("id", id) }
+    suspend fun delete(id: String, dropBionic: Boolean = false) {
+        request("delete") { put("id", id); if (dropBionic) put("dropBionic", true) }
         subscribed.remove(id)
         eventFlows.remove(id)
         synced.remove(id)
