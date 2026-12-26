@@ -107,9 +107,13 @@ class Hub(private val app: Application) {
 
     @Volatile var foreground = false
 
+    /** App-lifetime scope: outlives a composable leaving composition, so cleanup launched from an
+     *  onDispose hook (the empty-chat delete) still runs. */
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     init {
         // Reopen the chat that was on screen if Android closes the app in the background.
-        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+        appScope.launch {
             route.drop(1).collect { r ->
                 when (r) {
                     is Route.Session -> prefs.edit().putString("lastSession", r.id).apply()
