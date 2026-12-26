@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
@@ -81,6 +83,8 @@ import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.DateFormat
@@ -108,6 +112,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // tapping a row toggles it and the top bar's delete button removes the selection.
     var selecting by remember { mutableStateOf(false) }
     val selectedRows = remember { mutableStateListOf<ChatRow>() }
+    val listState = rememberLazyListState() // the rows' hold gesture watches it: a scrolling list cancels a hold
     var deleteConfirm by remember { mutableStateOf(false) }
 
     fun toggleRow(row: ChatRow) {
@@ -252,7 +257,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         }
                     }
                 } else {
-                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
+                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
                         items(rows, key = { it.key }) { row ->
                             when (row) {
                                 is ChatRow.Bridge -> {
@@ -261,6 +266,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         // Tap opens the chat (or toggles selection while selecting); holding starts
                         // multi-select with this chat checked. Rename and delete live in the menu.
                         Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
+                            scrollState = listState,
                             onTap = { if (selecting) toggleRow(row) else hub.route.value = Route.Session(s.id) },
                             onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
                             onHoldEnd = {},
@@ -331,6 +337,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 }
                                 is ChatRow.Desktop -> Card(
                                     Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
+                                        scrollState = listState,
                                         onTap = { if (selecting) toggleRow(row) else openDesktop(row.project, row.chat) },
                                         onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
                                         onHoldEnd = {},
@@ -518,16 +525,38 @@ private const val HOLD_SLOP_PX = 24f
 /**
  * Tap fires onTap once the finger lifts quickly. Holding about 400 ms without moving fires
  * onHoldStart once and keeps firing onHoldEnd when the finger lifts, so the caller can open
- * multi-select from the row the finger landed on. Scrolling or dragging cancels both.
+ * multi-select from the row the finger landed on. Scrolling or dragging cancels both, including
+ * the LIST scrolling under a stationary finger: a pause mid-scroll delivers no pointer events at
+ * all to the row, and the old timer read that silence as a hold (Kyle, 2026-12-27: scrolling and
+ * pausing a second opened multi-select), so the list's scroll state is watched for the whole
+ * pending window and any scroll cancels the gesture, tap included (a small nudge scroll ending
+ * in a lift is not a tap).
  * An event an inner clickable consumed (the 3-dot menu) is never a row tap: the child owns that
  * gesture. Events after the hold starts are consumed so an inner clickable cannot fire either.
  */
-private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onHoldEnd: () -> Unit): Modifier =
+private fun Modifier.holdGesture(
+    scrollState: LazyListState?,
+    onTap: () -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+): Modifier =
     pointerInput(onTap, onHoldStart, onHoldEnd) {
+        // PointerInputScope is not a CoroutineScope, so the scroll watcher's launch/delay need one:
+        // coroutineScope around the gesture loop, cancelled with the modifier like everything else.
+        coroutineScope {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val start = down.position
             var result = 0 // 0 pending, 1 quick lift (tap), 2 moved or taken over (cancel)
+            var scrolled = false
+            val watcher = scrollState?.let { state ->
+                launch {
+                    while (true) {
+                        if (state.isScrollInProgress) { scrolled = true; break }
+                        delay(16)
+                    }
+                }
+            }
             withTimeoutOrNull(HOLD_TIMEOUT_MS) {
                 while (result == 0) {
                     val ev = awaitPointerEvent()
@@ -541,6 +570,8 @@ private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onH
                     }
                 }
             }
+            watcher?.cancel()
+            if (scrolled) return@awaitEachGesture
             if (result == 1) { onTap(); return@awaitEachGesture }
             if (result != 0) return@awaitEachGesture
             onHoldStart()
@@ -551,6 +582,7 @@ private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onH
                 if (ev.type == PointerEventType.Release || (ch.position - start).getDistance() > HOLD_SLOP_PX * 3) break
             }
             onHoldEnd()
+        }
         }
     }
 
