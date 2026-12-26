@@ -115,6 +115,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -442,6 +443,28 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val composerFocus = remember { FocusRequester() } // the undo arrow drops a message's text here and focuses it
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var manualDelete by remember(id) { mutableStateOf(false) } // the side panel's Delete chat ran: onDispose must not delete it a second time
+    // Empty-chat cleanup: a chat Kyle leaves without sending anything and without a draft is deleted
+    // on the way out. A Bionic chat is deleted in Bionic itself too, so an aborted chat never litters
+    // the desktop chat list; other harnesses just drop their bridge session. The route guard keeps a
+    // rotation or re-composition from counting as "left".
+    DisposableEffect(id) {
+        onDispose {
+            val route = hub.route.value
+            val stillHere = route is Route.Session && route.id == id
+            val s = sessions.find { it.id == id }
+            if (!stillHere && !manualDelete && input.isBlank() && events.none { it.kind == "user" }) {
+                val project = s?.bionicProject.orEmpty()
+                val chat = s?.bionicSession.orEmpty()
+                hub.appScope.launch {
+                    runCatching {
+                        if (project.isNotBlank() && chat.isNotBlank()) client.bionicDeleteChat(project, chat)
+                        else client.delete(id)
+                    }
+                }
+            }
+        }
+    }
     var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
     var viewFile by remember { mutableStateOf<String?>(null) } // a text file from the computer open in the viewer
     var zoomPhoto by remember { mutableStateOf<ZoomTarget?>(null) } // the photo open full screen
@@ -1047,6 +1070,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
+                    manualDelete = true
                     act {
                         client.delete(id)
                         hub.route.value = Route.Sessions

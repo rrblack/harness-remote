@@ -137,7 +137,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     // it opens instead of waiting seconds on a fresh bionic-list round trip. A background fetch still
     // runs underneath so projects or models added on the PC show up.
     var bCatalog by remember { mutableStateOf<BionicCatalog?>(hub.bionicCatalog.value) }
-    var bProject by remember { mutableStateOf(hub.bionicCatalog.value?.projects?.firstOrNull()?.id) }
+    var bProject by remember { mutableStateOf(hub.bionicCatalog.value?.defaultProjectId()) }
     var bModel by remember { mutableStateOf(hub.bionicCatalog.value?.let { defaultNewChatModel(it) } ?: "") }
     var bEffort by remember { mutableStateOf("") }
     var bErr by remember { mutableStateOf<String?>(null) }
@@ -148,7 +148,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                 val sorted = c.copy(projects = c.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
                 bCatalog = sorted
                 hub.bionicCatalog.value = sorted // keep the shared cache fresh for the Chats list and Projects tab
-                if (bProject == null) bProject = sorted.projects.firstOrNull()?.id
+                if (bProject == null) bProject = sorted.defaultProjectId()
                 if (bModel.isEmpty()) bModel = defaultNewChatModel(sorted)
             }
             .onFailure { if (bCatalog == null) bErr = it.message ?: "Could not read Bionic's projects" }
@@ -528,6 +528,12 @@ private fun pathCrumbs(path: String): List<Pair<String, String>> {
         part to acc
     }
 }
+
+// A new chat always defaults to the project-less bucket ("No Project"), never whatever named
+// project happens to sort first (the catalog keeps recency order with "No Project" last).
+private fun BionicCatalog.defaultProjectId(): String? =
+    projects.firstOrNull { it.id == "default-project-identifier" || it.name == "No Project" }?.id
+        ?: projects.firstOrNull()?.id
 
 // Start a new chat on Kyle's Basalt engine instead of a blank model (Bionic would fill its own
 // default otherwise). Prefer the Qwen4 pack among the Basalt models on offer.
