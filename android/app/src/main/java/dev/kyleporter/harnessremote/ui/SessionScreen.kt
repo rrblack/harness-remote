@@ -162,6 +162,8 @@ private sealed interface Item {
         val seq: Long = 0,
         /** Bionic entry id for an exact revert target (empty when unknown; the driver then matches text). */
         val entryId: String = "",
+        /** When the bridge recorded this message (epoch ms); 0 = unknown, hide the stamp. */
+        val ts: Long = 0,
     ) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
@@ -200,6 +202,18 @@ fun cleanTerminal(raw: String): String {
         val seg = line.split('\r').lastOrNull { it.isNotEmpty() } ?: ""
         if ('\b' !in seg) seg else buildString { seg.forEach { c -> if (c == '\b') { if (isNotEmpty()) setLength(length - 1) } else append(c) } }
     }
+}
+
+// Message timestamps under each message: "14:32" for today, "Dec 26 · 14:32" for older days.
+private val tsToday = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+private val tsOther = java.text.SimpleDateFormat("MMM d · HH:mm", java.util.Locale.getDefault())
+private fun fmtTs(ts: Long): String {
+    if (ts <= 0) return ""
+    val now = java.util.Calendar.getInstance()
+    val then = java.util.Calendar.getInstance().apply { timeInMillis = ts }
+    val sameDay = now.get(java.util.Calendar.YEAR) == then.get(java.util.Calendar.YEAR) &&
+        now.get(java.util.Calendar.DAY_OF_YEAR) == then.get(java.util.Calendar.DAY_OF_YEAR)
+    return (if (sameDay) tsToday else tsOther).format(java.util.Date(ts))
 }
 
 private const val MAX_BLOCK = 6000
@@ -251,7 +265,7 @@ private class ItemBuilder(val interactive: Boolean) {
                     bufStart = idx + 1
                 }
             }
-            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId) }
+            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId, e.ts) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
@@ -568,6 +582,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         scope.launch {
             delay(60)
             runCatching { composerFocus.requestFocus() }
+        }
+        // Say what happened: without this the message just vanishes from the list and reads as
+        // skipped or stuck waiting to be delivered. showSnackbar suspends, so it needs a coroutine.
+        scope.launch {
+            snackbar.showSnackbar("Reverted: the text is back in the composer, ready to edit and resend", withDismissAction = true)
         }
         act { client.revertMessage(id, user.seq, user.entryId, user.text) }
     }
@@ -1133,8 +1152,12 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     color = OffWhite, fontSize = 15.sp,
                 )
             }
-            IconButton(onClick = { onRevert(item) }, modifier = Modifier.padding(top = 2.dp).size(34.dp)) {
-                Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).scale(1f, -1f))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val stamp = fmtTs(item.ts)
+                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp)
+                IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).scale(1f, -1f))
+                }
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
@@ -1142,7 +1165,11 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         }
         is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
-            SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
+            Column {
+                SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
+                val stamp = fmtTs(item.ts)
+                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp, start = 2.dp))
+            }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
