@@ -113,6 +113,12 @@ private sealed interface Block {
 // stored transcript), and strict Markdown would drop the picture entirely.
 private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?(?:\\)|$)")
 
+// A quoted or placeholder picture (an ![alt](...) example in prose, or ![alt](bionic-attached://<id>.png)
+// copied out of source comments) is not a picture: left as text instead of a failed-image row that
+// reads "alt (could not be shown)".
+private fun looksLikeRealMediaUrl(url: String): Boolean =
+    url.isNotBlank() && url != "..." && !url.contains('<') && !url.contains('>') && !url.contains('…')
+
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
 
@@ -206,7 +212,7 @@ private fun parseBlocks(md: String): List<Block> {
             else -> {
                 // Pictures split a paragraph: text before an ![alt](url) stays text, the picture becomes its
                 // own block, and any text after it starts a fresh paragraph.
-                val images = imageRe.findAll(line).toList()
+                val images = imageRe.findAll(line).filter { looksLikeRealMediaUrl(it.groupValues[2]) }.toList()
                 if (images.isEmpty()) {
                     if (para.isNotEmpty()) para.append('\n')
                     para.append(line)

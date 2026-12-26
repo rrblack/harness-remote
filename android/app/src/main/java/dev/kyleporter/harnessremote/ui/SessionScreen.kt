@@ -497,6 +497,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var pendingSave by remember { mutableStateOf<MediaSave?>(null) } // the save waiting on the system's location picker
     var showSettings by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
+    var forkTarget by remember { mutableStateOf<Item.Assistant?>(null) } // the fork icon opens this dialog first; the fork runs only on confirm
     val snackbar = remember { SnackbarHostState() }
     // The chat's real approval method + effort, read from the bridge when the settings dialog opens.
     var bionicApprovalNow by remember { mutableStateOf("") }
@@ -633,7 +634,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         act { client.revertMessage(id, user.seq, user.entryId, user.text) }
     }
 
-    // The fork icon under a reply: Bionic forks the chat at that message into a new chat (the driver
+    // The fork icon under a reply (gated by ForkConfirmDialog): Bionic forks the chat at that message into a new chat (the driver
     // resolves the entry by id or by matching the reply's opening text), and the bridge opens the
     // fresh chat on the phone, exactly like Bionic desktop's fork.
     val onFork: (Item.Assistant) -> Unit = { item ->
@@ -771,6 +772,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
+                        onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
@@ -781,7 +783,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
                         onRevert = { user -> revertUserMessage(user) },
                         onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
-                        onForkReply = onFork,
+                        onForkReply = { forkTarget = it },
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1136,6 +1138,34 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onDismiss = { renaming = false },
         )
     }
+
+    // Fork confirmation (Kyle): a stray tap on the fork icon opens this dialog, the branch itself only
+    // runs on confirm, red/black house style like the delete dialogs.
+    forkTarget?.let { target ->
+        ForkConfirmDialog(
+            preview = target.text,
+            onConfirm = { forkTarget = null; onFork(target) },
+            onDismiss = { forkTarget = null },
+        )
+    }
+}
+
+/** Confirm before branching a reply into a new chat: same red/black house style as the delete dialogs. */
+@Composable
+private fun ForkConfirmDialog(preview: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface,
+        title = { Text("Fork this reply?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("A new chat branches off here, carrying everything up to this reply. This chat stays as it is.")
+                Text(preview.trim().take(300), color = Gray, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+        },
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Fork", color = Red) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
 
 /**
@@ -1184,7 +1214,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1244,7 +1274,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
@@ -1281,7 +1311,7 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // When a live block finishes, its two-line preview vanishes at once and the list shrinks
     // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
@@ -1318,7 +1348,9 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         lastShownAt = System.currentTimeMillis()
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
-    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange() }.padding(vertical = 2.dp)) {
+    // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
+    // thinking block the stream must not yank the list to the latest thought under his finger.
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)

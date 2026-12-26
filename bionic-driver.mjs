@@ -995,6 +995,9 @@ function liftAttachedImages(text, emit) {
   const re = /!\[([^\]]*)\]\((bionic-attached:\/\/[^)\s]+)\)/g;
   let m;
   while ((m = re.exec(text))) {
+    // Only real attachment ids: a quoted example (an ![alt](bionic-attached://<id>.png) comment in a
+    // source file echoed by a tool result) would otherwise lift into the stream as a dead image.
+    if (!/^bionic-attached:\/\/([A-Za-z0-9_-]{1,64})(?:\.[A-Za-z0-9]+)?$/.test(m[2])) continue;
     if (liftedAttached.has(m[2])) continue;
     liftedAttached.add(m[2]);
     emit(m[0]);
