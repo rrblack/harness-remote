@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.56';
+const VERSION = '1.5.57';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1582,7 +1582,19 @@ function startProcess(s, harness, prompt) {
     // A driver that continues a chat this transcript already has first sends what Bionic did after the last
     // chat content its previous driver delivered (it was dead meanwhile: bridge restart, crash), without
     // repeating the phone's own last messages. The driver ignores both when it replays or creates a chat.
-    const since = s.bionicSyncedAt || (s.events.length ? s.events[s.events.length - 1].ts : 0);
+    // The point is the newest of two clocks: the sync record's wall clock, and the last content event's ts.
+    // Bionic stamps an entry's createdTimestamp when the turn finalizes, which can land a few ms after the
+    // bridge received the entry's last delta: a driver restarting from syncedAt alone re-delivered that
+    // boundary entry once ("Caught up on 1…" beside the reply it had just streamed, Game Inquiry 12/26).
+    // The last content event's ts (flush/settle clock, at or after finalization) floors the point so the
+    // boundary entry is never caught up a second time. Status notes are skipped: they say nothing about
+    // which entries the transcript has.
+    let lastContentTs = 0;
+    for (let i = s.events.length - 1; i >= 0; i--) {
+      const e = s.events[i];
+      if (e.kind !== 'status' && e.ts > 0) { lastContentTs = e.ts; break; }
+    }
+    const since = Math.max(s.bionicSyncedAt || 0, lastContentTs);
     if (since) env.BIONIC_CATCH_UP_SINCE = String(since);
     const recent = s.events.filter((e) => e.kind === 'user' && typeof e.text === 'string' && e.text.trim()).slice(-3).map((e) => e.text.slice(0, 2000));
     if (recent.length) env.BIONIC_RECENT_USER = JSON.stringify(recent);
@@ -2312,8 +2324,11 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
       s.turns++;
       return;
     }
-    pushEvent(s, userEvent(busy ? { steer: true } : {}));
-    rpcWrite(p, busy ? { type: 'prompt', message, streamingBehavior: 'steer', ...imgs } : { type: 'prompt', message, ...imgs });
+    // A send while the chat runs queues: the driver holds it and sends it when the current turn
+    // finishes (the phone labels it "queued"). Only the interrupt flag (the phone's lightning button)
+    // stops the run; the driver's guard no longer overrides every queued turn into an interrupt.
+    pushEvent(s, userEvent(busy ? { queued: true } : {}));
+    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, ...imgs } : { type: 'prompt', message, ...imgs });
     if (!busy) setState(s, 'running');
     s.turns++;
     return;
