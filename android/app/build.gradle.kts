@@ -23,8 +23,8 @@ android {
         applicationId = "dev.kyleporter.harnessremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 97
-        versionName = "1.6.42"
+        versionCode = 98
+        versionName = "1.6.43"
     }
 
     signingConfigs {
@@ -74,6 +74,9 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
+    // The revert arrow is Icons.AutoMirrored.Filled.Undo, which lives only in the extended set;
+    // minify + shrinkResources strip every icon the app does not reference.
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.core:core-ktx:1.15.0")
