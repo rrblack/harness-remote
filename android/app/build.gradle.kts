@@ -23,8 +23,8 @@ android {
         applicationId = "dev.kyleporter.harnessremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 96
-        versionName = "1.6.41"
+        versionCode = 97
+        versionName = "1.6.42"
     }
 
     signingConfigs {
@@ -56,6 +56,14 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        // AGP's NonNullableMutableLiveDataDetector crashes on ordinary call expressions
+        // (IncompatibleClassChangeError at visitCallExpression; sometimes "Found class
+        // KaCallableMemberCall, but interface was expected") and aborts the whole lint run.
+        // Detector bug, not our code: disable this one check, everything else stays on.
+        disable += "NullSafeMutableLiveData"
     }
 }
 

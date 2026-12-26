@@ -1119,20 +1119,18 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             // The swirl reverts the chat to just before this message and puts its text back in the
-            // composer (like Bionic desktop). It sits beside the bubble; with no text (a photo-only send)
-            // it is the only thing on the row, still right-aligned.
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Filled.Refresh, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
-                }
-                if (item.text.isNotBlank()) SelectionContainer {
-                    Text(
-                        item.text,
-                        Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        color = OffWhite, fontSize = 15.sp,
-                    )
-                }
+            // composer (like Bionic desktop). It sits UNDER the bubble, right-aligned, so the message
+            // never reads as unsent; a photo-only send just gets the swirl alone below the photos.
+            if (item.text.isNotBlank()) SelectionContainer {
+                Text(
+                    item.text,
+                    Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    color = OffWhite, fontSize = 15.sp,
+                )
+            }
+            IconButton(onClick = { onRevert(item) }, modifier = Modifier.padding(top = 2.dp).size(34.dp)) {
+                Icon(Icons.Filled.Refresh, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
