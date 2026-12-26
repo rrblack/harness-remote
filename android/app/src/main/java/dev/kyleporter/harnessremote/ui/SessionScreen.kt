@@ -52,7 +52,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -1122,8 +1126,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // The undo arrow reverts the chat to just before this message and puts its text back in
             // the composer (like Bionic desktop). It sits UNDER the bubble, right-aligned, so the
             // message never reads as unsent; a photo-only send just gets the arrow alone below the
-            // photos. Undo, not Refresh: a refresh symbol reads as "resend because it failed". The
-            // glyph is rotated a quarter turn counter-clockwise so its head points down-left (Kyle).
+            // photos. A hand-drawn hook (RevertArrow): it dips down and points left, and is not a
+            // Refresh symbol, so it cannot read as "resend because it failed".
             if (item.text.isNotBlank()) SelectionContainer {
                 Text(
                     item.text,
@@ -1133,7 +1137,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 )
             }
             IconButton(onClick = { onRevert(item) }, modifier = Modifier.padding(top = 2.dp).size(34.dp)) {
-                Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).rotate(-90f))
+                RevertArrow(Modifier.size(15.dp))
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
@@ -1160,6 +1164,26 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             color = if (item.bad) Red else Gray, fontSize = 11.sp, textAlign = TextAlign.Center,
             fontWeight = FontWeight.Medium,
         )
+    }
+}
+
+// Revert arrow: the shaft dips DOWN and the head points straight LEFT (Kyle's spec). Material's
+// Undo glyph arcs over the top with an up-left head; rotating it turns the head down-left instead.
+// So the hook is drawn by hand: a cubic from the top-right that drops low on the right, then comes
+// back level and ends with a left-pointing chevron.
+@Composable
+private fun RevertArrow(modifier: Modifier = Modifier) {
+    Canvas(modifier.semantics { contentDescription = "Revert to this message" }) {
+        val w = size.width; val h = size.height
+        val sw = 2.dp.toPx()
+        val shaft = Path().apply {
+            moveTo(w * 0.85f, h * 0.2f)
+            cubicTo(w * 0.9f, h * 0.9f, w * 0.5f, h * 0.55f, w * 0.2f, h * 0.55f)
+        }
+        drawPath(shaft, color = Gray, style = Stroke(width = sw, cap = StrokeCap.Round))
+        val tip = Offset(w * 0.2f, h * 0.55f)
+        drawLine(Gray, tip, Offset(w * 0.34f, h * 0.4f), strokeWidth = sw, cap = StrokeCap.Round)
+        drawLine(Gray, tip, Offset(w * 0.34f, h * 0.7f), strokeWidth = sw, cap = StrokeCap.Round)
     }
 }
 
