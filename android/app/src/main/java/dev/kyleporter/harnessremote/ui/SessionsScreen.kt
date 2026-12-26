@@ -458,8 +458,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             title = { Text("Delete ${rows.size} chat${if (rows.size == 1) "" else "s"}?") },
             text = {
                 Text(
-                    "Bridge sessions are stopped and removed from the list; a Bionic chat stays in Bionic on your PC. " +
-                        "Desktop-only chats are deleted in Bionic.",
+                    // Plain per-kind sentences (Kyle, 2026-12-27: the jargon version read as "what the
+                    // fuck does this even mean"): what dies here versus what survives on the PC.
+                    "Cancel leaves everything alone. Delete stops the live session and the card leaves this " +
+                        "list; the chat's copy in Bionic on your PC stays. Desktop-only chats, the ones with " +
+                        "no live session, are deleted in Bionic on your PC.",
                 )
             },
             confirmButton = {
