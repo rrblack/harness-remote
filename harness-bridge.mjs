@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.60';
+const VERSION = '1.5.61';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2732,6 +2732,30 @@ function broadcastEvent(s, ev) {
   for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event', id: s.id, ev });
 }
 
+function broadcastEventRemoved(s, seq) {
+  for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event_removed', id: s.id, seq });
+}
+
+// Queue-file edit for when the chat has no driver process: bionic-pending.json is keyed by the
+// driver's control file name (control-<bridge session id>.json), same key the driver writes.
+function pendingFileEdit(s, text) {
+  const key = `control-${s.id}.json`;
+  try {
+    const f = path.join(dataDir, 'bionic-pending.json');
+    const m = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const v = m[key];
+    if (!v || !Array.isArray(v.items)) return false;
+    const n = (t) => String(t || '').trim().replace(/\s+/g, ' ');
+    let i = -1;
+    for (let k = v.items.length - 1; k >= 0; k--) if (n(v.items[k].message) === n(text)) { i = k; break; }
+    if (i < 0) return false;
+    v.items.splice(i, 1);
+    if (v.items.length) m[key] = v; else delete m[key];
+    fs.writeFileSync(f, JSON.stringify(m, null, 2));
+    return true;
+  } catch { return false; }
+}
+
 function broadcastActivity(s) {
   const a = s.activity;
   for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'activity', id: s.id, activity: a || null });
@@ -2948,6 +2972,30 @@ async function handle(c, raw) {
         if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
         for (const x of onChat) deleteSession(x);
         return reply({ t: 'ok', removed: onChat.map((x) => x.id), purged });
+      }
+      // Queue controls under a queued message on the phone: take it back into the editor, or send
+      // it now. The driver owns the queue while attached; without a driver process the persisted
+      // queue file is edited directly (remove only; force needs a driver to actually send).
+      case 'bionic-queue-remove':
+      case 'bionic-queue-force': {
+        const force = msg.t === 'bionic-queue-force';
+        const s = sessions.get(String(msg.id || ''));
+        if (!s) throw new Error('No such session');
+        const seq = Number(msg.seq || 0);
+        const idx = s.events.findIndex((e) => e.kind === 'user' && e.queued && e.seq === seq);
+        if (idx < 0) throw new Error('That queued message is no longer in this chat');
+        const old = s.events[idx];
+        const text = String(old.text || '');
+        const p = procs.get(s.id);
+        if (force && !p) throw new Error('This chat has no driver attached right now; open it and force again');
+        if (p) rpcWrite(p, { type: 'queue-op', op: force ? 'force' : 'remove', text });
+        else pendingFileEdit(s, text);
+        s.events.splice(idx, 1);
+        broadcastEventRemoved(s, seq);
+        if (force) pushEvent(s, { kind: 'user', text, ts: Date.now(), interrupt: true, queued: false, steer: false, thumbs: old.thumbs || [], files: old.files || [], fileSizes: old.fileSizes || [], photos: old.photos || [] });
+        scheduleSave();
+        markTranscript(s);
+        return reply({ t: 'ok' });
       }
       case 'bionic-fork-chat': {
         const t = bionicTarget(msg, need);

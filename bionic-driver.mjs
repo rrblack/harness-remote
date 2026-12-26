@@ -1508,6 +1508,26 @@ function loadPending() {
 }
 loadPending();
 
+// Phone queue controls (bridge RPC bionic-queue-remove / bionic-queue-force): take a queued
+// message back into the editor, or send it now instead of waiting for the settle. Matched by
+// normalized text because the bridge only knows the transcript seq of the queued user event.
+function onQueueOp(msg) {
+  const op = String(msg.op || '');
+  const want = norm(String(msg.text || ''));
+  let i = -1;
+  for (let k = pendingTurns.length - 1; k >= 0; k--) if (norm(pendingTurns[k].message || '') === want) { i = k; break; }
+  if (i < 0) { out({ type: 'response', success: false, command: 'queue-op', error: 'that message is not in the queue' }); return; }
+  const item = pendingTurns.splice(i, 1)[0];
+  savePending();
+  if (op === 'force') {
+    // Same road as a steering send with photos: stop the running turn, then deliver as its own.
+    const payload = { message: item.message, ...(item.images ? { images: item.images } : {}) };
+    if (run.active) { afterSettle = payload; abortRun(); } else queue(() => sendPrompt(payload));
+  }
+  debug(`queue-op ${op}: ${String(item.message).slice(0, 60)}`);
+  out({ type: 'response', success: true, command: 'queue-op' });
+}
+
 // The transcript's last user messages (from the bridge): a catch-up must not show them a second time.
 // They may be cut short (the bridge sends the start of long ones), and Bionic may have got extra lines (attached files): match the start.
 const knownUser = (() => { try { const a = JSON.parse(process.env.BIONIC_RECENT_USER || '[]'); return Array.isArray(a) ? a.map((t) => norm(t)).filter(Boolean) : []; } catch { return []; } })();
@@ -3722,6 +3742,7 @@ function onLine(line) {
       return;
     case 'extension_ui_response': queue(() => onAnswer(msg)); return;
     case 'revert-message': queue(() => revertToMessage(msg)); return;
+    case 'queue-op': queue(() => onQueueOp(msg)); return;
     case 'set_thinking_level': return; // Bionic keeps its own reasoning setting (phase 2)
     default: out({ type: 'response', success: false, command: String(msg.type), error: `Bionic mode does not support "${msg.type}"` });
   }

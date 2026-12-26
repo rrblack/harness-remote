@@ -229,6 +229,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 val flow = eventFlows[id] ?: return
                 flow.value = flow.value.filter { it.seq < fromSeq }
             }
+            "event_removed" -> {
+                // The bridge dropped one queued user event (taken back into the editor, or force-sent):
+                // filter the local list so the row disappears without a resubscribe.
+                val id = o.str("id")
+                val seq = o.optLong("seq")
+                val flow = eventFlows[id] ?: return
+                flow.value = flow.value.filter { it.seq != seq }
+            }
         }
         if (o.has("rid") && !o.isNull("rid")) pending.remove(o.optInt("rid"))?.complete(o)
     }
@@ -321,6 +329,16 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     suspend fun bionicNewProject(name: String, folder: String): JSONObject =
         request("bionic-new-project", timeoutMs = 45_000) { put("name", name); put("folder", folder) }
+
+    /** Takes a queued message back out of the driver's queue; the caller puts its text in the editor. */
+    suspend fun bionicQueueRemove(id: String, seq: Long) {
+        request("bionic-queue-remove") { put("id", id); put("seq", seq) }
+    }
+
+    /** Sends a queued message now: the driver interrupts the running turn and delivers it as its own. */
+    suspend fun bionicQueueForce(id: String, seq: Long) {
+        request("bionic-queue-force") { put("id", id); put("seq", seq) }
+    }
 
     private fun adopt(r: JSONObject): SessionSummary {
         val s = parseSession(r.getJSONObject("session"))

@@ -99,6 +99,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Edit
@@ -784,6 +785,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onRevert = { user -> revertUserMessage(user) },
                         onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
                         onForkReply = { forkTarget = it },
+                        onQueueEdit = { u ->
+                            input = u.text
+                            act { client.bionicQueueRemove(id, u.seq) }
+                        },
+                        onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1214,7 +1220,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1248,6 +1254,16 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).scale(1f, -1f))
+                }
+                // A queued message (sent while the chat ran, waiting for the settle) gets two more
+                // controls: take it back into the editor, or force it now instead of waiting.
+                if (item.queued) {
+                    IconButton(onClick = { onQueueEdit(item) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Filled.Edit, "Take back into the editor", tint = Gray, modifier = Modifier.size(15.dp))
+                    }
+                    IconButton(onClick = { onQueueForce(item) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Filled.Bolt, "Send this now, interrupting the turn", tint = Amber, modifier = Modifier.size(15.dp))
+                    }
                 }
                 val stamp = fmtTs(item.ts)
                 if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp)
