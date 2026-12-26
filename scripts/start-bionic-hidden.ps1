@@ -1,5 +1,5 @@
 # start-bionic-hidden.ps1
-# Startup helper: start Bionic with the Harness Remote debug port (9222) with NO visible window.
+# Startup helper: start Bionic with the Harness Remote debug port (9223) with NO visible window.
 # - Launch goes through launch-bionic-hidden.vbs (initial window state SW_HIDE).
 # - Safety guard: for 45 s after start, any main window that becomes visible is HIDDEN
 #   (removed from the taskbar, not left minimized) unless the user is actively using it
@@ -51,7 +51,7 @@ if ($existing) {
   Log 'already running; nothing to start'
 } else {
   Start-Process -FilePath $wscript -ArgumentList ('"{0}"' -f $launcher)
-  Log 'started hidden via launch-bionic-hidden.vbs (port 9222)'
+  Log 'started hidden via launch-bionic-hidden.vbs (port 9223)'
 }
 
 # Bionic guard (bionic-driver.mjs --guard): chats used in the Bionic window get the same command policy as
@@ -76,7 +76,7 @@ if (Test-Path $watch) {
 }
 
 # Renderer warmer: Bionic boots with a hidden window and never paints its first frame, so the first
-# open is slow. This forces the first paint via CDP (port 9222) while hidden and keeps it warm,
+# open is slow. This forces the first paint via CDP (port 9223) while hidden and keeps it warm,
 # so every open is instant. Single-instance; safe to start again.
 $warm = Join-Path $root 'bionic-warm.mjs'
 if ($node -and (Test-Path $warm)) {

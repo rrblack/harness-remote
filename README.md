@@ -151,10 +151,10 @@ Every chat is also saved as Markdown in `~/.harness-remote/transcripts`. Set `"t
 
 The `bionic` harness drives the [LM Studio Bionic](https://lmstudio.ai/docs/bionic) desktop app from the phone. A Harness Remote session creates a real Bionic chat (visible in the desktop sidebar), and from the phone you can send messages, watch thinking/replies/tool calls stream in, answer Bionic's questions, and stop or ⚡ interrupt runs.
 
-**Bionic must be running with its debug port open.** Bionic has no API or CLI, so the driver connects to the Bionic window through Electron's debug port on `127.0.0.1:9222`.
+**Bionic must be running with its debug port open.** Bionic has no API or CLI, so the driver connects to the Bionic window through Electron's debug port on `127.0.0.1` (default 9222).
 
 1. Quit Bionic completely (including the tray icon).
-2. Start it with `--remote-debugging-port=9222`, or add that flag to the shortcut's Target. `"bionic": { "path": ..., "port": 9222 }` in the config (or `BIONIC_PATH` / `BIONIC_CDP_PORT`) if it lives elsewhere.
+2. Start it with `--remote-debugging-port=<port>`, or add that flag to the shortcut's Target. The port is `"bionic": { "path": ..., "port": 9223 }` in `~/.harness-remote/config.json` (or `BIONIC_PATH` / `BIONIC_CDP_PORT`); the bridge, drivers, warmer and injector all read it, and the launch scripts pass it to Bionic. The fleet default is **9223** since 2026-12-26: a dead Bionic process kept 9222 bound (zombie socket, EADDRINUSE), so nothing hardcodes the port anymore.
 
 The home screen then gives you two tabs:
 
@@ -267,4 +267,4 @@ Event kinds: `user`, `out`, `err`, `status`, `exit`, and for RPC harnesses `thin
 | Phone can't connect | Same Wi-Fi or Tailscale; allow Node through Windows Defender Firewall (Private). |
 | "Pairing code expired" | Restart the bridge for a new code. |
 | LM Studio / Ollama lists empty | Start the server, or fix `lmstudio`/`ollama` in the config. |
-| Bionic session says start it with the debug port | Quit Bionic fully, relaunch with `--remote-debugging-port=9222`. |
+| Bionic session says start it with the debug port | Quit Bionic fully, relaunch with `--remote-debugging-port=9223` (or the port in `bionic.port` in the config). |

@@ -1,7 +1,7 @@
 # install-hidden-startup.ps1
 # Points the two Startup entries (Harness Bridge, Bionic) at the hidden launchers, so neither
 # pops up at sign-in. Backs up the old shortcuts first. Manual Desktop/Start-menu shortcuts are
-# not touched (they stay visible). Then checks Bionic still serves 9222 while minimized.
+# not touched (they stay visible). Then checks Bionic still serves 9223 while minimized.
 $ErrorActionPreference = 'Stop'
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $startup = [Environment]::GetFolderPath('Startup')
@@ -32,7 +32,7 @@ foreach ($l in (Get-ChildItem $startup -Filter *.lnk)) {
 
 # 3. Rewrite the two entries.
 foreach ($pair in @(@('Harness Bridge.lnk', 'start-bridge-hidden.ps1', 'Harness Bridge (hidden, logs to ~\.harness-remote\bridge.log)'),
-                    @('Bionic (harness port).lnk', 'start-bionic-hidden.ps1', 'Bionic minimized with the Harness Remote debug port 9222'))) {
+                    @('Bionic (harness port).lnk', 'start-bionic-hidden.ps1', 'Bionic minimized with the Harness Remote debug port 9223'))) {
   $s = $wsh.CreateShortcut((Join-Path $startup $pair[0]))
   $s.TargetPath = $wscript
   $s.Arguments = ('"{0}" "{1}"' -f $vbs, (Join-Path $dir $pair[1]))
@@ -42,7 +42,7 @@ foreach ($pair in @(@('Harness Bridge.lnk', 'start-bridge-hidden.ps1', 'Harness 
   Write-Output ("set: {0} -> wscript {1}" -f $pair[0], $s.Arguments)
 }
 
-# 4. Bionic's own "start at login" (registry Run key) would launch it visible and WITHOUT port 9222.
+# 4. Bionic's own "start at login" (registry Run key) would launch it visible and WITHOUT port 9223.
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $props = Get-ItemProperty -Path $run -ErrorAction SilentlyContinue
 if ($props) {
@@ -58,7 +58,7 @@ if ($props) {
 $hklm = Get-ItemProperty -Path 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
 if ($hklm) { foreach ($p in $hklm.PSObject.Properties) { if ([string]$p.Value -match 'Bionic\.exe') { Write-Output ("NOTE: machine-wide Run entry also starts Bionic: {0} (needs admin to remove)" -f $p.Name) } } }
 
-# 5. Live check on the running Bionic: minimize, confirm it is alive and 9222 still answers, restore.
+# 5. Live check on the running Bionic: minimize, confirm it is alive and 9223 still answers, restore.
 $code = 'using System; using System.Runtime.InteropServices; public class HrWin2 { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c); }'
 Add-Type -TypeDefinition $code
 $b = Get-Process Bionic -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
@@ -67,9 +67,9 @@ if ($b) {
   Start-Sleep -Seconds 3
   $alive = [bool](Get-Process -Id $b.Id -ErrorAction SilentlyContinue)
   $cdp = $false
-  try { $null = Invoke-RestMethod -Uri 'http://127.0.0.1:9222/json/version' -TimeoutSec 5; $cdp = $true } catch {}
+  try { $null = Invoke-RestMethod -Uri 'http://127.0.0.1:9223/json/version' -TimeoutSec 5; $cdp = $true } catch {}
   [HrWin2]::ShowWindow($b.MainWindowHandle, 9) | Out-Null   # SW_RESTORE
-  Write-Output ("minimize test: Bionic alive={0}, port 9222 answering={1} (window restored)" -f $alive, $cdp)
+  Write-Output ("minimize test: Bionic alive={0}, port 9223 answering={1} (window restored)" -f $alive, $cdp)
 } else {
   Write-Output 'minimize test skipped: Bionic is not running with a window'
 }

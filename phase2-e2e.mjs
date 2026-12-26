@@ -69,7 +69,7 @@ async function cleanup() {
   }
 }
 async function bionicUp() {
-  try { const r = await fetch('http://127.0.0.1:9222/json/version', { signal: AbortSignal.timeout(3000) }); return r.ok; } catch { return false; }
+  try { const r = await fetch('http://127.0.0.1:9223/json/version', { signal: AbortSignal.timeout(3000) }); return r.ok; } catch { return false; }
 }
 
 // ---------------------------------------------------------------- bridge + WebSocket

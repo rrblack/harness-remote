@@ -465,7 +465,7 @@ class BionicShow
           UseShellExecute = false,
           WindowStyle = ProcessWindowStyle.Hidden
         });
-        Log("Bionic was not running -> started hidden via VBS (port 9222)");
+        Log("Bionic was not running -> started hidden via VBS (port 9223)");
       }
 
       // 3) Wait patiently for the window; show it the moment it appears.

@@ -3,7 +3,7 @@
 // Why: Bionic starts with a hidden window (SW_HIDE) at boot and never paints its
 // first frame. The first time the user opens the window, the full first paint
 // happens live, which takes several seconds. Fix: force the first paint via CDP
-// (port 9222) shortly after boot, while the window is still hidden, and re-warm
+// (the debug port) shortly after boot, while the window is still hidden, and re-warm
 // periodically so a long-hidden window never goes cold.
 //
 // Display sleep fix (2026-10-25): Page.captureScreenshot on a hidden window makes
@@ -32,7 +32,15 @@ import path from 'path';
 import net from 'net';
 import { spawn } from 'child_process';
 
-const PORT = 9222;
+// Debug port: env > bionic.port in ~/.harness-remote/config.json > 9222 (same resolution as the driver).
+function configBionicPort() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.harness-remote', 'config.json'), 'utf8'));
+    const p = c && c.bionic && c.bionic.port;
+    return p ? Number(p) : null;
+  } catch { return null; }
+}
+const PORT = Number(process.env.BIONIC_CDP_PORT) || configBionicPort() || 9222;
 const REWARM_MS = 120 * 1000;      // keep-alive interval after first warm
 const RETRY_MS = 2000;             // retry interval until Bionic/CDP is up
 const MIN_CONTENT_BYTES = 30000;   // below this, the page hasn't painted real content
