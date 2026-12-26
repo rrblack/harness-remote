@@ -38,7 +38,7 @@ import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
 import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.parseBionicList
-import dev.kyleporter.harnessremote.net.saneModelNames
+import dev.kyleporter.harnessremote.net.offeredModels
 import kotlinx.coroutines.launch
 import dev.kyleporter.harnessremote.net.EFFORT_LEVELS
 import dev.kyleporter.harnessremote.net.ModelCatalog
@@ -162,7 +162,7 @@ fun SessionSettingsDialog(
                     // The chat's own model, changed IN PLACE via Bionic setSessionModel - same pattern as the
                     // effort chips and the cloud harness MODEL section: the conversation carries over.
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    val knownBionic = bionicCatalog?.let { saneModelNames(it.sessionsByProject.values.flatten().map { chat -> chat.model }, it.externalModels) }
+                    val knownBionic = bionicCatalog?.offeredModels()
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         (knownBionic ?: emptyList()).forEach { m ->
                             FilterChip(

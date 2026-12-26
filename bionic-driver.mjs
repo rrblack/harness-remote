@@ -118,13 +118,13 @@ function lmStudioBase() {
   } catch {}
   return 'http://127.0.0.1:1234';
 }
-let lmsIdsCache = null; // { at, ids: Set | null }: 30 s cache so a burst of lists costs one fetch
-async function lmsModelIds() {
+let lmsIdsCache = null; // { at, ids: string[] | null }: chat model ids LM Studio serves, 30 s cache
+async function lmsChatModelIds() {
   if (lmsIdsCache && Date.now() - lmsIdsCache.at < 30000) return lmsIdsCache.ids;
   let ids = null;
   try {
     const r = await fetch(`${lmStudioBase()}/api/v0/models`, { signal: AbortSignal.timeout(3000) });
-    if (r.ok) ids = new Set(((await r.json()).data || []).map((m) => String(m.id)));
+    if (r.ok) ids = ((await r.json()).data || []).filter((m) => !m.type || m.type === 'llm' || m.type === 'vlm').map((m) => String(m.id));
   } catch {}
   lmsIdsCache = { at: Date.now(), ids };
   return ids;
@@ -3875,8 +3875,10 @@ async function oneShotWork() {
         sessionsByProject[p.projectIdentifier] = []; // e.g. a project whose folder is gone: list it, empty
       }
     }));
-    // Drop model bindings to models LM Studio no longer serves so they stop offering as chips.
-    const lmsIds = await lmsModelIds();
+    // Drop model bindings to models LM Studio no longer serves so they stop offering as chips,
+    // and ship the live local model ids so the phone can offer them for new chats too.
+    const lmsChat = await lmsChatModelIds();
+    const lmsIds = lmsChat ? new Set(lmsChat) : null;
     const extNames = new Set(externalApiModelNames());
     for (const arr of Object.values(sessionsByProject)) {
       for (const s of arr) {
@@ -3904,6 +3906,7 @@ async function oneShotWork() {
       effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
       modelReasoning: externalApiModelReasoning(), // per-model tiers (name -> levels) from Bionic's settings file
       externalModels: externalApiModelNames(), // enabled entries of Bionic's external API model settings (e.g. Basalt)
+      localModels: lmsChat || [], // ids LM Studio's server serves right now (llm/vlm), for new-chat chips
     };
   }
   if (MODE === 'probe-chat') {
