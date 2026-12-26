@@ -495,8 +495,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     suspend fun rename(id: String, title: String) { request("rename") { put("id", id); put("title", title) } }
 
-    suspend fun delete(id: String, dropBionic: Boolean = false) {
-        request("delete") { put("id", id); if (dropBionic) put("dropBionic", true) }
+    suspend fun delete(id: String, dropBionic: Boolean = false, force: Boolean = false) {
+        request("delete") { put("id", id); if (dropBionic) put("dropBionic", true); if (force) put("force", true) }
         subscribed.remove(id)
         eventFlows.remove(id)
         synced.remove(id)
@@ -543,9 +543,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         }
     }
 
-    /** Deletes the chat in Bionic; the bridge also closes any bridge session that was open on it. */
-    suspend fun bionicDeleteChat(project: String, session: String) {
-        val r = request("bionic-delete-chat", timeoutMs = 45_000) { put("project", project); put("session", session) }
+    /**
+     * Deletes the chat in Bionic; the bridge also closes any bridge session that was open on it.
+     * force = true is the phone's explicit Delete chat: the bridge purges the chat even when it still
+     * has entries. Without it the bridge keeps a chat that carries content (the 2026-12-26 wipe came
+     * from a dispose-time delete of a chat whose replay had not landed yet).
+     */
+    suspend fun bionicDeleteChat(project: String, session: String, force: Boolean = false) {
+        val r = request("bionic-delete-chat", timeoutMs = 45_000) { put("project", project); put("session", session); if (force) put("force", true) }
         val removed = r.optJSONArray("removed") ?: return
         for (i in 0 until removed.length()) {
             val id = removed.optString(i)

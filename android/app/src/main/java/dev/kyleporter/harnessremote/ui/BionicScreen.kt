@@ -300,7 +300,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         key(chat.id) {
             DeleteChatDialog(
                 chat = chat,
-                onDelete = { client.bionicDeleteChat(p.id, chat.id) },
+                onDelete = { client.bionicDeleteChat(p.id, chat.id, force = true) },
                 onDone = { deleteChat = null; say("Deleted"); refresh() },
                 onDismiss = { deleteChat = null },
             )
