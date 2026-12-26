@@ -322,7 +322,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
 
 /** Confirm, then delete the chat in Bionic. A failure shows Bionic's error as it came back. */
 @Composable
-private fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onDone: () -> Unit, onDismiss: () -> Unit) {
+fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onDone: () -> Unit, onDismiss: () -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
