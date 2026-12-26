@@ -205,9 +205,11 @@ fun cleanTerminal(raw: String): String {
     }
 }
 
-// Message timestamps under each message: "14:32" for today, full "Dec 26, 2026 · 14:32" for other days.
-private val tsToday = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-private val tsOther = java.text.SimpleDateFormat("MMM d, yyyy · HH:mm", java.util.Locale.getDefault())
+// Message timestamps under each message: "14:32" for today, full "2026年12月26日 14:32" for other days.
+// Japanese order, year first, and the 年月日 literals are part of the pattern: the device locale must
+// not turn the month into a bare "12月" with the year trailing (Kyle, 12/26).
+private val tsToday = java.text.SimpleDateFormat("HH:mm", java.util.Locale.JAPAN)
+private val tsOther = java.text.SimpleDateFormat("yyyy年M月d日 HH:mm", java.util.Locale.JAPAN)
 private fun fmtTs(ts: Long): String {
     if (ts <= 0) return ""
     val now = java.util.Calendar.getInstance()
