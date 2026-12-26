@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.59';
+const VERSION = '1.5.60';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1988,6 +1988,20 @@ function bionicOneShot(args, timeoutMs = 30000) {
   });
 }
 
+// Does this Bionic chat still carry content? One --entries page answers it: any visible message on the
+// newest page, or hasMoreBefore, means a real conversation. null = unknown (driver or Bionic did not answer).
+// The delete guards below consult this, so a chat with content is never purged just because the phone's
+// snapshot looked empty: that stale-empty dispose read is what wiped the "Harness Remote App Image Display
+// Update" chat (f6fee2e8) on 2026-12-26 while its replay was still in flight.
+async function bionicChatHasContent(project, sessionId) {
+  try {
+    const r = await bionicOneShot(['--entries', project, sessionId, '1'], 45000);
+    if (!r.ok) return null;
+    const n = Array.isArray(r.entries) ? r.entries.length : 0;
+    return n > 0 || !!r.hasMoreBefore;
+  } catch { return null; }
+}
+
 // A bridge session whose process is the driver attached to (or creating) a Bionic chat.
 function createBionicSession(c, msg, mode) {
   const h = bionicHarness();
@@ -2910,10 +2924,22 @@ async function handle(c, raw) {
       }
       case 'bionic-delete-chat': {
         const t = bionicTarget(msg, need);
-        const r = await bionicOneShot(['--delete-session', t.project, t.sessionId]);
-        if (!r.ok) throw new Error(r.error);
-        // The chat is gone in Bionic; close and remove every bridge session that was attached to it,
-        // otherwise its driver would watch a dead chat (or recreate an empty one on restart).
+        // Guard: without the force flag (the phone's Delete chat sets it), a chat that still has entries
+        // is kept in Bionic; an unknown count (driver/Bionic unreachable) keeps it too. Its bridge
+        // sessions close either way, so no driver keeps watching a chat the phone left.
+        const forced = msg.force === true;
+        let purged = forced;
+        if (!forced) {
+          const has = await bionicChatHasContent(t.project, t.sessionId);
+          purged = has === false;
+          if (!purged) console.log(`bionic-delete-chat: kept Bionic chat ${t.sessionId} (entries: ${has === null ? 'unknown' : 'yes'}, no force)`);
+        }
+        if (purged) {
+          const r = await bionicOneShot(['--delete-session', t.project, t.sessionId]);
+          if (!r.ok) throw new Error(r.error);
+        }
+        // The chat is gone in Bionic, or kept while its bridge sessions close; remove every bridge session
+        // attached to it, otherwise its driver would watch a dead chat (or recreate an empty one on restart).
         const onChat = [...sessions.values()].filter((x) => {
           if (x.harness !== 'bionic') return false;
           const b = resolveBionicSession(x);
@@ -2921,7 +2947,7 @@ async function handle(c, raw) {
         });
         if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
         for (const x of onChat) deleteSession(x);
-        return reply({ t: 'ok', removed: onChat.map((x) => x.id) });
+        return reply({ t: 'ok', removed: onChat.map((x) => x.id), purged });
       }
       case 'bionic-fork-chat': {
         const t = bionicTarget(msg, need);
@@ -3097,8 +3123,16 @@ async function handle(c, raw) {
         if (msg.dropBionic && s.harness === 'bionic') {
           const b = resolveBionicSession(s);
           if (b && b.sessionId) {
-            try { await bionicOneShot(['--delete-session', b.project, b.sessionId]); }
-            catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
+            // Guard: only a forced delete (the phone's Delete chat) purges a chat that still has entries.
+            // The dispose cleanup (dropBionic, no force) closes the bridge session but leaves a chat with
+            // content alive in Bionic, even when the phone's snapshot looked empty. Unknown counts keep too.
+            const keep = msg.force !== true && (await bionicChatHasContent(b.project, b.sessionId)) !== false;
+            if (!keep) {
+              try { await bionicOneShot(['--delete-session', b.project, b.sessionId]); }
+              catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
+            } else {
+              console.log(`delete: kept Bionic chat ${b.sessionId} (has entries, no force) while closing bridge session ${s.id}`);
+            }
           }
         }
         deleteSession(s);
