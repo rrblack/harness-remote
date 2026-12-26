@@ -1001,9 +1001,9 @@ function liftAttachedImages(text, emit) {
 function replayEntries(entries) {
   const names = new Map();
   let ci = 0, last = null;
-  const text = (kind, t) => {
+  const text = (kind, t, eTs) => {
     if (!t) return;
-    delta(kind, last === kind ? `\n\n${t}` : t); // separate consecutive messages of the same kind
+    delta(kind, last === kind ? `\n\n${t}` : t, eTs); // separate consecutive messages of the same kind
     last = kind;
   };
   for (const e of entries) {
@@ -1012,18 +1012,18 @@ function replayEntries(entries) {
     const m = e.message;
     if (m.role === 'user') {
       const t = userText(m);
-      if (t) { out({ type: 'user_message', text: t, entryId: e.id }); last = null; }
+      if (t) { out({ type: 'user_message', text: t, entryId: e.id, ts: ts(e) }); last = null; }
     } else if (m.role === 'assistant') {
       for (const p of m.parts || []) {
         if (!p) continue;
-        if (p.type === 'text') text('text_delta', p.text);
-        else if (p.type === 'reasoning') text('thinking_delta', p.text || (Array.isArray(p.summary) ? p.summary.map((x) => (typeof x === 'string' ? x : x && x.text) || '').join('\n') : ''));
+        if (p.type === 'text') text('text_delta', p.text, ts(e));
+        else if (p.type === 'reasoning') text('thinking_delta', p.text || (Array.isArray(p.summary) ? p.summary.map((x) => (typeof x === 'string' ? x : x && x.text) || '').join('\n') : ''), ts(e));
         else if (isToolCall(p)) {
           const id = toolIdOf(p) || `hist-${e.id}-${ci}`;
           const name = p.name || p.toolName || 'tool';
           names.set(id, name);
-          out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id, contentIndex: ci++, toolName: name } });
-          out({ type: 'tool_execution_start', toolCallId: id, toolName: name, args: toolArgsOf(p) });
+          out({ type: 'message_update', assistantMessageEvent: { type: 'toolcall_start', id, contentIndex: ci++, toolName: name }, ts: ts(e) });
+          out({ type: 'tool_execution_start', toolCallId: id, toolName: name, args: toolArgsOf(p), ts: ts(e) });
           last = null;
         }
       }
@@ -1033,9 +1033,9 @@ function replayEntries(entries) {
         const id = toolIdOf(p);
         const rt = toolResultOf(p);
         out({ type: 'tool_execution_end', toolCallId: id, toolName: names.get(id) || p.name || p.toolName || 'tool',
-          isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: rt }] } });
+          isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: rt }] }, ts: ts(e) });
         last = null;
-        liftAttachedImages(rt, (md) => text('text_delta', md));
+        liftAttachedImages(rt, (md) => text('text_delta', md, ts(e)));
       }
     }
   }
@@ -1119,7 +1119,9 @@ function settle(aborted) {
   if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
 }
 
-const delta = (type, text) => { if (text && run.active) { run.streamed = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text } }); } };
+// [t] is the Bionic entry's createdTimestamp, carried so replayed history stamps messages with when
+// they were really sent; live streaming leaves it off and the bridge stamps its own clock.
+const delta = (type, text, t) => { if (text && run.active) { run.streamed = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text }, ...(t ? { ts: t } : {}) }); } };
 
 function startTool(uid, name, args) {
   if (!run.active) return;

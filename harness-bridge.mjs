@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.55';
+const VERSION = '1.5.56';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1153,7 +1153,7 @@ const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', '
 
 // Turns pi's RPC event stream into transcript events.
 function piRecordHandler(s, p) {
-  p.stream = { kind: null, text: '' };
+  p.stream = { kind: null, text: '', ts: 0 };
   p.asks = new Map();
   p.progress = new Map();
   // Live tool output (cumulative, stdout and stderr) goes to viewers only; the final result is stored.
@@ -1165,14 +1165,17 @@ function piRecordHandler(s, p) {
   const streamFlush = () => {
     clearTimeout(p.streamTimer);
     p.streamTimer = null;
-    if (p.stream.text) pushEvent(s, { kind: p.stream.kind, text: p.stream.text });
-    p.stream = { kind: null, text: '' };
+    if (p.stream.text) pushEvent(s, { kind: p.stream.kind, text: p.stream.text, ...(p.stream.ts ? { ts: p.stream.ts } : {}) });
+    p.stream = { kind: null, text: '', ts: 0 };
   };
-  const streamAppend = (kind, delta) => {
+  const streamAppend = (kind, delta, ts) => {
     if (!delta) return;
     if (p.stream.kind !== kind) streamFlush();
     p.stream.kind = kind;
     p.stream.text += delta;
+    // Last delta wins: one replayed block can merge several Bionic entries, and its stamp should be
+    // the newest one's time (that is also the point a restarted driver resumes catch-up from).
+    if (Number.isFinite(ts) && ts > 0) p.stream.ts = ts;
     if (!p.streamTimer) p.streamTimer = setTimeout(streamFlush, FLUSH_MS);
   };
   p.streamFlush = streamFlush;
@@ -1215,7 +1218,7 @@ function piRecordHandler(s, p) {
           (s.attachments ??= {})[o.id] = { fileName: String(o.fileName || ''), fileSha256Base64: o.fileSha256Base64, fileSizeBytes: Number(o.fileSizeBytes) || 0 };
         }
         return;
-      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}) }); return;
+      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
       case 'user_entry': {
         // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
         // and the driver suppresses its echo. Pin the Bionic entry id onto the newest user event that has
@@ -1260,16 +1263,16 @@ function piRecordHandler(s, p) {
         if (e.type === 'text_delta') {
           setActivity('writing', 'Writing');
           addChars((e.delta || '').length);
-          streamAppend('text', e.delta);
+          streamAppend('text', e.delta, o.ts);
         } else if (e.type === 'thinking_delta') {
           setActivity('thinking', 'Thinking');
           addChars((e.delta || '').length);
-          streamAppend('think', e.delta);
+          streamAppend('think', e.delta, o.ts);
         } else if (e.type === 'toolcall_start') {
           streamFlush();
           calls.set(e.contentIndex, { id: e.id, name: e.toolName, args: '' });
           setActivity('calling', `Preparing ${e.toolName}`);
-          pushEvent(s, { kind: 'tool', toolId: e.id, tool: e.toolName, text: '', preparing: true });
+          pushEvent(s, { kind: 'tool', toolId: e.id, tool: e.toolName, text: '', preparing: true, ts: o.ts });
         } else if (e.type === 'toolcall_delta') {
           const call = calls.get(e.contentIndex);
           if (!call || !e.delta) return;
@@ -1291,7 +1294,7 @@ function piRecordHandler(s, p) {
       case 'tool_execution_start':
         if (!o.parentToolCallId) { p.lastTool = o.toolName; p.openTool = { id: o.toolCallId, name: o.toolName }; setActivity('running', `Running ${o.toolName}`); }
         streamFlush();
-        pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined });
+        pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined, ts: o.ts });
         // The arguments preview streamed while the call was written is not output: clear it, so the card
         // says "Running… no output yet" until real output (tool_execution_update) arrives.
         p.progress.delete(o.toolCallId);
@@ -1308,7 +1311,7 @@ function piRecordHandler(s, p) {
         if (p.openTool && p.openTool.id === o.toolCallId) p.openTool = null;
         p.progress.delete(o.toolCallId);
         streamFlush();
-        pushEvent(s, { kind: 'toolres', toolId: o.toolCallId, tool: o.toolName, isError: !!o.isError, durationMs: o.durationMs || 0, text: toolResultText(o.result) });
+        pushEvent(s, { kind: 'toolres', toolId: o.toolCallId, tool: o.toolName, isError: !!o.isError, durationMs: o.durationMs || 0, text: toolResultText(o.result), ts: o.ts });
         return;
       case 'auto_retry_start':
         setActivity('retry', `Retrying (${o.attempt}/${o.maxAttempts})`);
@@ -1483,7 +1486,9 @@ function stripAnsi(s) {
 
 function pushEvent(s, ev) {
   ev.seq = ++s.seq;
-  ev.ts = Date.now();
+  // A driver event carrying the Bionic entry's own createdTimestamp keeps it: replayed history must
+  // stamp messages with when they were really sent, not when the phone opened the chat.
+  ev.ts = Number.isFinite(ev.ts) && ev.ts > 0 ? ev.ts : Date.now();
   s.events.push(ev);
   if (s.events.length > MAX_EVENTS) s.events.splice(0, s.events.length - MAX_EVENTS);
   s.updatedAt = ev.ts;
