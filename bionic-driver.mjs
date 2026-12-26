@@ -774,6 +774,10 @@ async function doAttach() {
     if (MODE === 'attach' && !bionic.replayed) await replayHistory();
     else if (MODE === 'create-in' && !bionic.sessionId) await openSession();
     if (bionic.sessionId) {
+      // A create-in driver only learned its session id in openSession() above, so the top-level
+      // loadPending() saw none: load the messages Kyle queued for this chat now, or a driver restart
+      // would orphan them in the pending file forever (the attach-mode drain below then finds none).
+      loadPending();
       // First attach of a driver that continues a chat the transcript already has (a restart): start from
       // where the transcript ends. Later attaches (Bionic reconnected) start from the last entry we had.
       if (!startupSinceUsed) {
@@ -797,7 +801,7 @@ async function doAttach() {
     startNameWatch();
     // A driver restarted with messages Kyle queued for this chat (normal sends while it was busy):
     // the chat is idle now, so they go in right away instead of waiting for a settle that never came.
-    if (bionic.sessionId && !run.active && pendingTurns.length) { const next = pendingTurns.shift(); savePending(); queue(() => sendPrompt(next)); }
+    if (bionic.sessionId && !run.active && pendingTurns.length) { const next = pendingTurns.shift(); savePending(); deliverPending(next); }
     return true;
   } catch (e) {
     const msg = e.message || String(e);
@@ -1159,7 +1163,7 @@ function settle(aborted) {
   saveSeen();
   // Queued messages (normal sends while the chat ran) go in one at a time, after the interrupt's
   // afterSettle: each drains as its own turn, and its settle drains the next.
-  if (pendingTurns.length) { const next = pendingTurns.shift(); savePending(); queue(() => sendPrompt(next)); }
+  if (pendingTurns.length) { const next = pendingTurns.shift(); savePending(); deliverPending(next); }
   // Refresh the catch-up point from Bionic itself before saving: a streaming message's entryAppended
   // can carry the stamp from when the message started, while catch-up compares createdTimestamps as
   // entriesPage reports them (finalization time). Reading the newest page records the exact stamp the
@@ -1530,14 +1534,21 @@ function savePending() {
     fs.renameSync(tmp, PENDING_FILE);
   } catch (e) { debug(`could not save the queued messages: ${e.message}`); }
 }
+let pendingLoaded = false;
 function loadPending() {
-  if (!PENDING_FILE || !MAP_KEY || !bionic.sessionId) return;
+  if (!PENDING_FILE || !MAP_KEY || !bionic.sessionId || pendingLoaded) return;
   try {
     const v = JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8'))[MAP_KEY];
     if (v && v.sessionId === bionic.sessionId && Array.isArray(v.items)) pendingTurns.push(...v.items);
-  } catch {}
+    pendingLoaded = true; // read once; a missing file counts as loaded (nothing to restore)
+  } catch (e) {
+    // A transient lock (another driver's rename, antivirus) must not make this permanent: retry on the
+    // next attach. Only a parse error or a read that succeeded counts as done.
+    if (e && e.code !== 'ENOENT' && !(e instanceof SyntaxError)) return;
+    pendingLoaded = true;
+  }
 }
-loadPending();
+loadPending(); // attach mode knows the session id here (MARG[1]); create-in calls it again after openSession()
 
 // Phone queue controls (bridge RPC bionic-queue-remove / bionic-queue-force): take a queued
 // message back into the editor, or send it now instead of waiting for the settle. Matched by
@@ -1710,6 +1721,7 @@ async function checkHealthOnce() {
 
 function onRunState(rs) {
   if (!rs) return;
+  runStateSeen = true; // the live stream has reported: lastStatus/run.active are trustworthy now
   lastStatus = rs.status;
   if (rs.status === 'running' || rs.status === 'retryBackoff') {
     if (!run.active) startRun(); // a run started from the Bionic app or a queued turn
@@ -3613,6 +3625,35 @@ function guardMain() {
 let afterSettle = null; // a prompt to send once the interrupted run settles
 let chain = Promise.resolve();
 const queue = (fn) => { chain = chain.then(fn).catch((e) => warn(`unexpected: ${e.stack || e}`)); };
+
+// Deliver one drained queued message. The road is decided when the delivery actually runs, so the
+// driver has seen the live run state by then: a just-restarted driver (fresh process, stream not
+// reporting yet) must not append into a turn that is still running in Bionic.
+let runStateSeen = false; // onRunState has reported at least once: lastStatus is trustworthy
+function deliverPending(next) {
+  queue(async () => {
+    const text = String(next.message ?? '');
+    if (!runStateSeen && attached) {
+      // Give the live stream a moment to report the run state before choosing a road.
+      const t0 = Date.now();
+      while (!runStateSeen && attached && Date.now() - t0 < 3000) await sleep(100);
+    }
+    const busy = run.active || lastStatus === 'running' || lastStatus === 'retryBackoff';
+    if (!busy || (next.images && next.images.length)) { await sendPrompt(next); return; }
+    // The chat is still running in Bionic: its own queue holds the message (the desktop app shows it
+    // and runs it after the turn) instead of appending into the live run or waiting on a settle
+    // that may never come. Photos cannot ride the native queue (same limit as a steering send).
+    try {
+      if (!bionic.sessionId) await ensureSession();
+      rememberOwn(text);
+      await agent('rpc', 'enqueueUserTurn', { ...scope(), sessionId: bionic.sessionId, draft: doc(text), isSteering: false });
+      debug(`pending message handed to Bionic's own queue (turn still live): ${text.slice(0, 60)}`);
+    } catch (e) {
+      pendingTurns.unshift(next); savePending(); // keep it for the next settle or restart
+      debug(`enqueueUserTurn failed (${e.message}); the queued message stays for a later drain`);
+    }
+  });
+}
 
 async function sendPrompt(msg) {
   const text = String(msg.message ?? '');
