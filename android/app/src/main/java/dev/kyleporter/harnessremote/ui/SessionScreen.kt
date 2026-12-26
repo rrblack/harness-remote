@@ -402,6 +402,18 @@ private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
 
 private fun toolLabel(name: String) = name.replaceFirstChar { it.uppercase() }
 
+// Parsed transcripts of recently opened chats, so reopening one paints instantly instead of a black
+// flash while the history re-parses. Main-thread only (composition reads, a LaunchedEffect writes);
+// LRU-capped so a long day of chats cannot grow the map without bound. A seed is stale by at most
+// one history batch, which replaces it the moment it lands.
+private object SessionTranscriptCache {
+    private val map = object : LinkedHashMap<String, List<Item>>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Item>>): Boolean = size > 24
+    }
+    fun get(id: String): List<Item>? = map[id]
+    fun put(id: String, items: List<Item>) { map[id] = items }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
@@ -423,7 +435,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
     val itemsCache = remember(id) { ItemsCache() }
-    val items = remember(events, interactive, id) { itemsCache.build(events, interactive) }
+    val builtItems = remember(events, interactive, id) { itemsCache.build(events, interactive) }
+    val items = if (builtItems.isEmpty()) SessionTranscriptCache.get(id).orEmpty() else builtItems
+    LaunchedEffect(builtItems) { if (builtItems.isNotEmpty()) SessionTranscriptCache.put(id, builtItems) }
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
     // A fresh scroll state per chat: reusing one carried the previous chat's scroll position into this
@@ -565,7 +579,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
 
     // Follow mode keeps the newest output in view. Only the user dragging back through history turns it
-    // off; reaching the bottom, focusing the input, the keyboard opening or sending turns it back on.
+    // off; reaching the bottom, the jump button, sending or reverting turns it back on. Focusing the
+    // composer or opening the keyboard no longer re-arms it: typing while scrolled up keeps the view
+    // where Kyle put it (Kyle, 2026-12-26).
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     // Expanding or collapsing a thinking/tool block changes the list height without new content
     // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
@@ -582,8 +598,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(listState) {
         snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
     }
-    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
-    LaunchedEffect(imeBottom) { if (imeBottom > 0) follow = true }
     // Follow pinning tied to layout truth, not coroutine churn: snapshotFlow emits exactly when the
     // list's scrollable extent changes (streamed content pushes below the viewport), so each real
     // growth gets one clamped pin, coalesced per frame. The old growth-keyed LaunchedEffect restarted
@@ -929,7 +943,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    modifier = Modifier.weight(1f).focusRequester(composerFocus).onFocusChanged { if (it.isFocused) follow = true },
+                    modifier = Modifier.weight(1f).focusRequester(composerFocus),
                     placeholder = {
                         Text(
                             when {
@@ -944,7 +958,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             overflow = TextOverflow.Ellipsis,
                         )
                     },
-                    maxLines = 6,
+                    maxLines = 12,
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Red, unfocusedBorderColor = SurfaceHigh),
                 )
                 val canSend = (input.isNotBlank() || photos.isNotEmpty() || files.isNotEmpty()) && conn !is ConnState.Failed
@@ -1251,17 +1265,17 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
             // Arrow first, timestamp at the far end of the row (Kyle's spec): the row hugs the
             // bubble's right edge, so the stamp lands flush with it.
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).scale(1f, -1f))
                 }
                 // A queued message (sent while the chat ran, waiting for the settle) gets two more
                 // controls: take it back into the editor, or force it now instead of waiting.
                 if (item.queued) {
-                    IconButton(onClick = { onQueueEdit(item) }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { onQueueEdit(item) }, modifier = Modifier.size(30.dp)) {
                         Icon(Icons.Filled.Edit, "Take back into the editor", tint = Gray, modifier = Modifier.size(15.dp))
                     }
-                    IconButton(onClick = { onQueueForce(item) }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { onQueueForce(item) }, modifier = Modifier.size(30.dp)) {
                         Icon(Icons.Filled.Bolt, "Send this now, interrupting the turn", tint = Amber, modifier = Modifier.size(15.dp))
                     }
                 }
@@ -1281,10 +1295,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     val stamp = fmtTs(item.ts)
                     if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
-                    IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
                         Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
                     }
-                    IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(34.dp)) {
+                    IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
                         Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
                     }
                 }
