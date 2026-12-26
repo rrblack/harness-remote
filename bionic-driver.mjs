@@ -78,7 +78,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -104,10 +104,10 @@ function externalApiModelReasoning() {
     return map;
   } catch { return {}; }
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
-const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
+const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'fork', 'side-chat'].includes(MODE);
 const CWD = path.resolve(MODE === 'folder' ? (ARGS[0] || process.cwd()) : process.cwd());
 // create-in: no name, Bionic names the chat from its first message. attach never creates.
 const SESSION_NAME = MODE === 'folder' ? (ARGS[1] || `Harness Remote · ${path.basename(CWD)}`) : null;
@@ -3988,6 +3988,39 @@ async function oneShotWork() {
     };
     const r = await agent('rpc', 'rollbackSession', params);
     return { rollback: { userMessageEntryId, entryIdArg: entryArg, entryId, previousId, hadRawMessage: !!rawMessage, result: r === undefined ? null : r } };
+  }
+  if (MODE === 'fork') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --fork <projectId> <sessionId> [entryId] [textPrefix]');
+    let entryId = String(extra || '').trim();
+    const prefix = String(MARG[3] || '').trim().slice(0, 120);
+    if (!entryId && prefix) {
+      // Live assistant deltas carry no entry id: match the assistant entry whose text opens with the
+      // message's first characters (newest page first, like the catch-up scan).
+      let cursor = null;
+      for (let page = 0; page < 4 && !entryId; page++) {
+        const r = await agent('entriesPage', { device, projectIdentifier }, sessionId, cursor, 100);
+        for (const e of r.entries || []) {
+          if (!e || e.type !== 'message' || !e.message || e.message.role !== 'assistant') continue;
+          const t = (e.message.parts || []).map((p) => (p && p.type === 'text' ? p.text : '')).join('');
+          if (t.startsWith(prefix)) { entryId = String(e.id); break; }
+        }
+        if (!r.hasMoreBefore) break;
+        const ids = (r.entries || []).map((e) => e && e.id).filter(Boolean);
+        if (!ids.length) break;
+        cursor = ids[ids.length - 1];
+      }
+    }
+    if (!entryId) {
+      const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, 200);
+      const forks = (page.entries || []).filter((e) => e && e.type === 'forkPoint');
+      entryId = forks.length ? String(forks[forks.length - 1].id) : '';
+    }
+    const args = { device, projectIdentifier, sessionId };
+    if (entryId) args.chatEntryId = entryId;
+    const r = await agent('rpc', 'forkSession', args);
+    const newId = (r && r.sessionId) || (r && r.id) || '';
+    if (!newId) throw new Error('Bionic forked the chat but returned no id');
+    return { forkedFrom: sessionId, entryId, sessionId: newId };
   }
   if (MODE === 'side-chat') {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --side-chat <projectId> <sessionId> [entryId]');

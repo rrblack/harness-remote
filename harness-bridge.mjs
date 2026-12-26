@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.58';
+const VERSION = '1.5.59';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2922,6 +2922,15 @@ async function handle(c, raw) {
         if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
         for (const x of onChat) deleteSession(x);
         return reply({ t: 'ok', removed: onChat.map((x) => x.id) });
+      }
+      case 'bionic-fork-chat': {
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--fork', t.project, t.sessionId, String(msg.entryId || '').trim(), String(msg.text || '').trim()], 60000);
+        if (!r.ok) throw new Error(r.error);
+        const newId = String(r.sessionId || '');
+        if (!newId) throw new Error('Bionic did not fork the chat');
+        const s = createBionicSession(c, { ...msg, project: t.project, session: newId, title: '' }, 'attach');
+        return reply({ t: 'created', session: summary(s), forkedFrom: t.sessionId });
       }
       case 'bionic-delete-project': {
         const project = String(msg.project ?? '').trim();
