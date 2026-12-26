@@ -153,10 +153,14 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
             }
             .onFailure { if (bCatalog == null) bErr = it.message ?: "Could not read Bionic's projects" }
     }
-    // A level the selected model would drop for a new chat is never offered selected.
-    LaunchedEffect(bEffort, bModel, bCatalog, harness) {
+    // The effort chip preselects the level Kyle last picked for this model (here or in a chat's
+    // settings), so a new chat starts on his usual effort. Keyed off the model, not the chip, so
+    // tapping the selected chip to clear it still works; a level the model would drop is never
+    // offered selected.
+    LaunchedEffect(bModel, bCatalog, harness) {
         val levels = bCatalog?.levelsFor(bModel) ?: bCatalog?.effortLevels?.ifEmpty { null } ?: harness?.effortLevels ?: BIONIC_FALLBACK_EFFORTS
-        if (bEffort.isNotEmpty() && bEffort !in levels) bEffort = ""
+        val remembered = hub.lastEffortFor(bModel)
+        bEffort = if (remembered.isNotEmpty() && remembered in levels) remembered else ""
     }
 
     LaunchedEffect(harnessId, catalog) {
@@ -357,7 +361,10 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                             (bCatalog?.levelsFor(bModel) ?: bCatalog?.effortLevels?.ifEmpty { null } ?: harness?.effortLevels?.ifEmpty { null } ?: BIONIC_FALLBACK_EFFORTS).forEach { level ->
                                 FilterChip(
                                     selected = bEffort == level,
-                                    onClick = { bEffort = if (bEffort == level) "" else level },
+                                    onClick = {
+                                        bEffort = if (bEffort == level) "" else level
+                                        if (bEffort.isNotEmpty()) hub.rememberEffort(bModel, bEffort)
+                                    },
                                     label = { Text(level, fontSize = 12.sp) },
                                     colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
                                 )
