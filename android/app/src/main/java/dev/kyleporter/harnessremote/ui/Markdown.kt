@@ -212,7 +212,13 @@ private fun parseBlocks(md: String): List<Block> {
             else -> {
                 // Pictures split a paragraph: text before an ![alt](url) stays text, the picture becomes its
                 // own block, and any text after it starts a fresh paragraph.
-                val images = imageRe.findAll(line).filter { looksLikeRealMediaUrl(it.groupValues[2]) }.toList()
+                // Image syntax quoted inside an inline code span (`![alt](url)` in prose) is text,
+                // not a picture: skip matches that fall between backticks on the line, or the split
+                // eats the span's backticks and leaves orphaned code chunks plus a dead image row.
+                val codeRanges = Regex("`[^`]+`").findAll(line).map { it.range }.toList()
+                val images = imageRe.findAll(line).filter { m ->
+                    looksLikeRealMediaUrl(m.groupValues[2]) && codeRanges.none { m.range.first in it && m.range.last in it }
+                }.toList()
                 if (images.isEmpty()) {
                     if (para.isNotEmpty()) para.append('\n')
                     para.append(line)
