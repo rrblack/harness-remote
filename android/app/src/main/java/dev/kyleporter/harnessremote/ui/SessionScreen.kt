@@ -55,7 +55,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -95,7 +97,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
@@ -443,6 +447,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     val composerFocus = remember { FocusRequester() } // the undo arrow drops a message's text here and focuses it
+    val clipboard = LocalClipboardManager.current
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var manualDelete by remember(id) { mutableStateOf(false) } // the side panel's Delete chat ran: onDispose must not delete it a second time
@@ -616,6 +621,22 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         act { client.revertMessage(id, user.seq, user.entryId, user.text) }
     }
 
+    // The fork icon under a reply: Bionic forks the chat at that message into a new chat (the driver
+    // resolves the entry by id or by matching the reply's opening text), and the bridge opens the
+    // fresh chat on the phone, exactly like Bionic desktop's fork.
+    val onFork: (Item.Assistant) -> Unit = { item ->
+        act {
+            val s = sessions.find { it.id == id }
+            val project = s?.bionicProject.orEmpty()
+            val chat = s?.bionicSession.orEmpty()
+            if (project.isBlank() || chat.isBlank()) error = "This chat is not attached to Bionic yet"
+            else {
+                val r = client.bionicForkChat(project, chat, "", item.text.take(120))
+                hub.route.value = Route.Session(r.id)
+            }
+        }
+    }
+
     // Links in replies: web links open in the browser, links to text files on the computer in the in-app viewer.
     fun openLink(url: String) {
         val u = url.trim()
@@ -747,6 +768,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onOpenVideo = { _, file -> zoomVideo = file },
                         onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
                         onRevert = { user -> revertUserMessage(user) },
+                        onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
+                        onForkReply = onFork,
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1149,7 +1172,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1195,8 +1218,18 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
                 SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
-                val stamp = fmtTs(item.ts)
-                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp, start = 2.dp))
+                // Action row under the reply (Kyle's spec): copy the whole message, then fork it into
+                // a new chat, then the timestamp at the far end of the row.
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
+                    }
+                    IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
+                    }
+                    val stamp = fmtTs(item.ts)
+                    if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(start = 2.dp))
+                }
             }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange)

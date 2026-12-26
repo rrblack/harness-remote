@@ -38,12 +38,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
@@ -1066,6 +1068,7 @@ fun MarkdownText(
     onOpenVideo: (url: String, file: File) -> Unit = { _, _ -> },
     onSaveMedia: (file: File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> },
 ) {
+    val clipboard = LocalClipboardManager.current
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { b ->
@@ -1084,11 +1087,22 @@ fun MarkdownText(
                     Box(Modifier.width(3.dp).fillMaxHeight().background(Gray.copy(alpha = 0.5f)))
                     InlineMd(b.text, onLink, Gray, fontSize, modifier = Modifier.padding(start = 8.dp), fontStyle = FontStyle.Italic)
                 }
-                is Block.Code -> Box(
-                    Modifier.fillMaxWidth().background(Color(0xFF161616), RoundedCornerShape(6.dp))
-                        .horizontalScroll(rememberScrollState()).padding(10.dp),
-                ) {
-                    Text(b.text, color = color, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false)
+                is Block.Code -> Box(Modifier.fillMaxWidth()) {
+                    Box(
+                        Modifier.fillMaxWidth().background(Color(0xFF161616), RoundedCornerShape(6.dp))
+                            .horizontalScroll(rememberScrollState()).padding(10.dp).padding(end = 28.dp),
+                    ) {
+                        Text(b.text, color = color, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, softWrap = false)
+                    }
+                    // Copy overlay (Kyle's spec): grabs the whole code block so a snippet can be
+                    // pasted straight into an email or the editor. Sits over the top-right corner;
+                    // the end padding keeps the last code line from hiding under it when scrolled.
+                    IconButton(
+                        onClick = { clipboard.setText(AnnotatedString(b.text)) },
+                        modifier = Modifier.align(Alignment.TopEnd).size(26.dp),
+                    ) {
+                        Icon(Icons.Filled.ContentCopy, "Copy code", tint = Gray, modifier = Modifier.size(14.dp))
+                    }
                 }
                 is Block.Table -> {
                     val cols = maxOf(b.header.size, b.rows.maxOfOrNull { it.size } ?: 0, 1)

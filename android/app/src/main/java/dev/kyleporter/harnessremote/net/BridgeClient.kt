@@ -555,6 +555,10 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         }
     }
 
+    /** Forks a Bionic chat at a message into a new chat and opens it on the bridge, like Bionic's fork. */
+    suspend fun bionicForkChat(project: String, session: String, entry: String, text: String): SessionSummary =
+        adopt(request("bionic-fork-chat", timeoutMs = 60_000) { put("project", project); put("session", session); put("entryId", entry); put("text", text) })
+
     suspend fun bionicSideChat(id: String, entry: String = ""): SessionSummary =
         adopt(request("bionic-side-chat", timeoutMs = 45_000) { put("id", id); if (entry.isNotBlank()) put("entry", entry) })
 
