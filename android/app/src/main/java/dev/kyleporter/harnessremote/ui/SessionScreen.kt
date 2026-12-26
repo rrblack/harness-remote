@@ -1149,12 +1149,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     color = OffWhite, fontSize = 15.sp,
                 )
             }
+            // Arrow first, timestamp at the far end of the row (Kyle's spec): the row hugs the
+            // bubble's right edge, so the stamp lands flush with it.
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                val stamp = fmtTs(item.ts)
-                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp)
                 IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).scale(1f, -1f))
                 }
+                val stamp = fmtTs(item.ts)
+                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp)
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
