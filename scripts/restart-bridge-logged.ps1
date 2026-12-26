@@ -41,7 +41,11 @@ LogLine "=== restart-bridge.ps1"
 # handles held by descendants (bridge/guard are long-lived), which never close - that is
 # what kept this logger alive after a successful restart.
 $rbOut = Join-Path $logDir 'restart-bridge-run.log'
-$proc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $base 'restart-bridge.ps1') -PassThru -WindowStyle Hidden -RedirectStandardOutput $rbOut -RedirectStandardError (Join-Path $logDir 'restart-bridge-run.err.log')
+# The -File path must arrive quoted: Start-Process joins ArgumentList with spaces and does NOT
+# quote elements, so an unquoted path under 'AI Projects\Remote Access App' splits at the first
+# space and powershell sees '-File C:\Users\Kyle\Documents\AI' (no .ps1 extension -> instant exit).
+$rbPath = '"{0}"' -f (Join-Path $base 'restart-bridge.ps1')
+$proc = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $rbPath -PassThru -WindowStyle Hidden -RedirectStandardOutput $rbOut -RedirectStandardError (Join-Path $logDir 'restart-bridge-run.err.log')
 $deadline = (Get-Date).AddSeconds(60)
 while ((Get-Date) -lt $deadline -and (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 250 }
 if (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue) { LogLine "restart-bridge.ps1 still running after 60s; leaving it" }

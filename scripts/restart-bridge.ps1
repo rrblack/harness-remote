@@ -52,7 +52,10 @@ if (Port8787) { Write-Host 'ABORT: port 8787 still in use. Not starting.'; Log '
 # meanwhile). A foreground nested powershell would share this shell's stdout handle with everything
 # it spawns, and any child that outlives the script keeps the caller's pipe open, which reads as a
 # dead restart for two minutes; Start-Process gives the child a fresh console instead.
-Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $base 'start-bridge-hidden.ps1') -WindowStyle Hidden
+# Quoted -File path: Start-Process does not quote ArgumentList elements, and this tree lives under
+# 'AI Projects\Remote Access App' (spaces split the unquoted path).
+$hiddenPath = '"{0}"' -f (Join-Path $base 'start-bridge-hidden.ps1')
+Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $hiddenPath -WindowStyle Hidden
 
 # 5. Bring the Bionic guard back (it died with the node processes; Bionic itself is untouched).
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source

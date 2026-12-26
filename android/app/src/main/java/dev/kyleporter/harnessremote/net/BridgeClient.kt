@@ -221,6 +221,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 val cur = flow.value
                 if (cur.isEmpty() || ev.seq > cur.last().seq) flow.value = cur + ev
             }
+            "truncated" -> {
+                // A revert (swirl): the bridge dropped this message and everything after it. Filter the
+                // local list down so ItemsCache sees a size change and rebuilds the chat from the short list.
+                val id = o.str("id")
+                val fromSeq = o.optLong("fromSeq")
+                val flow = eventFlows[id] ?: return
+                flow.value = flow.value.filter { it.seq < fromSeq }
+            }
         }
         if (o.has("rid") && !o.isNull("rid")) pending.remove(o.optInt("rid"))?.complete(o)
     }
@@ -332,6 +340,17 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         // Run on the client's scope: leaving the chat while a big file uploads must not cancel the upload.
         try { scope.async { flushOutbox() }.await() } finally { awaiting -= msg.cid }
         outboxFailures.remove(msg.cid)?.let { throw BridgeException(it) }
+    }
+
+    /**
+     * The swirl on a user bubble: reverts the chat to just before that message. [seq] is the bridge's
+     * position of the message (what it truncates on); [entryId] and [text] let the driver find the same
+     * message in Bionic and roll its transcript back too. The composer is filled by the caller, not here.
+     */
+    suspend fun revertMessage(id: String, seq: Long, entryId: String, text: String) {
+        request("revert-message", timeoutMs = 45_000) {
+            put("id", id); put("seq", seq); put("entryId", entryId); put("text", text)
+        }
     }
 
     /**

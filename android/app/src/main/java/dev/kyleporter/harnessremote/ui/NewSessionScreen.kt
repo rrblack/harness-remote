@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,9 +22,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -139,7 +143,18 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     LaunchedEffect(isBionic) {
         if (!isBionic || bCatalog != null) return@LaunchedEffect
         runCatching { parseBionicList(client.bionicList()) }
-            .onSuccess { c -> bCatalog = c; bProject = c.projects.firstOrNull()?.id }
+            .onSuccess { c ->
+                bCatalog = c
+                bProject = c.projects.firstOrNull()?.id
+                // Start a new chat on Kyle's Basalt engine instead of a blank model (Bionic would fill
+                // its own default otherwise). Prefer the Qwen4 pack among the Basalt models on offer.
+                if (bModel.isEmpty()) {
+                    val offered = saneModelNames(c.sessionsByProject.values.flatten().map { it.model }, c.externalModels)
+                    val basalt = offered.filter { it.contains("Basalt", ignoreCase = true) }
+                    val pick = basalt.firstOrNull { it.contains("Qwen", ignoreCase = true) } ?: basalt.firstOrNull()
+                    if (pick != null) bModel = pick
+                }
+            }
             .onFailure { bErr = it.message ?: "Could not read Bionic's projects" }
     }
     // A level the selected model would drop for a new chat is never offered selected.
@@ -173,30 +188,52 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
             Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // A compact picker instead of one card per harness: the list runs a dozen deep and pushed
+            // everything else off the screen. Bionic (where Kyle's Basalt models run) is preselected.
             Section("Harness")
-            harnesses.forEach { h ->
-                val selected = h.id == harnessId
-                Column(
+            var harnessMenu by remember { mutableStateOf(false) }
+            Box(Modifier.fillMaxWidth()) {
+                Row(
                     Modifier
                         .fillMaxWidth()
-                        .border(BorderStroke(1.dp, if (selected) Red else Surface), RoundedCornerShape(10.dp))
+                        .border(BorderStroke(1.dp, Surface), RoundedCornerShape(10.dp))
                         .background(Surface, RoundedCornerShape(10.dp))
-                        .clickable(enabled = h.available) { harnessId = h.id }
-                        .padding(12.dp),
+                        .clickable { harnessMenu = true }
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            h.name, Modifier.weight(1f), fontWeight = FontWeight.SemiBold,
-                            color = if (h.available) OffWhite else Gray,
-                        )
-                        Text(if (h.mode == "interactive") "interactive" else "per message", color = Gray, fontSize = 11.sp)
-                        if (selected) Icon(Icons.Filled.Check, null, tint = Red, modifier = Modifier.padding(start = 6.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(harness?.name ?: "Harness", fontWeight = FontWeight.SemiBold, color = OffWhite)
+                        harness?.let { h ->
+                            val mode = if (h.mode == "interactive") "interactive" else "per message"
+                            Text(
+                                if (h.description.isNotBlank()) "$mode · ${h.description}" else mode,
+                                color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    if (h.description.isNotBlank()) Text(h.description, color = Gray, fontSize = 12.sp)
-                    if (!h.available) Text(h.reason ?: "`${h.command}` not found on the computer's PATH", color = Red.copy(alpha = 0.8f), fontSize = 12.sp)
+                    Icon(Icons.Filled.ArrowDropDown, "Pick a harness", tint = Gray)
+                }
+                DropdownMenu(
+                    expanded = harnessMenu,
+                    onDismissRequest = { harnessMenu = false },
+                    modifier = Modifier.fillMaxWidth(0.9f),
+                ) {
+                    harnesses.forEach { h ->
+                        DropdownMenuItem(
+                            text = {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(h.name, color = if (h.available) OffWhite else Gray, modifier = Modifier.weight(1f))
+                                    Text(if (h.mode == "interactive") "interactive" else "per message", color = Gray, fontSize = 11.sp)
+                                }
+                            },
+                            onClick = { harnessId = h.id; harnessMenu = false },
+                            enabled = h.available,
+                            trailingIcon = { if (h.id == harnessId) Icon(Icons.Filled.Check, null, tint = Red) },
+                        )
+                    }
                 }
             }
-
             val providers = harness?.models
             if (providers != null) {
                 Section("Model")

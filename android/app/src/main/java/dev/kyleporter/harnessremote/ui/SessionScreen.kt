@@ -23,6 +23,8 @@ import androidx.compose.material3.SnackbarHostState
 import dev.kyleporter.harnessremote.net.paidLabel
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -154,6 +156,10 @@ private sealed interface Item {
         val fileSizes: List<Long> = emptyList(),
         /** Bridge names of the full photos behind [thumbs] (same order), for the zoom viewer. */
         val photos: List<String> = emptyList(),
+        /** Bridge sequence of this user event; a revert truncates the chat at it. */
+        val seq: Long = 0,
+        /** Bionic entry id for an exact revert target (empty when unknown; the driver then matches text). */
+        val entryId: String = "",
     ) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
@@ -243,7 +249,7 @@ private class ItemBuilder(val interactive: Boolean) {
                     bufStart = idx + 1
                 }
             }
-            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos) }
+            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
@@ -417,6 +423,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
+    val composerFocus = remember { FocusRequester() } // the swirl drops a message's text here and focuses it
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
@@ -550,6 +557,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
+    // The swirl on a user bubble: its text goes back to the composer and the chat reverts to just before
+    // it. The bridge truncates its transcript and tells the phone (the list filters down and rebuilds);
+    // the driver rolls Bionic's own copy back in parallel, queued ahead of any resend that follows.
+    fun revertUserMessage(user: Item.User) {
+        input = user.text
+        follow = true
+        scope.launch {
+            delay(60)
+            runCatching { composerFocus.requestFocus() }
+        }
+        act { client.revertMessage(id, user.seq, user.entryId, user.text) }
+    }
+
     // Links in replies: web links open in the browser, links to text files on the computer in the in-app viewer.
     fun openLink(url: String) {
         val u = url.trim()
@@ -680,6 +700,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         imageCacheDir = context.cacheDir,
                         onOpenVideo = { _, file -> zoomVideo = file },
                         onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
+                        onRevert = { user -> revertUserMessage(user) },
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -819,7 +840,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    modifier = Modifier.weight(1f).onFocusChanged { if (it.isFocused) follow = true },
+                    modifier = Modifier.weight(1f).focusRequester(composerFocus).onFocusChanged { if (it.isFocused) follow = true },
                     placeholder = {
                         Text(
                             when {
@@ -1081,7 +1102,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1097,13 +1118,21 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     item.files.forEachIndexed { i, name -> FileChip(name, item.fileSizes.getOrNull(i)) }
                 }
             }
-            if (item.text.isNotBlank()) SelectionContainer {
-                Text(
-                    item.text,
-                    Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    color = OffWhite, fontSize = 15.sp,
-                )
+            // The swirl reverts the chat to just before this message and puts its text back in the
+            // composer (like Bionic desktop). It sits beside the bubble; with no text (a photo-only send)
+            // it is the only thing on the row, still right-aligned.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                IconButton(onClick = { onRevert(item) }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Filled.Refresh, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
+                }
+                if (item.text.isNotBlank()) SelectionContainer {
+                    Text(
+                        item.text,
+                        Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        color = OffWhite, fontSize = 15.sp,
+                    )
+                }
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
