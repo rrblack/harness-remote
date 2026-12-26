@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -91,7 +90,6 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     var provider by remember { mutableStateOf("") }
     var startingLms by remember { mutableStateOf(false) }
     var listing by remember { mutableStateOf<DirListing?>(null) }
-    var title by remember { mutableStateOf("") }
     var askPermission by remember { mutableStateOf(true) }
     var review by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -185,9 +183,13 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
         },
     ) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).imePadding().verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.fillMaxSize().padding(pad).imePadding(),
         ) {
+            // The form scrolls; the Start button below is pinned to the bottom of the screen.
+            Column(
+                Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
             // A compact picker instead of one card per harness: the list runs a dozen deep and pushed
             // everything else off the screen. Bionic (where Kyle's Basalt models run) is preselected.
             Section("Harness")
@@ -461,46 +463,49 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
             } ?: Text(folderError ?: "Loading…", color = if (folderError != null) Red else Gray)
             }
 
-            Section("Title (optional)")
-            OutlinedTextField(value = title, onValueChange = { title = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
-
             error?.let { Text(it, color = Red, fontSize = 13.sp) }
-
-            Spacer(Modifier.height(4.dp))
-            Button(
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                enabled = !busy && harness?.available == true && (if (isBionic) bProject != null else listing != null) && (!harness.requiresModel || model.isNotBlank()),
-                onClick = {
-                    val h = harness ?: return@Button
-                    busy = true
-                    error = null
-                    scope.launch {
-                        try {
-                            if (isBionic) {
-                                val proj = bProject ?: return@launch
-                                val s = client.bionicCreate(proj, bModel.trim(), bEffort, title)
-                                hub.route.value = Route.Session(s.id)
-                            } else {
-                                val dir = listing?.path ?: return@launch
-                                val s = client.create(h.id, dir, if (h.models != null) model else "", if (h.models != null) provider else "", title, askPermission, review)
-                                hub.rememberFolder(client.server.id, dir)
-                                hub.route.value = Route.Session(s.id)
-                            }
-                        } catch (e: Exception) {
-                            error = e.message
-                        } finally {
-                            busy = false
-                        }
-                    }
-                },
-            ) {
-                val bProj = if (isBionic) bCatalog?.projects?.find { it.id == bProject } else null
-                // The project-less bucket is not really a project: say just "Start new chat", not "Start in No Project".
-                val noProject = bProj?.id == "default-project-identifier" || bProj?.name == "No Project"
-                val dest = if (isBionic) bProj?.name else listing?.path?.let(::baseName)
-                Text(if (isBionic && noProject) "Start new chat" else if (isBionic) "Start in $dest" else "Start in ${dest ?: "…"}")
             }
-            TextButton(onClick = { hub.route.value = Route.Sessions }, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = Gray) }
+
+            // Start lives pinned at the bottom of the screen, never below the fold: however many
+            // chips the project, model and effort lists add, the tap is always one reach away.
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 8.dp),
+            ) {
+                Button(
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    enabled = !busy && harness?.available == true && (if (isBionic) bProject != null else listing != null) && (!harness.requiresModel || model.isNotBlank()),
+                    onClick = {
+                        val h = harness ?: return@Button
+                        busy = true
+                        error = null
+                        scope.launch {
+                            try {
+                                if (isBionic) {
+                                    val proj = bProject ?: return@launch
+                                    val s = client.bionicCreate(proj, bModel.trim(), bEffort)
+                                    hub.route.value = Route.Session(s.id)
+                                } else {
+                                    val dir = listing?.path ?: return@launch
+                                    val s = client.create(h.id, dir, if (h.models != null) model else "", if (h.models != null) provider else "", "", askPermission, review)
+                                    hub.rememberFolder(client.server.id, dir)
+                                    hub.route.value = Route.Session(s.id)
+                                }
+                            } catch (e: Exception) {
+                                error = e.message
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                ) {
+                    val bProj = if (isBionic) bCatalog?.projects?.find { it.id == bProject } else null
+                    // The project-less bucket is not really a project: say just "Start new chat", not "Start in No Project".
+                    val noProject = bProj?.id == "default-project-identifier" || bProj?.name == "No Project"
+                    val dest = if (isBionic) bProj?.name else listing?.path?.let(::baseName)
+                    Text(if (isBionic && noProject) "Start new chat" else if (isBionic) "Start in $dest" else "Start in ${dest ?: "…"}")
+                }
+                TextButton(onClick = { hub.route.value = Route.Sessions }, modifier = Modifier.fillMaxWidth()) { Text("Cancel", color = Gray) }
+            }
         }
     }
 }
