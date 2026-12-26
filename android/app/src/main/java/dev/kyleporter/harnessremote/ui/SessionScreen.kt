@@ -128,6 +128,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -150,6 +151,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
 
 private sealed interface Item {
     val key: String
@@ -225,6 +230,9 @@ private fun fmtTs(ts: Long): String {
 }
 
 private const val MAX_BLOCK = 6000
+
+// How many of the newest events the cold-open seed builds from when a chat has no cache at all.
+private const val TAIL_EVENTS = 250
 
 // Incremental builder: events arrive append-only (BridgeClient appends each bridge push), so the stable
 // item list, the open text buffer and the tool/ask index maps persist across builds and only the NEW
@@ -414,6 +422,132 @@ private object SessionTranscriptCache {
     fun put(id: String, items: List<Item>) { map[id] = items }
 }
 
+// Cold-open disk seed (1.6.64): the in-memory LRU above dies with the process, so the first chat
+// Kyle opens after a restart still had nothing to paint until the history batch parsed. The last
+// parsed item list of every chat is also written to filesDir as compact JSON; a cold open seeds
+// from it and the fresh history batch replaces it the moment it lands. Stale by at most one
+// process, and only ever a seed: thumbs are not stored (the photo re-fetch runs off the events).
+private fun transcriptFile(context: Context, id: String): java.io.File {
+    val safe = id.filter { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
+    return java.io.File(context.filesDir, "transcripts/$safe.json")
+}
+
+private fun loadTranscriptSync(file: java.io.File): List<Item>? = runCatching {
+    if (!file.exists()) return null
+    val raw = file.readText()
+    if (raw.isEmpty()) return null
+    TranscriptCache.parse(raw)
+}.getOrNull()
+
+private fun saveTranscript(file: java.io.File, items: List<Item>) {
+    val json = TranscriptCache.dump(items) ?: return
+    if (json.length > 4_000_000) return
+    runCatching {
+        val dir = file.parentFile ?: return
+        dir.mkdirs()
+        val tmp = java.io.File(dir, file.name + ".tmp")
+        tmp.writeText(json)
+        if (!tmp.renameTo(file)) { file.writeText(json); tmp.delete() }
+        // Keep the dir bounded: one file per chat ever opened, oldest first out.
+        val files = dir.listFiles { f -> f.name.endsWith(".json") }?.sortedBy { it.lastModified() } ?: return
+        if (files.size > 40) files.take(files.size - 40).forEach { it.delete() }
+    }
+}
+
+// Hand-written compact encoding of the item list (org.json array of per-kind objects). The sealed
+// interface has nine shapes; a reflective serializer would cost more than the screen it saves.
+// Every Item key is seq-based, so a seed and the fresh build produce the same keys and the swap is
+// a cheap diff. An unknown kind code or a malformed record yields null and the seed is skipped.
+private object TranscriptCache {
+    private const val MAX_ITEMS = 8000
+
+    fun dump(items: List<Item>): String? {
+        if (items.isEmpty() || items.size > MAX_ITEMS) return null
+        val arr = JSONArray()
+        for (it in items) {
+            val o = JSONObject()
+            when (it) {
+                is Item.User -> {
+                    o.put("c", "u"); o.put("key", it.key); o.put("text", it.text)
+                    o.put("steer", it.steer); o.put("queued", it.queued); o.put("intr", it.interrupt)
+                    o.put("files", JSONArray(it.files)); o.put("sizes", JSONArray(it.fileSizes.map { v -> v as Any }))
+                    o.put("photos", JSONArray(it.photos))
+                    o.put("seq", it.seq); o.put("entry", it.entryId); o.put("ts", it.ts)
+                }
+                is Item.Assistant -> { o.put("c", "a"); o.put("key", it.key); o.put("text", it.text); o.put("ts", it.ts) }
+                is Item.Thinking -> {
+                    o.put("c", "k"); o.put("key", it.key); o.put("text", it.text)
+                    o.put("st", it.startTs); o.put("en", it.endTs ?: JSONObject.NULL); o.put("done", it.done)
+                }
+                is Item.Tool -> {
+                    o.put("c", "t"); o.put("key", it.key); o.put("tid", it.toolId); o.put("nest", it.nested)
+                    o.put("name", it.name); o.put("sum", it.summary); o.put("res", it.result ?: JSONObject.NULL)
+                    o.put("err", it.isError); o.put("dur", it.durationMs); o.put("prep", it.preparing)
+                    it.review?.let { r ->
+                        o.put("rev", JSONObject().put("rkey", r.key).put("verdict", r.verdict).put("text", r.text))
+                    }
+                }
+                is Item.Ask -> {
+                    o.put("c", "q"); o.put("key", it.key); o.put("aid", it.askId); o.put("method", it.method)
+                    o.put("title", it.title); o.put("msg", it.message); o.put("opts", JSONArray(it.options))
+                    o.put("ph", it.placeholder); o.put("ans", it.answer ?: JSONObject.NULL)
+                }
+                is Item.Review -> { o.put("c", "r"); o.put("key", it.key); o.put("verdict", it.verdict); o.put("text", it.text) }
+                is Item.Note -> { o.put("c", "n"); o.put("key", it.key); o.put("text", it.text); o.put("bad", it.bad) }
+                is Item.Output -> { o.put("c", "o"); o.put("key", it.key); o.put("text", it.text); o.put("err", it.err) }
+            }
+            arr.put(o)
+        }
+        return arr.toString()
+    }
+
+    fun parse(raw: String): List<Item>? {
+        val arr = JSONArray(raw)
+        val out = ArrayList<Item>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val key = o.getString("key")
+            val text = o.optString("text")
+            out += when (o.getString("c")) {
+                "u" -> Item.User(
+                    key = key, text = text, steer = o.optBoolean("steer"), queued = o.optBoolean("queued"),
+                    thumbs = emptyList(), interrupt = o.optBoolean("intr"), files = stringList(o, "files"),
+                    fileSizes = longList(o, "sizes"), photos = stringList(o, "photos"), seq = o.optLong("seq"),
+                    entryId = o.optString("entry"), ts = o.optLong("ts"),
+                )
+                "a" -> Item.Assistant(key, text, o.optLong("ts"))
+                "k" -> Item.Thinking(key, text, o.optLong("st"), if (o.isNull("en")) null else o.optLong("en"), o.optBoolean("done"))
+                "t" -> Item.Tool(
+                    key = key, toolId = o.optString("tid"), nested = o.optBoolean("nest"), name = o.optString("name"),
+                    summary = o.optString("sum"), result = if (o.isNull("res")) null else o.optString("res"),
+                    isError = o.optBoolean("err"), durationMs = o.optLong("dur"), preparing = o.optBoolean("prep"),
+                    review = o.optJSONObject("rev")?.let { r -> Item.Review(r.optString("rkey"), r.optString("verdict"), r.optString("text")) },
+                )
+                "q" -> Item.Ask(
+                    key = key, askId = o.optString("aid"), method = o.optString("method"), title = o.optString("title"),
+                    message = o.optString("msg"), options = stringList(o, "opts"), placeholder = o.optString("ph"),
+                    answer = if (o.isNull("ans")) null else o.optString("ans"),
+                )
+                "r" -> Item.Review(key, o.optString("verdict"), text)
+                "n" -> Item.Note(key, text, o.optBoolean("bad"))
+                "o" -> Item.Output(key, text, o.optBoolean("err"))
+                else -> return null
+            }
+        }
+        return out
+    }
+
+    private fun stringList(o: JSONObject, name: String): List<String> {
+        val a = o.optJSONArray(name) ?: return emptyList()
+        return (0 until a.length()).map { a.optString(it) }
+    }
+
+    private fun longList(o: JSONObject, name: String): List<Long> {
+        val a = o.optJSONArray(name) ?: return emptyList()
+        return (0 until a.length()).map { a.optLong(it) }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
@@ -434,10 +568,42 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val harness = hello?.harnesses?.find { it.id == session?.harness }
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
+    val context = LocalContext.current
+    // Cold-open fix (1.6.64): the first frame must already carry the chat. Seed order:
+    // 1) the in-memory LRU (1.6.63) for re-opens inside one app process,
+    // 2) the last parsed transcript on disk for the first open after a process restart,
+    // 3) a tail build of the first events batch (newest TAIL_EVENTS) for a chat never seen before.
+    // The full rebuild runs off the main thread (and off the lock-free incremental path's main-thread
+    // budget) and swaps in over the seed; the seed keeps the screen from ever flashing black or the
+    // working line while the parse happens. The rebuild takes a per-chat lock: a cancelled effect can
+    // still be inside the non-suspending build on a pool thread when the next batch launches its own,
+    // and two concurrent folds of one ItemsCache would double items.
     val itemsCache = remember(id) { ItemsCache() }
-    val builtItems = remember(events, interactive, id) { itemsCache.build(events, interactive) }
-    val items = if (builtItems.isEmpty()) SessionTranscriptCache.get(id).orEmpty() else builtItems
-    LaunchedEffect(builtItems) { if (builtItems.isNotEmpty()) SessionTranscriptCache.put(id, builtItems) }
+    val buildLock = remember(id) { Mutex() }
+    val diskFile = remember(id) { transcriptFile(context, id) }
+    var shown by remember(id) { mutableStateOf(SessionTranscriptCache.get(id) ?: loadTranscriptSync(diskFile) ?: emptyList()) }
+    val shownNow by rememberUpdatedState(shown)
+    // Save the parsed list when leaving the chat so the next cold open can seed from disk.
+    DisposableEffect(id) {
+        onDispose {
+            val snapshot = shownNow
+            if (snapshot.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snapshot) }
+        }
+    }
+    var tailTried by remember(id) { mutableStateOf(false) }
+    if (!tailTried && shown.isEmpty() && events.isNotEmpty()) {
+        tailTried = true
+        val tail = if (events.size > TAIL_EVENTS) events.subList(events.size - TAIL_EVENTS, events.size) else events
+        shown = buildItems(tail, interactive)
+    }
+    LaunchedEffect(events, interactive, id) {
+        if (events.isEmpty()) return@LaunchedEffect
+        val full = buildLock.withLock { withContext(Dispatchers.Default) { itemsCache.build(events, interactive) } }
+        if (full.isEmpty()) return@LaunchedEffect
+        shown = full
+        SessionTranscriptCache.put(id, full)
+    }
+    val items = shown
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
     // A fresh scroll state per chat: reusing one carried the previous chat's scroll position into this
@@ -537,7 +703,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // of the chat and coming back keeps them.
     val pending = remember(id) { hub.pendingAttachments(id) }
     val photos = pending.photos
-    val context = LocalContext.current
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
         scope.launch {
             val room = (MAX_PHOTOS - photos.size).coerceAtLeast(0)
