@@ -7,7 +7,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -80,6 +83,7 @@ import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import java.text.DateFormat
 import java.util.Date
 
@@ -101,6 +105,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var desktopRename by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var desktopDelete by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var holdPreview by remember { mutableStateOf<HoldPreviewData?>(null) } // chat shown while a row is held (LINE style)
+    var holdToken by remember { mutableStateOf(0) } // bumps on every hold start; a preview fetch only paints while its token is still the newest
     val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
@@ -235,15 +240,21 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                             onTap = { hub.route.value = Route.Session(s.id) },
                             onHoldStart = {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val token = ++holdToken
                                 holdPreview = HoldPreviewData(
                                     title = s.title,
                                     subtitle = paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
                                         ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
                                             .joinToString(" · "),
                                     stateLabel = s.state,
-                                    previewLines = if (s.preview.isNotBlank()) plainText(s.preview).trim().lines().takeLast(3) else emptyList(),
                                     updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
                                 )
+                                // The look inside the chat: the bridge keeps every session's recent events in
+                                // memory (subscribed or not), so this is a cheap slice, not a transcript rebuild.
+                                scope.launch {
+                                    val lines = runCatching { parsePreviewLines(client.entries(s.id)) }.getOrDefault(emptyList())
+                                    if (holdToken == token) holdPreview = holdPreview?.copy(loading = false, lines = lines)
+                                }
                             },
                             onHoldEnd = { holdPreview = null },
                         ),
@@ -306,13 +317,19 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                         onTap = { openDesktop(row.project, row.chat) },
                                         onHoldStart = {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            val token = ++holdToken
                                             holdPreview = HoldPreviewData(
                                                 title = row.title,
                                                 subtitle = row.subtitle,
                                                 stateLabel = if (row.chat.running) "running" else "idle",
-                                                previewLines = emptyList(),
                                                 updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
                                             )
+                                            // Desktop-only chat: nothing in the bridge holds it yet, so the bridge
+                                            // asks the driver for one --entries page (seconds; loading line meanwhile).
+                                            scope.launch {
+                                                val lines = runCatching { parsePreviewLines(client.bionicEntries(row.project.id, row.chat.id)) }.getOrDefault(emptyList())
+                                                if (holdToken == token) holdPreview = holdPreview?.copy(loading = false, lines = lines)
+                                            }
                                         },
                                         onHoldEnd = { holdPreview = null },
                                     ),
@@ -442,13 +459,28 @@ fun ConnLine(conn: ConnState, bridgeVersion: String? = null) {
 
 // ---------------------------------------------------------------- hold-to-preview
 
+/** One line of the hold-preview transcript: who said what, when. */
+private data class PreviewLine(val kind: String, val text: String, val ts: Long)
+
 private data class HoldPreviewData(
     val title: String,
     val subtitle: String,
     val stateLabel: String,
-    val previewLines: List<String>,
     val updatedText: String,
+    val loading: Boolean = true,
+    val lines: List<PreviewLine> = emptyList(),
 )
+
+/** The bridge's entries/bionic-entries reply (["entries"]: [{ kind, text, ts }]) into preview lines. */
+private fun parsePreviewLines(arr: JSONArray?): List<PreviewLine> {
+    if (arr == null) return emptyList()
+    return (0 until arr.length()).mapNotNull { i ->
+        val e = arr.optJSONObject(i) ?: return@mapNotNull null
+        val kind = e.optString("kind")
+        val text = e.optString("text")
+        if (kind.isBlank() || text.isBlank()) null else PreviewLine(kind, text, e.optLong("ts"))
+    }
+}
 
 private const val HOLD_TIMEOUT_MS = 420L
 private const val HOLD_SLOP_PX = 24f
@@ -492,7 +524,12 @@ private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onH
         }
     }
 
-/** The small floating card shown while a chat row is held: title, state, where it lives, last lines, time. */
+/**
+ * The floating card a held row shows: a LINE-style mini transcript of the chat itself (your lines on
+ * the right in a red-tinted bubble, the agent's on the left), not the overview card's fragment. The
+ * header stays; the body fills in once the bridge (or, for a desktop-only chat, the driver behind it)
+ * answers. Scrollable while held, so a long tail is readable.
+ */
 @Composable
 private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
     Popup(
@@ -501,28 +538,64 @@ private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
         properties = PopupProperties(focusable = false, dismissOnBackPress = true, dismissOnClickOutside = true),
     ) {
         Card(colors = CardDefaults.cardColors(containerColor = Surface)) {
-            Column(Modifier.widthIn(max = 320.dp).padding(16.dp)) {
+            Column(Modifier.widthIn(max = 340.dp).padding(16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(data.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Spacer(Modifier.width(8.dp))
                     StateChip(data.stateLabel)
                 }
                 if (data.subtitle.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(data.subtitle, color = Gray, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Text(data.subtitle, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (data.previewLines.isNotEmpty()) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        data.previewLines.joinToString("\n"),
-                        Modifier.fillMaxWidth().background(Black).padding(8.dp),
-                        fontFamily = Mono, fontSize = 11.sp, color = OffWhite.copy(alpha = 0.75f),
-                        maxLines = 3, overflow = TextOverflow.Ellipsis,
-                    )
+                Spacer(Modifier.height(10.dp))
+                when {
+                    data.loading -> Text("Loading\u2026", color = Gray, fontSize = 12.sp)
+                    data.lines.isEmpty() -> Text("No messages yet", color = Gray, fontSize = 12.sp)
+                    else -> Column(
+                        Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        data.lines.takeLast(14).forEach { line -> PreviewBubble(line) }
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(data.updatedText, color = Gray, fontSize = 11.sp)
             }
+        }
+    }
+}
+
+/** One message of the mini transcript: your lines sit right in a red-tinted bubble, everything else left. */
+@Composable
+private fun PreviewBubble(line: PreviewLine) {
+    val user = line.kind == "user"
+    val body = when (line.kind) {
+        "think" -> "Thinking\u2026 " + line.text
+        "tool" -> "Tool: " + line.text
+        "toolres" -> line.text
+        "ask" -> "Asking: " + line.text
+        "answer" -> line.text
+        "review" -> "Review: " + line.text
+        "err" -> line.text
+        else -> line.text
+    }
+    val color = when (line.kind) {
+        "think", "toolres" -> Gray
+        "ask" -> Amber
+        "err" -> Red
+        "tool" -> OffWhite.copy(alpha = 0.8f)
+        else -> OffWhite
+    }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
+        Column(
+            Modifier
+                .widthIn(max = 280.dp)
+                .background(if (user) RedDeep.copy(alpha = 0.35f) else Black)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+        ) {
+            if (user) Text("You", color = Red, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+            Text(body, color = color, fontSize = 12.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
     }
 }

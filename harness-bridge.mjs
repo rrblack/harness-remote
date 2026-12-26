@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.61';
+const VERSION = '1.5.62';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1478,6 +1478,26 @@ function summary(s) {
     ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
     bionicProject: b?.project || '', bionicSession: b?.sessionId || '',
   };
+}
+
+// Hold preview on the phone: the last n conversation events of a session, oldest first, as
+// { kind, text, ts }. Lifecycle noise (status, exit and friends) stays out; every text is clipped so one
+// huge message cannot crowd the rest out of the little card. The driver's --entries page is the
+// same shape for chats that never ran through the bridge (bionic-entries below).
+const PREVIEW_CLIP = { user: 400, text: 400, think: 240, tool: 160, toolres: 160, ask: 300, answer: 200, review: 200, err: 200 };
+
+function previewEntries(s, n) {
+  const count = Math.min(Math.max(Number(n) || 20, 1), 60);
+  const out = [];
+  for (let i = s.events.length - 1; i >= 0 && out.length < count; i--) {
+    const e = s.events[i];
+    const max = PREVIEW_CLIP[e.kind];
+    if (!max) continue; // status, exit and friends are lifecycle, not conversation
+    const text = stripAnsi(String(e.text ?? '')).replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    out.push({ kind: e.kind, text: text.length > max ? `${text.slice(0, max)}…` : text, ts: e.ts || 0 });
+  }
+  return out.reverse();
 }
 
 function stripAnsi(s) {
@@ -3081,6 +3101,28 @@ async function handle(c, raw) {
         const r = await bionicOneShot(['--chat-status', t.project, t.sessionId]);
         if (!r.ok) throw new Error(r.error);
         return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort: String(r.effort ?? '') });
+      }
+      case 'entries': {
+        // Hold preview on the chat list: the last n conversation events of a bridge session, straight
+        // from its in-memory buffer (pushEvent keeps events even with nobody subscribed), oldest first.
+        const s = need(msg.id);
+        return reply({ t: 'entries', id: s.id, entries: previewEntries(s, msg.n) });
+      }
+      case 'bionic-entries': {
+        // Same preview for a Bionic chat that never ran through the bridge: one driver --entries page
+        // behind it (a node spawn, so seconds, not instant; the phone shows a loading line meanwhile).
+        // The driver pages newest-first; the preview wants oldest-first, so reverse.
+        const project = String(msg.project ?? '').trim();
+        const sessionId = String(msg.session ?? '').trim();
+        if (!project || !sessionId) throw new Error('Missing Bionic chat id');
+        const n = Math.min(Math.max(Number(msg.n) || 20, 1), 60);
+        const r = await bionicOneShot(['--entries', project, sessionId, String(n)], 60000);
+        if (!r.ok) throw new Error(r.error);
+        const entries = (Array.isArray(r.entries) ? r.entries : []).slice().reverse()
+          .map((e) => ({ kind: e && e.role === 'user' ? 'user' : 'text', text: String((e && e.text) ?? '').replace(/\s+/g, ' ').trim(), ts: Number(e && e.created) || 0 }))
+          .filter((e) => e.text)
+          .slice(-n);
+        return reply({ t: 'entries', entries });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {

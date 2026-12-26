@@ -548,6 +548,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     /** The last chat-status probe for this chat, any age, for instant seeds. */
     fun cachedChatStatus(id: String): JSONObject? = chatStatusCache[id]
 
+    /** The last few conversation events of a bridge session (the hold preview on the chat list). */
+    suspend fun entries(id: String, n: Int = 30): JSONArray =
+        request("entries", timeoutMs = 15_000) { put("id", id); put("n", n) }.getJSONArray("entries")
+
+    /** The same preview for a Bionic chat that never ran through the bridge (a driver one-shot is behind it). */
+    suspend fun bionicEntries(project: String, session: String, n: Int = 30): JSONArray =
+        request("bionic-entries", timeoutMs = 65_000) { put("project", project); put("session", session); put("n", n) }.getJSONArray("entries")
+
     suspend fun bionicRenameChat(project: String, session: String, name: String) {
         request("bionic-rename", timeoutMs = 45_000) { put("project", project); put("session", session); put("name", name) }
     }
