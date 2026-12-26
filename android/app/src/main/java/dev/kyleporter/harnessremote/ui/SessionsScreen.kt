@@ -415,19 +415,21 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         }
     }
 
-    // The generic delete does the right thing per harness: a Bionic chat is only closed on the bridge (it stays
-    // in Bionic on the PC); any other session is stopped and its transcript removed. The bridge then sends the
-    // new list, so the row goes away on its own.
+    // Delete means delete, everywhere (Kyle, 2026-12-27: "i dont understand why deleting on mobile doesnt
+    // also just delete on desktop"). A Bionic chat's row force-purges the chat in Bionic itself behind this
+    // confirm; any other session is stopped and its transcript removed. The automatic empty-chat dispose
+    // cleanup keeps its content guard (the 12/26 wipe); explicit deletes behind a confirm do not need one.
+    // The bridge then sends the new list, so the row goes away on its own.
     deleteTarget?.let { s ->
         val isBionic = s.harness == "bionic"
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
             containerColor = Surface,
-            title = { Text(if (isBionic) "Close chat?" else "Delete session?") },
+            title = { Text(if (isBionic) "Delete chat?" else "Delete session?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        if (isBionic) "Close this chat from the phone? The chat itself stays in Bionic on your PC."
+                        if (isBionic) "Stops the live session and deletes the chat here and in Bionic on your PC. It's gone from both. Files the agent changed stay as they are."
                         else "Stops the process if it is running and removes the transcript from the bridge. Files the agent changed stay as they are.",
                     )
                     Text(s.title, color = Gray, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -437,7 +439,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 TextButton(onClick = {
                     deleteTarget = null
                     scope.launch {
-                        runCatching { client.delete(s.id) }
+                        runCatching { if (isBionic) client.delete(s.id, dropBionic = true, force = true) else client.delete(s.id) }
                             .onSuccess { say("Deleted") }
                             .onFailure { say(it.message ?: "Could not delete the session") }
                     }
@@ -447,9 +449,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         )
     }
 
-    // Multi-select delete: one red/black confirm for the whole selection, then each row goes the way
-    // its kind expects (bridge session stopped and removed from the list, desktop-only chat deleted
-    // in Bionic). The bridge pushes the new list, so the rows leave on their own.
+    // Multi-select delete: one red/black confirm for the whole selection, then every row goes away here
+    // AND in Bionic (bridge rows force-purge their Bionic chat, desktop-only rows delete in Bionic), same
+    // rule as the per-row Delete. The bridge pushes the new list, so the rows leave on their own.
     if (deleteConfirm) {
         val rows = selectedRows.toList()
         AlertDialog(
@@ -458,11 +460,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             title = { Text("Delete ${rows.size} chat${if (rows.size == 1) "" else "s"}?") },
             text = {
                 Text(
-                    // Plain per-kind sentences (Kyle, 2026-12-27: the jargon version read as "what the
-                    // fuck does this even mean"): what dies here versus what survives on the PC.
-                    "Cancel leaves everything alone. Delete stops the live session and the card leaves this " +
-                        "list; the chat's copy in Bionic on your PC stays. Desktop-only chats, the ones with " +
-                        "no live session, are deleted in Bionic on your PC.",
+                    // Plain sentences (Kyle, 2026-12-27: the jargon version read as "what the fuck does
+                    // this even mean", then "why doesn't deleting on mobile delete on desktop"): delete
+                    // means gone from the phone list AND from Bionic on the PC.
+                    "Cancel leaves everything alone. Delete stops the live sessions and removes these " +
+                        "chats here and in Bionic on your PC. Gone from both.",
                 )
             },
             confirmButton = {
@@ -473,7 +475,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         for (row in rows) {
                             runCatching {
                                 when (row) {
-                                    is ChatRow.Bridge -> client.delete(row.s.id)
+                                    is ChatRow.Bridge -> client.delete(row.s.id, dropBionic = true, force = true)
                                     is ChatRow.Desktop -> client.bionicDeleteChat(row.project.id, row.chat.id, force = true)
                                 }
                             }.onSuccess { done++ }
