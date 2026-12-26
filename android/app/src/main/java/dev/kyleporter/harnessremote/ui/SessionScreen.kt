@@ -460,8 +460,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 val chat = s?.bionicSession.orEmpty()
                 hub.appScope.launch {
                     runCatching {
+                        // dropBionic lets the bridge resolve the chat id from its own record: a create-in
+                        // session learns its id from the driver's mapping file, so this snapshot can be a
+                        // second stale at dispose time and the Bionic chat would otherwise be orphaned.
                         if (project.isNotBlank() && chat.isNotBlank()) client.bionicDeleteChat(project, chat)
-                        else client.delete(id)
+                        else client.delete(id, dropBionic = true)
                     }
                 }
             }
