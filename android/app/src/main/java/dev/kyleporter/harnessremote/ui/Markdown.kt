@@ -117,7 +117,19 @@ private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?(?:\\)|$
 // copied out of source comments) is not a picture: left as text instead of a failed-image row that
 // reads "alt (could not be shown)".
 private fun looksLikeRealMediaUrl(url: String): Boolean =
-    url.isNotBlank() && url != "..." && !url.contains('<') && !url.contains('>') && !url.contains('…')
+    url.isNotBlank() && url != "..." && !url.contains('<') && !url.contains('>') && !url.contains('…') &&
+    !looksLikePlaceholderMediaId(url)
+
+// Placeholder attachment ids in prose (bionic-attached://id or //xxx.mp4 quoted in commit messages
+// and docs) pass the angle-bracket filter but are not pictures: /attached 404s on them and the chat
+// showed a dead "alt (could not be shown)" row. Real ids are hex-ish and at least six chars.
+private val placeholderMediaIdRe = Regex("^(?:id|ids|xxx|foo|bar|baz|abc|def|example|examples|placeholder|token|uuid|guid|sha|hash|test|tmp|temp|sample|your[-_]?id)$", RegexOption.IGNORE_CASE)
+
+private fun looksLikePlaceholderMediaId(url: String): Boolean {
+    if (!url.startsWith("bionic-attached://")) return false
+    val stem = url.substringAfter("bionic-attached://").substringBefore('/').substringBefore('?').substringBefore('.')
+    return stem.length < 6 || placeholderMediaIdRe.matches(stem)
+}
 
 private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
@@ -426,8 +438,10 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
             contentScale = ContentScale.Fit,
         )
     } else if (failed) {
+        // A picture whose bytes never arrive (purged attachment file, dead example id) shows its
+        // markdown source as plain text instead of a dead "alt (could not be shown)" row.
         Text(
-            (if (alt.isNotBlank()) alt else "Image") + " (could not be shown)",
+            "![${alt}](${url})",
             color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
         )
     } else {
