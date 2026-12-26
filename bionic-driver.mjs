@@ -104,6 +104,31 @@ function externalApiModelReasoning() {
     return map;
   } catch { return {}; }
 }
+// Chip hygiene on the phone: new-chat model chips are the enabled external entries plus whatever
+// existing chats still bind. A binding to a model LM Studio no longer serves (a purged pack, like
+// the old qwen3.8-27b) would otherwise linger as a chip forever, so a session-derived name only
+// survives while the model is still on offer: an enabled external entry, or an id in LM Studio's
+// server list. With the server down the list cannot be checked and indexed names hide (nothing
+// indexed could load anyway); external chips never depend on it.
+function lmStudioBase() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.harness-remote', 'config.json'), 'utf8'));
+    const u = typeof c.lmstudio === 'string' ? c.lmstudio : c.lmstudio && c.lmstudio.url;
+    if (u) return String(u).replace(/\/+$/, '').replace(/\/v1$/, '');
+  } catch {}
+  return 'http://127.0.0.1:1234';
+}
+let lmsIdsCache = null; // { at, ids: Set | null }: 30 s cache so a burst of lists costs one fetch
+async function lmsModelIds() {
+  if (lmsIdsCache && Date.now() - lmsIdsCache.at < 30000) return lmsIdsCache.ids;
+  let ids = null;
+  try {
+    const r = await fetch(`${lmStudioBase()}/api/v0/models`, { signal: AbortSignal.timeout(3000) });
+    if (r.ok) ids = new Set(((await r.json()).data || []).map((m) => String(m.id)));
+  } catch {}
+  lmsIdsCache = { at: Date.now(), ids };
+  return ids;
+}
 const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
@@ -3850,6 +3875,15 @@ async function oneShotWork() {
         sessionsByProject[p.projectIdentifier] = []; // e.g. a project whose folder is gone: list it, empty
       }
     }));
+    // Drop model bindings to models LM Studio no longer serves so they stop offering as chips.
+    const lmsIds = await lmsModelIds();
+    const extNames = new Set(externalApiModelNames());
+    for (const arr of Object.values(sessionsByProject)) {
+      for (const s of arr) {
+        if (!s.model || extNames.has(s.model)) continue;
+        if (!lmsIds || !lmsIds.has(s.model)) s.model = '';
+      }
+    }
     // One run-state snapshot per project, so the phone can show Running/Idle on chats it never opened.
     // The sessionRunStates signal pushes the current map on subscribe; 1.2s is plenty for four projects.
     runsCapture = new Map();
