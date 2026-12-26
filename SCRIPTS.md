@@ -14,7 +14,7 @@ Folder moved 2026-12-13: this project lives at `C:\Users\Kyle\Documents\AI Proje
 | Same, hidden + logged | `restart-bridge.cmd` | Wraps `restart-bridge-logged.ps1` with no window. |
 | Start the bridge with a visible console | `start-bridge.cmd` | Foreground, Ctrl+C to stop. |
 | Start the bridge hidden | `start-bridge-hidden.cmd` | What the Startup shortcut runs (via `run-hidden.vbs`). |
-| Start Bionic hidden with debug port 9222 | `start-bionic-hidden.ps1` | Also starts guard, window watcher, renderer warmer. Startup shortcut "Bionic (harness port)" runs this. |
+| Start Bionic hidden with the debug port (config `bionic.port`, default 9223) | `start-bionic-hidden.ps1` | Also starts guard, window watcher, renderer warmer. Startup shortcut "Bionic (harness port)" runs this. |
 | Bring the hidden Bionic window up | `bionic-show.ps1` | Desktop "Bionic" icon runs the compiled `bionic-show.exe` instead. |
 | Guard/injector up-check | `start-guard-if-down.ps1` | Idempotent; called by the bridge start scripts. |
 

@@ -4,7 +4,7 @@
 //
 // Usage:
 //   node bridge/bionic-reference.mjs [project-uuid | workspace-path]
-//   BIONIC_CDP_PORT=9222 node bridge/bionic-reference.mjs
+//   BIONIC_CDP_PORT=<port> node bridge/bionic-reference.mjs
 //
 // Prints: Bionic version, discovered webpack module ids (found by export name,
 // not hard-coded id), the live findSessions parameter schema, and the current
@@ -14,8 +14,20 @@
 // launch while it runs just focuses the existing window and cannot open the
 // port (single-instance lock).
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
 const CDP_HOST = '127.0.0.1';
-const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
+// Debug port: env > bionic.port in ~/.harness-remote/config.json > 9222 (same resolution as the driver).
+function configBionicPort() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.harness-remote', 'config.json'), 'utf8'));
+    const p = c && c.bionic && c.bionic.port;
+    return p ? String(p) : null;
+  } catch { return null; }
+}
+const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const PROJECTS_DIR = 'C:/Users/Kyle/.lmstudio/apps/bionic/projects';
 const DEFAULT_PROJECT = 'd49037d8-47f4-5808-9028-c707de117f8f';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

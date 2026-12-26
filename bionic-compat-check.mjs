@@ -28,7 +28,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
+// Debug port: env > bionic.port in ~/.harness-remote/config.json > 9222 (same resolution as the driver).
+function configBionicPort() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.harness-remote', 'config.json'), 'utf8'));
+    const p = c && c.bionic && c.bionic.port;
+    return p ? String(p) : null;
+  } catch { return null; }
+}
+const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const DRIVER = path.join(HERE, 'bionic-driver.mjs');
 const DEFAULT_SNAPSHOT = path.join(HERE, 'bionic-api-surface.json');
 

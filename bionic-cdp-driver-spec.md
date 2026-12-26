@@ -6,12 +6,14 @@ not guesses.
 
 ## Preconditions
 
-Bionic must be launched with `--remote-debugging-port=9222` (see bionic-cdp-test.cmd in this
-folder). A second instance cannot open the port while one is running (single-instance lock),
-so the running instance itself must be started with the flag.
+Bionic must be launched with `--remote-debugging-port=<port>` (see bionic-cdp-test.cmd in this
+folder). The port is `bionic.port` in `~/.harness-remote/config.json`; the fleet default is 9223
+since 2026-12-26 (a dead Bionic process kept 9222 bound, zombie socket). A second instance cannot
+open the port while one is running (single-instance lock), so the running instance itself must be
+started with the flag.
 
-- `http://127.0.0.1:9222/json/version` - browser info + ws debugger URL
-- `http://127.0.0.1:9222/json/list` - page targets; the agent window is
+- `http://127.0.0.1:<port>/json/version` - browser info + ws debugger URL
+- `http://127.0.0.1:<port>/json/list` - page targets; the agent window is
   `file:///.../renderer/index.html#/agent`, connect to its `webSocketDebuggerUrl`
 - Use Chrome DevTools Protocol `Runtime.evaluate` with `returnByValue: true, awaitPromise: true`
 
