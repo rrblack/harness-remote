@@ -133,27 +133,25 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
 
     val harness = harnesses.find { it.id == harnessId }
     val isBionic = harness?.id == "bionic"
-    var bCatalog by remember { mutableStateOf<BionicCatalog?>(null) }
-    var bProject by remember { mutableStateOf<String?>(null) }
-    var bModel by remember { mutableStateOf("") }
+    // Seed from the shared Bionic catalog the Chats list keeps warm: the screen is ready the instant
+    // it opens instead of waiting seconds on a fresh bionic-list round trip. A background fetch still
+    // runs underneath so projects or models added on the PC show up.
+    var bCatalog by remember { mutableStateOf<BionicCatalog?>(hub.bionicCatalog.value) }
+    var bProject by remember { mutableStateOf(hub.bionicCatalog.value?.projects?.firstOrNull()?.id) }
+    var bModel by remember { mutableStateOf(hub.bionicCatalog.value?.let { defaultNewChatModel(it) } ?: "") }
     var bEffort by remember { mutableStateOf("") }
     var bErr by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(isBionic) {
-        if (!isBionic || bCatalog != null) return@LaunchedEffect
+        if (!isBionic) return@LaunchedEffect
         runCatching { parseBionicList(client.bionicList()) }
             .onSuccess { c ->
-                bCatalog = c
-                bProject = c.projects.firstOrNull()?.id
-                // Start a new chat on Kyle's Basalt engine instead of a blank model (Bionic would fill
-                // its own default otherwise). Prefer the Qwen4 pack among the Basalt models on offer.
-                if (bModel.isEmpty()) {
-                    val offered = saneModelNames(c.sessionsByProject.values.flatten().map { it.model }, c.externalModels)
-                    val basalt = offered.filter { it.contains("Basalt", ignoreCase = true) }
-                    val pick = basalt.firstOrNull { it.contains("Qwen", ignoreCase = true) } ?: basalt.firstOrNull()
-                    if (pick != null) bModel = pick
-                }
+                val sorted = c.copy(projects = c.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
+                bCatalog = sorted
+                hub.bionicCatalog.value = sorted // keep the shared cache fresh for the Chats list and Projects tab
+                if (bProject == null) bProject = sorted.projects.firstOrNull()?.id
+                if (bModel.isEmpty()) bModel = defaultNewChatModel(sorted)
             }
-            .onFailure { bErr = it.message ?: "Could not read Bionic's projects" }
+            .onFailure { if (bCatalog == null) bErr = it.message ?: "Could not read Bionic's projects" }
     }
     // A level the selected model would drop for a new chat is never offered selected.
     LaunchedEffect(bEffort, bModel, bCatalog, harness) {
@@ -522,6 +520,14 @@ private fun pathCrumbs(path: String): List<Pair<String, String>> {
         }
         part to acc
     }
+}
+
+// Start a new chat on Kyle's Basalt engine instead of a blank model (Bionic would fill its own
+// default otherwise). Prefer the Qwen4 pack among the Basalt models on offer.
+private fun defaultNewChatModel(c: BionicCatalog): String {
+    val offered = saneModelNames(c.sessionsByProject.values.flatten().map { it.model }, c.externalModels)
+    val basalt = offered.filter { it.contains("Basalt", ignoreCase = true) }
+    return basalt.firstOrNull { it.contains("Qwen", ignoreCase = true) } ?: basalt.firstOrNull() ?: ""
 }
 
 @Composable
