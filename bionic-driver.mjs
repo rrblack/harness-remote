@@ -2683,6 +2683,12 @@ const STANDING_ALLOW = [
   { re: /\bGet-Process\b/i, why: 'process inspection' },
   { re: /\btasklist\b/i, why: 'process list' },
   { re: /\bGet-NetTCPConnection\b/i, why: 'port/connection check' },
+  // Process kills (Kyle 2026-12-27): allowed all the time, guard on. A killed program is the most
+  // recoverable thing on the PC: the app restarts, unsaved work inside it is the only real cost, and
+  // a reboot always recovers the rest; Windows protects the truly critical processes on its own.
+  // The catastrophic tools and the system32 hard deny still apply, and a kill bundled with another
+  // uncovered risky operation still goes to the reviewer (standingAllow's per-part rule).
+  { re: /(?:^|[\s;&|{(])(taskkill|pkill|killall|stop-process|spps|kill)(\.exe)?\b/i, why: 'process kill (allowed all the time, Kyle)' },
 ];
 // Why it is safe: a command qualifies only when EVERY part the risk analyzer flags is itself covered by a
 // standing pattern (unflagged parts are risk-free by definition); a risky part that no pattern covers keeps
