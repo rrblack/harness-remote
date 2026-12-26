@@ -455,6 +455,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // on the way out. A Bionic chat is deleted in Bionic itself too, so an aborted chat never litters
     // the desktop chat list; other harnesses just drop their bridge session. The route guard keeps a
     // rotation or re-composition from counting as "left".
+    // Grace + re-check (2026-12-26 fix): the replay can still be in flight when Kyle backs out, and the
+    // old code read the events once at dispose, so a chat whose replay had not landed yet looked empty
+    // and got deleted (that is how the "Harness Remote App Image Display Update" chat was wiped). Now
+    // the delete waits 1.5 s, re-checks the route and the events, and goes out without the force flag:
+    // the bridge keeps a Bionic chat that still carries entries no matter what the snapshot says.
     DisposableEffect(id) {
         onDispose {
             val route = hub.route.value
@@ -464,12 +469,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 val project = s?.bionicProject.orEmpty()
                 val chat = s?.bionicSession.orEmpty()
                 hub.appScope.launch {
-                    runCatching {
-                        // dropBionic lets the bridge resolve the chat id from its own record: a create-in
-                        // session learns its id from the driver's mapping file, so this snapshot can be a
-                        // second stale at dispose time and the Bionic chat would otherwise be orphaned.
-                        if (project.isNotBlank() && chat.isNotBlank()) client.bionicDeleteChat(project, chat)
-                        else client.delete(id, dropBionic = true)
+                    delay(1500)
+                    val r2 = hub.route.value
+                    val backAgain = r2 is Route.Session && r2.id == id
+                    val userNow = events.any { it.kind == "user" }
+                    if (!backAgain && !userNow) {
+                        runCatching {
+                            // dropBionic lets the bridge resolve the chat id from its own record: a create-in
+                            // session learns its id from the driver's mapping file, so this snapshot can be a
+                            // second stale at dispose time and the Bionic chat would otherwise be orphaned.
+                            // No force flag: the bridge keeps the chat when it still has entries.
+                            if (project.isNotBlank() && chat.isNotBlank()) client.bionicDeleteChat(project, chat)
+                            else client.delete(id, dropBionic = true)
+                        }
                     }
                 }
             }
@@ -1218,17 +1230,17 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
                 SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
-                // Action row under the reply (Kyle's spec): copy the whole message, then fork it into
-                // a new chat, then the timestamp at the far end of the row.
+                // Action row under the reply (Kyle's spec): the timestamp sits at the far left of the
+                // row, then copy the whole message, then fork it into a new chat.
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val stamp = fmtTs(item.ts)
+                    if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
                     IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
                     }
                     IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(34.dp)) {
                         Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
                     }
-                    val stamp = fmtTs(item.ts)
-                    if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(start = 2.dp))
                 }
             }
         }
