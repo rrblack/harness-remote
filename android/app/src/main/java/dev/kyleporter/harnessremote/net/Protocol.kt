@@ -382,6 +382,9 @@ data class BionicCatalog(
     val sessionsByProject: Map<String, List<BionicChat>>,
     val effortLevels: List<String> = emptyList(),
     val externalModels: List<String> = emptyList(),
+    /** [localModels]: ids LM Studio's server serves right now (llm/vlm), so the phone can offer a
+     *  new chat the local models (a GGUF pack, say) instead of only what existing chats bind. */
+    val localModels: List<String> = emptyList(),
     /** Per-model reasoning tiers as Bionic's settings define them; the effort chips follow the model. */
     val modelReasoning: Map<String, List<String>> = emptyMap(),
 )
@@ -391,6 +394,11 @@ fun BionicCatalog.levelsFor(model: String): List<String>? = modelReasoning[model
 
 /** Used when neither bionic-list nor hello has said which levels Bionic accepts: levels every Bionic takes. */
 val BIONIC_FALLBACK_EFFORTS = listOf("low", "medium", "high")
+
+/** The chips the New session and settings model pickers offer: enabled external models, the local
+ *  models LM Studio serves, and in-use bindings that still look like live indexed ids. */
+fun BionicCatalog.offeredModels(): List<String> =
+    saneModelNames(sessionsByProject.values.flatten().map { it.model }, externalModels + localModels)
 
 /**
  * Model names worth offering as chips: Bionic's enabled external API models, plus in-use names that
@@ -415,5 +423,5 @@ fun parseBionicList(o: JSONObject): BionicCatalog {
             jo.optJSONArray(k)?.strings()?.ifEmpty { null }?.let { k to it }
         }?.toMap()
     }.orEmpty()
-    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings(), reasoning)
+    return BionicCatalog(projects, chats, o.optJSONArray("effortLevels").strings(), o.optJSONArray("externalModels").strings(), o.optJSONArray("localModels").strings(), reasoning)
 }

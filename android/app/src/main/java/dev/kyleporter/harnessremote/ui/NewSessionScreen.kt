@@ -64,7 +64,7 @@ import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.levelsFor
-import dev.kyleporter.harnessremote.net.saneModelNames
+import dev.kyleporter.harnessremote.net.offeredModels
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.ModelCatalog
 import dev.kyleporter.harnessremote.net.providerLabel
@@ -341,7 +341,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                             }
                         }
                         Section("Model (optional)")
-                        val offered = saneModelNames(bc.sessionsByProject.values.flatten().map { it.model }, bc.externalModels)
+                        val offered = bc.offeredModels()
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             offered.forEach { m ->
                                 FilterChip(
@@ -538,7 +538,7 @@ private fun BionicCatalog.defaultProjectId(): String? =
 // Start a new chat on Kyle's Basalt engine instead of a blank model (Bionic would fill its own
 // default otherwise). Prefer the Qwen4 pack among the Basalt models on offer.
 private fun defaultNewChatModel(c: BionicCatalog): String {
-    val offered = saneModelNames(c.sessionsByProject.values.flatten().map { it.model }, c.externalModels)
+    val offered = c.offeredModels()
     val basalt = offered.filter { it.contains("Basalt", ignoreCase = true) }
     return basalt.firstOrNull { it.contains("Qwen", ignoreCase = true) } ?: basalt.firstOrNull() ?: ""
 }
