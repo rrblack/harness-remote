@@ -93,6 +93,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Edit
@@ -423,7 +424,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
-    val composerFocus = remember { FocusRequester() } // the swirl drops a message's text here and focuses it
+    val composerFocus = remember { FocusRequester() } // the undo arrow drops a message's text here and focuses it
     var error by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var sidePanel by remember { mutableStateOf(false) } // the chat options panel: artifacts and Delete chat
@@ -557,7 +558,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
-    // The swirl on a user bubble: its text goes back to the composer and the chat reverts to just before
+    // The undo arrow on a user bubble: its text goes back to the composer and the chat reverts to just before
     // it. The bridge truncates its transcript and tells the phone (the list filters down and rebuilds);
     // the driver rolls Bionic's own copy back in parallel, queued ahead of any resend that follows.
     fun revertUserMessage(user: Item.User) {
@@ -1118,9 +1119,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     item.files.forEachIndexed { i, name -> FileChip(name, item.fileSizes.getOrNull(i)) }
                 }
             }
-            // The swirl reverts the chat to just before this message and puts its text back in the
-            // composer (like Bionic desktop). It sits UNDER the bubble, right-aligned, so the message
-            // never reads as unsent; a photo-only send just gets the swirl alone below the photos.
+            // The undo arrow reverts the chat to just before this message and puts its text back in
+            // the composer (like Bionic desktop). It sits UNDER the bubble, right-aligned, so the
+            // message never reads as unsent; a photo-only send just gets the arrow alone below the
+            // photos. Undo, not Refresh: a refresh symbol reads as "resend because it failed".
             if (item.text.isNotBlank()) SelectionContainer {
                 Text(
                     item.text,
@@ -1130,7 +1132,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 )
             }
             IconButton(onClick = { onRevert(item) }, modifier = Modifier.padding(top = 2.dp).size(34.dp)) {
-                Icon(Icons.Filled.Refresh, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
