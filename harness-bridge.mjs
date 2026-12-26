@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.57';
+const VERSION = '1.5.58';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -3079,7 +3079,22 @@ async function handle(c, raw) {
         return reply({ t: 'ok' });
       }
       case 'files': return reply({ t: 'files', ...listSessionFiles(need(msg.id)) });
-      case 'delete': deleteSession(need(msg.id)); return reply({ t: 'ok' });
+      case 'delete': {
+        const s = need(msg.id);
+        // Aborted-empty-chat cleanup asks for the Bionic chat to go too: the phone's session snapshot can
+        // miss the chat id at dispose time (a create-in session learns it from the driver's mapping file),
+        // so resolve the target from the bridge's own record here. Side-panel closes do not set the flag,
+        // so those chats stay in Bionic on purpose.
+        if (msg.dropBionic && s.harness === 'bionic') {
+          const b = resolveBionicSession(s);
+          if (b && b.sessionId) {
+            try { await bionicOneShot(['--delete-session', b.project, b.sessionId]); }
+            catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
+          }
+        }
+        deleteSession(s);
+        return reply({ t: 'ok' });
+      }
       case 'ping': return reply({ t: 'pong' });
       default: throw new Error(`Unknown message type: ${msg.t}`);
     }
