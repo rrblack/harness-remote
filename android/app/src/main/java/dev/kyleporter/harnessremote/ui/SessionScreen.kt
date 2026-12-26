@@ -99,6 +99,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CallSplit
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Menu
@@ -935,7 +936,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 },
                 actions = {
                     if (session?.busy == true) {
-                        IconButton(onClick = { act { client.stop(id) } }) { Icon(Icons.Filled.Close, "Stop", tint = Red) }
+                        IconButton(onClick = { act { client.stop(id) } }) { Icon(Icons.Filled.Stop, "Stop", tint = Red) }
                     }
                     if (interactive && session?.state == "exited") {
                         IconButton(onClick = { act { client.restart(id) } }) { Icon(Icons.Filled.Refresh, "Restart") }

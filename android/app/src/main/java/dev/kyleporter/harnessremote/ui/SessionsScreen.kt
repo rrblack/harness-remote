@@ -460,11 +460,12 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             title = { Text("Delete ${rows.size} chat${if (rows.size == 1) "" else "s"}?") },
             text = {
                 Text(
-                    // Plain sentences (Kyle, 2026-12-27: the jargon version read as "what the fuck does
-                    // this even mean", then "why doesn't deleting on mobile delete on desktop"): delete
-                    // means gone from the phone list AND from Bionic on the PC.
-                    "Cancel leaves everything alone. Delete stops the live sessions and removes these " +
-                        "chats here and in Bionic on your PC. Gone from both.",
+                    // Plain sentences (Kyle, 2026-12-27: jargon read as "what the fuck does this even
+                    // mean", then "why doesn't deleting on mobile delete on desktop", then "you dont need
+                    // to say what cancel does. people arent tht fucking dumb mate"): delete means gone
+                    // from the phone list AND from Bionic on the PC; the Cancel button speaks for itself.
+                    "Delete stops the live sessions and removes these chats here and in Bionic on your " +
+                        "PC. Gone from both.",
                 )
             },
             confirmButton = {
