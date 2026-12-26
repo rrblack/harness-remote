@@ -26,6 +26,8 @@ Log ("started hidden: {0}" -f $node)
 # Bring the Bionic guard back too (hidden; no-op when it already runs). Own console, so nothing
 # downstream inherits this caller's stdout handle and outlives the script (the old foreground nested
 # powershell kept the caller's pipe open and read as a hung restart).
-Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $base 'start-guard-if-down.ps1') -WindowStyle Hidden
+# Quoted -File path: Start-Process does not quote ArgumentList elements (spaces split the path).
+$guardScript = '"{0}"' -f (Join-Path $base 'start-guard-if-down.ps1')
+Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $guardScript -WindowStyle Hidden
 Log 'guard check done'
 exit 0

@@ -26,7 +26,8 @@
 // extension_ui_request / extension_error / response), so the bridge's existing rpc code path
 // works unchanged. One long-lived process per bridge session, like pi.
 //
-// How it reaches Bionic: Bionic must be started with --remote-debugging-port=9222. The driver
+// How it reaches Bionic: Bionic must be started with --remote-debugging-port=<bionic.port from
+// ~/.harness-remote/config.json, default 9222>. The driver
 // attaches to the renderer over the Chrome DevTools Protocol, finds Bionic's own session client
 // inside the webpack bundle BY EXPORT NAME (module ids change between Bionic builds), and opens
 // the same "multiplexedNGSessions" tunnel the Bionic UI uses. Every request is validated against
@@ -36,7 +37,8 @@
 // stdout carries JSON records only. stderr is shown to the phone user as error text, so it is
 // kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
 //
-// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222), VIBE_HOME (folder of claude_cli.py, for the live
+// Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222; bionic.port in config.json overrides the
+// default), VIBE_HOME (folder of claude_cli.py, for the live
 // Claude work log; default ~/Documents/AI Projects/Coding Harness), BIONIC_PROJECTS_DIR
 // (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
 // HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
@@ -61,11 +63,22 @@ import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 
 const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
-const CDP_PORT = process.env.BIONIC_CDP_PORT || '9222';
+// Port resolution: env override > bionic.port in ~/.harness-remote/config.json > 9222. The config
+// key is the fleet-wide source of truth (the bridge's startBionic() reads it too). It moved
+// 9222 -> 9223 on 2026-12-26: a dead Bionic process kept 9222 bound (zombie socket, EADDRINUSE)
+// and the holder could not be found, so every route now follows the config instead.
+function configBionicPort() {
+  try {
+    const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.harness-remote', 'config.json'), 'utf8'));
+    const p = c && c.bionic && c.bionic.port;
+    return p ? String(p) : null;
+  } catch { return null; }
+}
+const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'approve-by-req', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -91,7 +104,7 @@ function externalApiModelReasoning() {
     return map;
   } catch { return {}; }
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'approve-by-req'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'side-chat'].includes(MODE);
@@ -548,6 +561,27 @@ const AGENT = String.raw`(function (ID, BINDING) {
   };
 
   A.paramKeys = (ns, name) => { try { const ep = A.ns[ns].iface.rpcEndpoints.get(name); return Object.keys(shapeOf(ep.parameter)); } catch (e) { return ['err: ' + e.message]; } };
+  A.paramSchema = (ns, name, depth) => {
+    const field = (z, d) => {
+      const def = zdef(z);
+      const t = ztype(z);
+      const u = unwrap(z);
+      const it = ztype(u);
+      const opts = optionsOf(z).map((o) => ztype(unwrap(o)) || ztype(o)).filter(Boolean);
+      const f = { type: t || it, inner: it, optional: t === 'optional' || t === 'nullish' || t === 'default' || !!(def && def.optional) };
+      if (opts.length) f.opts = opts;
+      if (d > 0) {
+        const innerShape = shapeOf(u);
+        if (innerShape && Object.keys(innerShape).length) f.fields = schemaShape(innerShape, d - 1);
+      }
+      return f;
+    };
+    const schemaShape = (shape, d) => { const out = {}; for (const [k, z] of Object.entries(shape)) out[k] = field(z, d); return out; };
+    try {
+      const ep = A.ns[ns].iface.rpcEndpoints.get(name);
+      return schemaShape(shapeOf(ep.parameter), typeof depth === 'number' ? depth : 2);
+    } catch (e) { return { err: String(e && e.message) }; }
+  };
   A.probeDialog = () => {
     const hits = [];
     try {
@@ -978,7 +1012,7 @@ function replayEntries(entries) {
     const m = e.message;
     if (m.role === 'user') {
       const t = userText(m);
-      if (t) { out({ type: 'user_message', text: t }); last = null; }
+      if (t) { out({ type: 'user_message', text: t, entryId: e.id }); last = null; }
     } else if (m.role === 'assistant') {
       for (const p of m.parts || []) {
         if (!p) continue;
@@ -1648,9 +1682,14 @@ function onEntry(e) {
   if (e.type !== 'message' || !e.message) return;
   const msg = e.message;
   if (msg.role === 'user' && MODE !== 'folder' && !e.hidden) {
-    // Typed in the Bionic app on the PC: show it on the phone too.
+    // Typed in the Bionic app on the PC: show it on the phone too. A message the phone itself sent is
+    // already on the phone (the bridge pushed it), so it is not echoed as a new event; instead it gets a
+    // user_entry so the bridge can pin the Bionic entry id onto that event for an exact later revert.
     const t = userText(msg);
-    if (t && !isOwn(t)) out({ type: 'user_message', text: t });
+    if (t) {
+      if (isOwn(t)) out({ type: 'user_entry', text: t, entryId: e.id });
+      else out({ type: 'user_message', text: t, entryId: e.id });
+    }
     return;
   }
   if (msg.role === 'tool') {
@@ -3608,8 +3647,58 @@ function onLine(line) {
       queue(() => { if (run.active) afterSettle = null; abortRun(); });
       return;
     case 'extension_ui_response': queue(() => onAnswer(msg)); return;
+    case 'revert-message': queue(() => revertToMessage(msg)); return;
     case 'set_thinking_level': return; // Bionic keeps its own reasoning setting (phase 2)
     default: out({ type: 'response', success: false, command: String(msg.type), error: `Bionic mode does not support "${msg.type}"` });
+  }
+}
+
+// Find the Bionic entry a revert targets: by entry id when the phone has one, else the newest user
+// message whose text matches. The phone's own bubbles carry the text it typed; Bionic may have appended
+// "Attached file/image" lines to the stored text, so a prefix match is allowed as well as an exact one.
+async function resolveRevertTarget(entryId, text) {
+  const sc = scope();
+  const want = norm(text || '');
+  let cursor = null;
+  for (let page = 0; page < 12; page++) {
+    const res = await agent('entriesPage', sc, bionic.sessionId, cursor, 200);
+    const entries = res.entries || [];
+    for (const e of entries) {
+      if (e.type !== 'message' || !e.message || e.message.role !== 'user' || e.hidden) continue;
+      if (entryId) { if (e.id === entryId) return e; continue; }
+      if (!want) continue;
+      const t = norm(userText(e.message));
+      if (t === want || t.startsWith(want)) return e;
+    }
+    if (!res.hasMoreBefore || !entries.length) break;
+    cursor = entries.reduce((a, b) => (ts(b) < ts(a) ? b : a)).id; // oldest on this page = next cursor back
+  }
+  return null;
+}
+
+// Revert the chat to just before a user message: Bionic drops that message and everything after it
+// (rollbackSession; the entryId guard wants the message's own previousId, verified live), and the phone
+// has already put the text back in its composer. The bridge truncates its copy of the transcript too.
+async function revertToMessage(msg) {
+  const entryId = typeof msg.entryId === 'string' ? msg.entryId.trim() : '';
+  const text = typeof msg.text === 'string' ? msg.text : '';
+  const ok = await ensureAttached();
+  if (!ok) { out({ type: 'response', success: false, command: 'revert-message', error: lastAttachError || 'Bionic is not connected' }); return; }
+  if (!bionic.sessionId) { out({ type: 'response', success: false, command: 'revert-message', error: 'No chat is attached' }); return; }
+  try {
+    const target = await resolveRevertTarget(entryId, text);
+    if (!target) { out({ type: 'response', success: false, command: 'revert-message', error: 'That message is no longer in this chat' }); return; }
+    await agent('rpc', 'rollbackSession', {
+      ...scope(), sessionId: bionic.sessionId,
+      userMessageEntryId: target.id,
+      entryId: target.previousId || null,
+      restoredUserDraft: target.rawMessage || { type: 'doc', content: [] },
+      allowDiscardingAssistantResponse: true,
+      restoreToNewComposerIfOccupied: false,
+    });
+    out({ type: 'response', success: true, command: 'revert-message' });
+  } catch (e) {
+    out({ type: 'response', success: false, command: 'revert-message', error: (e && e.message) || String(e) });
   }
 }
 
@@ -3711,6 +3800,11 @@ async function oneShotWork() {
   if (MODE === 'probe-rpc') {
     return { sessions: await agent('rpcNames', 'sessions'), projects: await agent('rpcNames', 'projects'), launcher: await agent('rpcNames', 'launcher') };
   }
+  if (MODE === 'rpc-schema') {
+    const [ns, name] = MARG;
+    if (!ns || !name) throw new Error('Usage: --rpc-schema <ns> <name>');
+    return { schema: await agent('paramSchema', ns, name) };
+  }
   if (MODE === 'surface') {
     return { surface: await agent('surface') };
   }
@@ -3769,6 +3863,60 @@ async function oneShotWork() {
     return {
       messages: messages.map((e) => ({ role: e.message.role, parts: (e.message.parts || []).map((p) => p && p.type).filter(Boolean) })),
     };
+  }
+  if (MODE === 'entries') {
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --entries <projectId> <sessionId> [count]');
+    const count = Math.min(Number(extra) || 100, 200);
+    const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, count);
+    let head = null;
+    try { head = await agent('rpc', 'getCurrentHeadEntryId', { device, projectIdentifier, sessionId }); } catch (e) { head = 'err: ' + e.message; }
+    const msgs = (page.entries || []).filter((e) => e && e.type === 'message' && e.message && !e.hidden);
+    // Page order is newest-first; keep it so the tail of the conversation is the head of the list.
+    return {
+      head,
+      order: 'newest-first',
+      hasMoreBefore: !!page.hasMoreBefore,
+      entries: msgs.map((e) => {
+        const m = e.message;
+        let text = '';
+        if (m.role === 'user') text = userText(m);
+        else if (m.role === 'assistant') text = (m.parts || []).filter((p) => p && p.type === 'text').map((p) => p.text || '').join(' ');
+        else text = `[${m.role || '?'}]`;
+        return { id: e.id, role: m.role, created: ts(e), text: text.replace(/\s+/g, ' ').slice(0, 2000) };
+      }),
+    };
+  }
+  if (MODE === 'entry-raw') {
+    if (!projectIdentifier || !sessionId || !String(MARG[2] || '').trim()) throw new Error('Usage: --entry-raw <projectId> <sessionId> <entryId>');
+    const want = String(MARG[2]).trim();
+    const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, 200);
+    const e = (page.entries || []).find((x) => x && x.id === want);
+    if (!e) return { error: 'entry not found on the first page', want };
+    return { entry: e };
+  }
+  if (MODE === 'rollback') {
+    if (!projectIdentifier || !sessionId || !String(MARG[2] || '').trim()) throw new Error('Usage: --rollback <projectId> <sessionId> <userMessageEntryId> [entryId|-|prev]');
+    const userMessageEntryId = String(MARG[2]).trim();
+    const entryArg = MARG[3] === undefined ? '-' : String(MARG[3]).trim();
+    const sc = { device, projectIdentifier };
+    // Fetch the target user entry so the restored draft matches its rawMessage exactly and we know its previousId.
+    let rawMessage = null, previousId = null;
+    try {
+      const page = await agent('entriesPage', sc, sessionId, null, 200);
+      const e = (page.entries || []).find((x) => x && x.id === userMessageEntryId);
+      if (e) { rawMessage = e.rawMessage || null; previousId = e.previousId || null; }
+    } catch {}
+    const entryId = entryArg === 'prev' ? previousId : (entryArg === '-' || entryArg === 'null') ? null : entryArg;
+    const params = {
+      device, projectIdentifier, sessionId,
+      userMessageEntryId,
+      entryId,
+      restoredUserDraft: rawMessage || { type: 'doc', content: [] },
+      allowDiscardingAssistantResponse: true,
+      restoreToNewComposerIfOccupied: false,
+    };
+    const r = await agent('rpc', 'rollbackSession', params);
+    return { rollback: { userMessageEntryId, entryIdArg: entryArg, entryId, previousId, hadRawMessage: !!rawMessage, result: r === undefined ? null : r } };
   }
   if (MODE === 'side-chat') {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --side-chat <projectId> <sessionId> [entryId]');

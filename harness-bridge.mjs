@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.54';
+const VERSION = '1.5.55';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1215,7 +1215,19 @@ function piRecordHandler(s, p) {
           (s.attachments ??= {})[o.id] = { fileName: String(o.fileName || ''), fileSha256Base64: o.fileSha256Base64, fileSizeBytes: Number(o.fileSizeBytes) || 0 };
         }
         return;
-      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? '') }); return;
+      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}) }); return;
+      case 'user_entry': {
+        // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
+        // and the driver suppresses its echo. Pin the Bionic entry id onto the newest user event that has
+        // none yet, so a later revert of that message can target it exactly instead of matching its text.
+        const eid = String(o.entryId ?? '');
+        if (!eid) return;
+        for (let i = s.events.length - 1; i >= 0; i--) {
+          const ev = s.events[i];
+          if (ev.kind === 'user' && !ev.entryId) { ev.entryId = eid; scheduleSave(); markTranscript(s); break; }
+        }
+        return;
+      }
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
       case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
@@ -2995,6 +3007,36 @@ async function handle(c, raw) {
         if (cid && s.recentCids?.includes(cid)) return reply({ t: 'ok', duplicate: true });
         sendToSession(s, text, images, thumbs, msg.interrupt === true, files);
         if (cid) s.recentCids = [...(s.recentCids || []).slice(-49), cid];
+        return reply({ t: 'ok' });
+      }
+      case 'revert-message': {
+        // The phone sent a message's text back to its composer (the swirl on a user bubble). Drop that
+        // message and everything after it from this transcript, tell the phone so it rebuilds the chat from
+        // the shorter list, and have the driver roll Bionic's own copy back in parallel. The driver's queue
+        // keeps the rollback ahead of a resend that follows right away.
+        const s = need(msg.id);
+        const seq = Number(msg.seq) || 0;
+        const text = String(msg.text ?? '');
+        const entryId = typeof msg.entryId === 'string' ? msg.entryId : '';
+        let target = seq ? s.events.find((e) => e.kind === 'user' && e.seq === seq) : null;
+        if (!target) {
+          const want = text.replace(/\s+/g, ' ').trim();
+          target = [...s.events].reverse().find((e) => e.kind === 'user' && (!want || e.text.replace(/\s+/g, ' ').trim() === want));
+        }
+        if (!target) throw new Error('That message is no longer in this chat');
+        const fromSeq = target.seq;
+        s.events = s.events.filter((e) => e.seq < fromSeq);
+        // The entries this removed are gone from the transcript: a driver that respawns later must catch
+        // up from here, not re-deliver what the revert just dropped.
+        s.bionicSyncedAt = Date.now();
+        markTranscript(s);
+        scheduleSave();
+        for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'truncated', id: s.id, fromSeq });
+        const h = harnessList().find((x) => x.id === s.harness);
+        if (h && h.mode === 'rpc') {
+          const p = procs.get(s.id) || startProcess(s, h, null);
+          if (p) rpcWrite(p, { type: 'revert-message', entryId: entryId || target.entryId || '', text: target.text });
+        }
         return reply({ t: 'ok' });
       }
       case 'set-model': setModel(need(msg.id), msg.model, msg.provider); return reply({ t: 'ok' });
