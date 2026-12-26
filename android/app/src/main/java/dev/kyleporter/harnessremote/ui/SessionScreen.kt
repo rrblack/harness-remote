@@ -943,7 +943,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             },
             onEffort = { level -> act { client.setEffort(id, level) } },
             onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
-            onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated") } } else null,
+            onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated"); hub.rememberEffort(session?.model.orEmpty(), level) } } else null,
             bionicApprovalMode = if (isBionic) bionicApprovalNow else "",
             bionicCurrentEffort = if (isBionic) bionicEffortNow else "",
             showReviewer = harness.mode == "rpc" && !isBionic,

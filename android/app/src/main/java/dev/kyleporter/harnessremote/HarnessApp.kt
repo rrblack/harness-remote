@@ -96,6 +96,15 @@ class Hub(private val app: Application) {
     /** The Bionic project/chat catalog, shared by the Chats flat list and the Projects tab so neither refetches on every visit. */
     val bionicCatalog = MutableStateFlow<dev.kyleporter.harnessremote.net.BionicCatalog?>(null)
 
+    /** The effort level Kyle last picked for a model (New Session chips or a chat's settings), so a
+     *  new chat preselects his usual effort instead of Bionic's default. Keyed by model: the effort
+     *  levels differ per model. */
+    fun rememberEffort(model: String, effort: String) {
+        if (model.isBlank() || effort.isBlank()) return
+        prefs.edit().putString("lastEffort:$model", effort).apply()
+    }
+    fun lastEffortFor(model: String): String = if (model.isBlank()) "" else prefs.getString("lastEffort:$model", "").orEmpty()
+
     @Volatile var foreground = false
 
     init {
