@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
  * Rename a chat: prefilled with the current name (selected), the keyboard's Done submits, and the dialog
  * stays open with a spinner on the button while the rename runs. A failure is shown inline so the user can
  * fix the name and retry, unless [onFailure] is given: then the dialog hands the message to the caller.
- * Shared by the Bionic hub and the main session list.
+ * Shared by the Bionic hub, the main session list and the computer list (its title says what is renamed).
  */
 @Composable
 fun RenameChatDialog(
@@ -43,6 +43,7 @@ fun RenameChatDialog(
     onDismiss: () -> Unit,
     failText: String = "Could not rename the chat",
     onFailure: ((String) -> Unit)? = null,
+    title: String = "Rename chat",
 ) {
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(TextFieldValue(current, TextRange(0, current.length))) }
@@ -73,7 +74,7 @@ fun RenameChatDialog(
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
         containerColor = Surface,
-        title = { Text("Rename chat") },
+        title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(

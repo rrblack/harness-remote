@@ -87,7 +87,10 @@ fun SessionSettingsDialog(
     var failed by remember { mutableStateOf<String?>(null) }
     var approvalSel by remember { mutableStateOf<String?>(null) }
     var bionicEffortSel by remember { mutableStateOf<String?>(null) } // optimistic highlight for the effort chips
-    var bionicCatalog by remember { mutableStateOf<BionicCatalog?>(null) }
+    // Seed from the last bionic-list the client saw (SessionsScreen fills it on connect), so the
+    // chips and effort tiers are there on the first frame; the fetch below refreshes behind the seed
+    // and only reports an error when there was nothing to seed from.
+    var bionicCatalog by remember { mutableStateOf(client.cachedBionicList()?.let { runCatching { parseBionicList(it) }.getOrNull() }) }
     var bionicModelsErr by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
         runCatching { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
@@ -96,7 +99,7 @@ fun SessionSettingsDialog(
         if (!bionic) return@LaunchedEffect
         runCatching { parseBionicList(client.bionicList()) }
             .onSuccess { bionicCatalog = it }
-            .onFailure { bionicModelsErr = it.message ?: "Could not read Bionic's models" }
+            .onFailure { if (bionicCatalog == null) bionicModelsErr = it.message ?: "Could not read Bionic's models" }
     }
     val chipColors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f))
 
