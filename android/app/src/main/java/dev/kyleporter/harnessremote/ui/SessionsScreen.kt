@@ -205,6 +205,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     Tab(selected = tab == 0, onClick = { hub.homeTab.value = 0 }, text = { Text("Chats") })
                     Tab(selected = tab == 1, onClick = { hub.homeTab.value = 1 }, enabled = bionic, text = { Text("Projects") })
                 }
+                // The LINE-style card a held row shows (set in onHoldStart, cleared on lift). It was
+                // defined but never called from here until 1.6.65, so holding only ever vibrated.
+                holdPreview?.let { data -> HoldPreviewOverlay(data, onDismiss = { holdPreview = null }) }
                 if (tab == 1 && bionic) {
                     BionicScreen(hub, client, embedded = true)
                 } else if (rows.isEmpty()) {
@@ -454,7 +457,8 @@ private const val HOLD_SLOP_PX = 24f
  * Tap fires onTap once the finger lifts quickly. Holding about 400 ms without moving fires
  * onHoldStart once and keeps firing onHoldEnd when the finger lifts, so the caller can show a
  * LINE-style preview for exactly as long as the row is held. Scrolling or dragging cancels both.
- * Events after the hold starts are consumed so an inner clickable cannot also fire a tap.
+ * An event an inner clickable consumed (the 3-dot menu) is never a row tap: the child owns that
+ * gesture. Events after the hold starts are consumed so an inner clickable cannot fire either.
  */
 private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onHoldEnd: () -> Unit): Modifier =
     pointerInput(onTap, onHoldStart, onHoldEnd) {
@@ -467,8 +471,11 @@ private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onH
                     val ev = awaitPointerEvent()
                     val ch = ev.changes.firstOrNull() ?: continue
                     when {
-                        ev.type == PointerEventType.Release -> result = 1
+                        // Consumed first: a tap on the row's 3-dot menu is taken by the IconButton
+                        // (the Main pass runs child before parent), and the row must not also fire
+                        // onTap and navigate the menu away. Only an unconsumed quick lift is a tap.
                         ch.isConsumed || (ch.position - start).getDistance() > HOLD_SLOP_PX -> result = 2
+                        ev.type == PointerEventType.Release -> result = 1
                     }
                 }
             }

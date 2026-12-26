@@ -65,6 +65,11 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     private val flushLock = Mutex()
     private val awaiting = HashSet<String>()
     private val outboxFailures = HashMap<String, String>()
+    // Bionic catalog and per-chat status come back from the bridge through a driver node one-shot
+    // (seconds). Remember the last of each so the settings dialog and the chat-open pre-warm can
+    // paint instantly and refresh behind the seed.
+    @Volatile private var bionicListCache: JSONObject? = null
+    private val chatStatusCache = ConcurrentHashMap<String, JSONObject>()
 
     val conn = MutableStateFlow<ConnState>(ConnState.Closed)
     val hello = MutableStateFlow<Hello?>(null)
@@ -311,7 +316,10 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     }
 
     /** All Bionic projects and their chats. The bridge asks Bionic each time, so allow it a while. */
-    suspend fun bionicList(): JSONObject = request("bionic-list", timeoutMs = 45_000)
+    suspend fun bionicList(): JSONObject = request("bionic-list", timeoutMs = 45_000).also { bionicListCache = it }
+
+    /** The last bionic-list result, any age, for instant seeds (the caller refreshes behind it). */
+    fun cachedBionicList(): JSONObject? = bionicListCache
 
     /** Opens an existing Bionic chat as a bridge session: its history arrives as events, then it follows live. */
     suspend fun bionicOpen(project: String, session: String, title: String): SessionSummary =
@@ -534,7 +542,11 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     }
 
     /** The chat's current approval method and effort as Bionic reports them ("" = unknown or default). */
-    suspend fun bionicChatStatus(id: String): JSONObject = request("bionic-get-chat-status", timeoutMs = 45_000) { put("id", id) }
+    suspend fun bionicChatStatus(id: String): JSONObject =
+        request("bionic-get-chat-status", timeoutMs = 45_000) { put("id", id) }.also { chatStatusCache[id] = it }
+
+    /** The last chat-status probe for this chat, any age, for instant seeds. */
+    fun cachedChatStatus(id: String): JSONObject? = chatStatusCache[id]
 
     suspend fun bionicRenameChat(project: String, session: String, name: String) {
         request("bionic-rename", timeoutMs = 45_000) { put("project", project); put("session", session); put("name", name) }

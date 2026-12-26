@@ -74,6 +74,7 @@ fun ServersScreen(hub: Hub) {
     val servers by hub.servers.collectAsState()
     var adding by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<Server?>(null) }
+    var renamingServer by remember { mutableStateOf<Server?>(null) } // the Rename… item's dialog
     var status by remember { mutableStateOf<Map<String, PcStatus>>(emptyMap()) }
     val scope = rememberCoroutineScope()
     // The shared client has an 8 s connect timeout and no read timeout; cap each status check below the 5 s
@@ -176,6 +177,11 @@ fun ServersScreen(hub: Hub) {
                                     shape = RoundedCornerShape(8.dp),
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("Rename\u2026", fontSize = 13.sp) },
+                                        onClick = { menuOpen = false; renamingServer = s },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("Remove", fontSize = 13.sp, color = Red) },
                                         onClick = { menuOpen = false; confirmDelete = s },
                                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp),
@@ -190,6 +196,18 @@ fun ServersScreen(hub: Hub) {
     }
 
     if (adding) AddServerDialog(hub, onDone = { adding = false })
+
+    // Renaming a computer is phone-side only: the name lives in the saved server list, the address
+    // and token stay as they are.
+    renamingServer?.let { s ->
+        RenameChatDialog(
+            current = s.name,
+            title = "Rename computer",
+            onRename = { name -> hub.saveServer(s.copy(name = name)) },
+            onDone = { renamingServer = null },
+            onDismiss = { renamingServer = null },
+        )
+    }
 
     confirmDelete?.let { s ->
         AlertDialog(

@@ -680,18 +680,27 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     var forkTarget by remember { mutableStateOf<Item.Assistant?>(null) } // the fork icon opens this dialog first; the fork runs only on confirm
     val snackbar = remember { SnackbarHostState() }
-    // The chat's real approval method + effort, read from the bridge when the settings dialog opens.
-    var bionicApprovalNow by remember { mutableStateOf("") }
-    var bionicEffortNow by remember { mutableStateOf("") }
+    // The chat's real approval method + effort. Bionic reports them through a driver probe (a node
+    // one-shot, seconds), so the dialog seeds from the last probe's cache and refreshes behind it;
+    // the pre-warm below usually has the probe done before Kyle ever taps the settings row.
+    var bionicApprovalNow by remember(id) { mutableStateOf(client.cachedChatStatus(id)?.optString("shellMode").orEmpty()) }
+    var bionicEffortNow by remember(id) { mutableStateOf(client.cachedChatStatus(id)?.optString("effort").orEmpty()) }
     LaunchedEffect(showSettings, id) {
-        bionicApprovalNow = ""
-        bionicEffortNow = ""
         if (showSettings && harness?.id == "bionic") {
+            client.cachedChatStatus(id)?.let { o ->
+                bionicApprovalNow = o.optString("shellMode")
+                bionicEffortNow = o.optString("effort")
+            }
             runCatching { client.bionicChatStatus(id) }.onSuccess { o ->
                 bionicApprovalNow = o.optString("shellMode")
                 bionicEffortNow = o.optString("effort")
             }
         }
+    }
+    // Pre-warm: opening a Bionic chat fires the status probe right away, so the first settings tap
+    // finds the cache filled instead of waiting on the one-shot.
+    LaunchedEffect(id, harness?.id) {
+        if (harness?.id == "bionic") runCatching { client.bionicChatStatus(id) }
     }
     // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
     LaunchedEffect(error) {
@@ -1328,26 +1337,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // runs on confirm, red/black house style like the delete dialogs.
     forkTarget?.let { target ->
         ForkConfirmDialog(
-            preview = target.text,
             onConfirm = { forkTarget = null; onFork(target) },
             onDismiss = { forkTarget = null },
         )
     }
 }
 
-/** Confirm before branching a reply into a new chat: same red/black house style as the delete dialogs. */
+/** Confirm before branching a reply into a new chat: same red/black house style as the delete dialogs.
+ *  One line of what-forks-and-what-stays only; Kyle did not want the reply preview under it (1.6.65). */
 @Composable
-private fun ForkConfirmDialog(preview: String, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+private fun ForkConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Surface,
         title = { Text("Fork this reply?") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("A new chat branches off here, carrying everything up to this reply. This chat stays as it is.")
-                Text(preview.trim().take(300), color = Gray, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            }
-        },
+        text = { Text("A new chat branches off here, carrying everything up to this reply. This chat stays as it is.") },
         confirmButton = { TextButton(onClick = onConfirm) { Text("Fork", color = Red) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
