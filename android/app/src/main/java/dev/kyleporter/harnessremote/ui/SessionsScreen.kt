@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -474,12 +476,24 @@ private data class HoldPreviewData(
 /** The bridge's entries/bionic-entries reply (["entries"]: [{ kind, text, ts }]) into preview lines. */
 private fun parsePreviewLines(arr: JSONArray?): List<PreviewLine> {
     if (arr == null) return emptyList()
-    return (0 until arr.length()).mapNotNull { i ->
-        val e = arr.optJSONObject(i) ?: return@mapNotNull null
+    val out = mutableListOf<PreviewLine>()
+    for (i in 0 until arr.length()) {
+        val e = arr.optJSONObject(i) ?: continue
         val kind = e.optString("kind")
         val text = e.optString("text")
-        if (kind.isBlank() || text.isBlank()) null else PreviewLine(kind, text, e.optLong("ts"))
+        if (kind.isBlank() || text.isBlank()) continue
+        val prev = out.lastOrNull()
+        // A streamed message arrives as several deltas of the same kind and the chat screen merges
+        // them into one bubble, so the preview merges them too. Without this a running chat's tail is
+        // five half-sentence "Thinking…" boxes instead of one thinking block (Kyle, 1.6.66 review).
+        if (prev != null && prev.kind == kind && (kind == "think" || kind == "text")) {
+            val ts = e.optLong("ts")
+            out[out.lastIndex] = prev.copy(text = "${prev.text} $text", ts = if (ts > 0) ts else prev.ts)
+            continue
+        }
+        out += PreviewLine(kind, text, e.optLong("ts"))
     }
+    return out
 }
 
 private const val HOLD_TIMEOUT_MS = 420L
@@ -553,10 +567,13 @@ private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
                     data.loading -> Text("Loading\u2026", color = Gray, fontSize = 12.sp)
                     data.lines.isEmpty() -> Text("No messages yet", color = Gray, fontSize = 12.sp)
                     else -> Column(
-                        Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        // A black panel inside the card, like the chat screen itself: the transcript
+                        // floats on the same black the messages sit on, not on the card's surface.
+                        Modifier.fillMaxWidth().background(Black).clip(RoundedCornerShape(10.dp))
+                            .heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        data.lines.takeLast(14).forEach { line -> PreviewBubble(line) }
+                        data.lines.takeLast(12).forEach { line -> PreviewBubble(line) }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -566,7 +583,12 @@ private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
     }
 }
 
-/** One message of the mini transcript: your lines sit right in a red-tinted bubble, everything else left. */
+/**
+ * One message of the mini transcript, built like the chat screen itself: your lines right-aligned in
+ * a red-tinted rounded bubble under a You label, the agent's reply as plain text on the left (no box,
+ * the chat has none either), thinking and tool noise as dim lines. Deltas are merged before this, so
+ * a thinking block is one line, not five fragments.
+ */
 @Composable
 private fun PreviewBubble(line: PreviewLine) {
     val user = line.kind == "user"
@@ -580,22 +602,28 @@ private fun PreviewBubble(line: PreviewLine) {
         "err" -> line.text
         else -> line.text
     }
-    val color = when (line.kind) {
-        "think", "toolres" -> Gray
-        "ask" -> Amber
-        "err" -> Red
-        "tool" -> OffWhite.copy(alpha = 0.8f)
-        else -> OffWhite
+    val (color, maxLines) = when (line.kind) {
+        "think" -> Gray to 3
+        "toolres" -> Gray to 1
+        "tool" -> OffWhite.copy(alpha = 0.75f) to 1
+        "ask" -> Amber to 3
+        "err" -> Red to 2
+        "user" -> OffWhite to 6
+        else -> OffWhite to 6
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        Column(
-            Modifier
-                .widthIn(max = 280.dp)
-                .background(if (user) RedDeep.copy(alpha = 0.35f) else Black)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-        ) {
-            if (user) Text("You", color = Red, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-            Text(body, color = color, fontSize = 12.sp, maxLines = 4, overflow = TextOverflow.Ellipsis)
+        if (user) {
+            Column(
+                Modifier.widthIn(max = 290.dp).clip(RoundedCornerShape(12.dp))
+                    .background(RedDeep.copy(alpha = 0.4f)).padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Text("You", color = Red, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                Text(body, color = color, fontSize = 13.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+            }
+        } else {
+            Column(Modifier.widthIn(max = 300.dp)) {
+                Text(body, color = color, fontSize = 13.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+            }
         }
     }
 }
