@@ -1122,7 +1122,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // The undo arrow reverts the chat to just before this message and puts its text back in
             // the composer (like Bionic desktop). It sits UNDER the bubble, right-aligned, so the
             // message never reads as unsent; a photo-only send just gets the arrow alone below the
-            // photos. Undo, not Refresh: a refresh symbol reads as "resend because it failed".
+            // photos. Undo, not Refresh: a refresh symbol reads as "resend because it failed". The
+            // glyph is rotated a quarter turn counter-clockwise so its head points down-left (Kyle).
             if (item.text.isNotBlank()) SelectionContainer {
                 Text(
                     item.text,
@@ -1132,7 +1133,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 )
             }
             IconButton(onClick = { onRevert(item) }, modifier = Modifier.padding(top = 2.dp).size(34.dp)) {
-                Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp))
+                Icon(Icons.AutoMirrored.Filled.Undo, "Revert to this message", tint = Gray, modifier = Modifier.size(15.dp).rotate(-90f))
             }
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
