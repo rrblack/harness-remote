@@ -3616,6 +3616,16 @@ function appendAndRun(text, imageParts, mayRecreate, retried = false) {
       }
       return settle(true);
     }
+    if (!run.interrupting && !retried && /rolled back/i.test(e.message) && attached) {
+      // Right after a revert the session briefly refuses the next append ("Session rolled back.").
+      // Wait a moment and send once more instead of showing the phone a rejection line; the bridge
+      // re-queue used to deliver it seconds later, leaving a stale err event in the transcript.
+      debug(`message refused (${e.message}) right after a rollback; retrying once`);
+      await sleep(1500);
+      if (g !== run.gen || !run.active) return;
+      if (run.interrupting || !attached) return settle(true);
+      return appendAndRun(text, imageParts, mayRecreate, true);
+    }
     if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
     settle(run.interrupting);
   });

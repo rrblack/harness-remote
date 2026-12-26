@@ -238,12 +238,14 @@ fun JSONObject.strOrNull(key: String): String? = if (isNull(key)) null else optS
 
 private inline fun <T> JSONArray?.mapObjects(f: (JSONObject) -> T): List<T> {
     if (this == null) return emptyList()
-    return (0 until length()).map { f(getJSONObject(it)) }
+    // List(n) { i -> ... } instead of (0 until n).map { ... }: the parenthesized infix receiver
+    // crashes AGP's NonNullableMutableLiveDataDetector (IncompatibleClassChangeError in lint).
+    return List(length()) { i -> f(getJSONObject(i)) }
 }
 
 private fun JSONArray?.strings(): List<String> {
     if (this == null) return emptyList()
-    return (0 until length()).map { getString(it) }
+    return List(length()) { i -> getString(i) }
 }
 
 fun parseHarness(o: JSONObject) = HarnessInfo(
