@@ -770,6 +770,9 @@ async function doAttach() {
     clearInterval(healthTimer);
     healthTimer = setInterval(() => { checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
     startNameWatch();
+    // A driver restarted with messages Kyle queued for this chat (normal sends while it was busy):
+    // the chat is idle now, so they go in right away instead of waiting for a settle that never came.
+    if (bionic.sessionId && !run.active && pendingTurns.length) { const next = pendingTurns.shift(); savePending(); queue(() => sendPrompt(next)); }
     return true;
   } catch (e) {
     const msg = e.message || String(e);
@@ -1117,6 +1120,20 @@ function settle(aborted) {
   out(aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
   scheduleNameCheck();
   if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
+  // Every settled run refreshes the catch-up point (bionic-seen.json) so a driver that dies next
+  // resumes from the newest entry the transcript has, not from an up-to-60s-old health-check save.
+  saveSeen();
+  // Queued messages (normal sends while the chat ran) go in one at a time, after the interrupt's
+  // afterSettle: each drains as its own turn, and its settle drains the next.
+  if (pendingTurns.length) { const next = pendingTurns.shift(); savePending(); queue(() => sendPrompt(next)); }
+  // Refresh the catch-up point from Bionic itself before saving: a streaming message's entryAppended
+  // can carry the stamp from when the message started, while catch-up compares createdTimestamps as
+  // entriesPage reports them (finalization time). Reading the newest page records the exact stamp the
+  // transcript reached, so the save below is the true point a restarted driver resumes from.
+  if (bionic.sessionId) queue(async () => {
+    try { const page = await agent('entriesPage', scope(), bionic.sessionId, null, 5); for (const e of page.entries || []) markSeen(e); } catch {}
+    saveSeen();
+  });
 }
 
 // [t] is the Bionic entry's createdTimestamp, carried so replayed history stamps messages with when
@@ -1440,12 +1457,17 @@ const SEEN_FILE = MAP_FILE ? path.join(path.dirname(MAP_FILE), 'bionic-seen.json
 let seenSaved = { ts: 0, at: 0 };
 function catchUpSince() {
   const env = Number(process.env.BIONIC_CATCH_UP_SINCE) || 0;
-  if (env > 0) return env;
+  // The bridge's point is wall clock (when its last sync record arrived); Bionic stamps an entry's
+  // createdTimestamp when the turn finalizes, which can land a few ms later. The previous driver's
+  // seen.lastTs holds entry createdTimestamps (the same clock as the entries): the exact point the
+  // transcript reached. Take the newer of the two so a restarted driver never re-delivers the
+  // boundary entry (the 12/26 Game Inquiry duplicate).
+  let saved = 0;
   try {
     const v = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8'))[MAP_KEY];
-    if (v && v.sessionId === bionic.sessionId) return Number(v.at) || 0;
+    if (v && v.sessionId === bionic.sessionId) saved = Number(v.at) || 0;
   } catch {}
-  return 0;
+  return Math.max(env, saved);
 }
 function saveSeen() {
   if (!SEEN_FILE || !MAP_KEY || !bionic.sessionId || !seen.lastTs) return;
@@ -1455,6 +1477,33 @@ function saveSeen() {
   const tmp = `${SEEN_FILE}.${process.pid}.tmp`;
   try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, SEEN_FILE); seenSaved = { ts: seen.lastTs, at: Date.now() }; } catch (e) { debug(`could not save ${SEEN_FILE}: ${e.message}`); }
 }
+
+// Messages Kyle queued while the chat ran (a normal send while the driver was busy): held until the
+// current turn settles, then sent as their own turns in order. Persisted so a driver that dies in
+// that window does not lose them (the bridge transcript already carries the queued user event, so
+// the phone keeps showing it either way).
+const PENDING_FILE = MAP_FILE ? path.join(path.dirname(MAP_FILE), 'bionic-pending.json') : null;
+const pendingTurns = [];
+function savePending() {
+  if (!PENDING_FILE || !MAP_KEY || !bionic.sessionId) return;
+  try {
+    let m = {};
+    try { m = JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8')); } catch {}
+    if (pendingTurns.length) m[MAP_KEY] = { sessionId: bionic.sessionId, items: pendingTurns };
+    else delete m[MAP_KEY];
+    const tmp = `${PENDING_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(m, null, 2));
+    fs.renameSync(tmp, PENDING_FILE);
+  } catch (e) { debug(`could not save the queued messages: ${e.message}`); }
+}
+function loadPending() {
+  if (!PENDING_FILE || !MAP_KEY || !bionic.sessionId) return;
+  try {
+    const v = JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8'))[MAP_KEY];
+    if (v && v.sessionId === bionic.sessionId && Array.isArray(v.items)) pendingTurns.push(...v.items);
+  } catch {}
+}
+loadPending();
 
 // The transcript's last user messages (from the bridge): a catch-up must not show them a second time.
 // They may be cut short (the bridge sends the start of long ones), and Bionic may have got extra lines (attached files): match the start.
@@ -3522,6 +3571,16 @@ async function sendPrompt(msg) {
     return;
   }
   if (run.active) {
+    // Kyle's rule: a normal send while the chat runs queues; it goes in when the current turn
+    // finishes (settle drains pendingTurns in order, photos included). Only the interrupt flag
+    // (the phone's lightning button) stops the run, and that never reaches here: the bridge
+    // aborts the run and delivers it through afterSettle.
+    if (msg.queued) {
+      pendingTurns.push({ message: text, ...(images.length ? { images } : {}) });
+      savePending();
+      debug(`queued while running (pending ${pendingTurns.length}): ${text.slice(0, 60)}`);
+      return;
+    }
     if (images.length) {
       // A queued steering message is text only, so a photo can't ride along: stop the run and send it as its own turn.
       afterSettle = { message: text, images };
