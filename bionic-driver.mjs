@@ -2793,7 +2793,10 @@ async function reviewTarget(ms = 5000) {
   const r2 = await fetch(`${fb}/v1/models`, { signal: AbortSignal.timeout(ms) });
   if (!r2.ok) throw new Error(`no reviewer model: LM Studio has none loaded and ${fb} answered HTTP ${r2.status}`);
   const list = ((await r2.json()).data || []);
-  const m2 = list.find((x) => x.status && (x.status.value === 'loaded' || x.status.value === 'loading')) || list[0];
+  // Resident first: the preset Kyle has selected is the loaded one; a sibling preset merely
+  // 'loading' (someone else's in-flight request) must not pull the review onto itself and swap
+  // the GPU away from his model (2026-12-27 ping-pong).
+  const m2 = list.find((x) => x.status && x.status.value === 'loaded') || list.find((x) => x.status && x.status.value === 'loading') || list[0];
   if (!m2 || !m2.id) throw new Error(`no reviewer model at ${fb}`);
   const st = m2.status && m2.status.value;
   if (st && st !== 'loaded' && st !== 'loading') throw new Error(`reviewer unavailable: ${m2.id} is ${st}; the guard never loads a model just to review`);

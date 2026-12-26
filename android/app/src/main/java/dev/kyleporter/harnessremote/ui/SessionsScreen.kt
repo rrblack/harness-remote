@@ -1,5 +1,6 @@
 package dev.kyleporter.harnessremote.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -7,18 +8,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -36,11 +29,15 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,7 +83,6 @@ import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import org.json.JSONArray
 import java.text.DateFormat
 import java.util.Date
 
@@ -106,8 +103,25 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var desktopMenuFor by remember { mutableStateOf<String?>(null) } // desktop (Bionic-only) chat id whose dropdown is open
     var desktopRename by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var desktopDelete by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
-    var holdPreview by remember { mutableStateOf<HoldPreviewData?>(null) } // chat shown while a row is held (LINE style)
-    var holdToken by remember { mutableStateOf(0) } // bumps on every hold start; a preview fetch only paints while its token is still the newest
+    // Hold-to-select (Kyle's call after the hold-preview experiment): holding a row opens
+    // multi-select, a checkbox appears on the left of every chat and the held one starts checked;
+    // tapping a row toggles it and the top bar's delete button removes the selection.
+    var selecting by remember { mutableStateOf(false) }
+    val selectedRows = remember { mutableStateListOf<ChatRow>() }
+    var deleteConfirm by remember { mutableStateOf(false) }
+
+    fun toggleRow(row: ChatRow) {
+        val existing = selectedRows.indexOfFirst { it.key == row.key }
+        if (existing >= 0) selectedRows.removeAt(existing) else selectedRows.add(row)
+        if (selectedRows.isEmpty()) selecting = false
+    }
+
+    fun startSelecting(row: ChatRow) {
+        if (!selecting) { selecting = true; selectedRows.clear() }
+        if (selectedRows.none { it.key == row.key }) selectedRows.add(row)
+    }
+
+    fun exitSelecting() { selecting = false; selectedRows.clear(); deleteConfirm = false }
     val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
@@ -142,28 +156,38 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
 
+    BackHandler(enabled = selecting) { exitSelecting() }
+
     Scaffold(
         containerColor = Black,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = { hub.disconnect() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Disconnect") }
+                    IconButton(onClick = { if (selecting) exitSelecting() else hub.disconnect() }) {
+                        Icon(if (selecting) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack, if (selecting) "Cancel selection" else "Disconnect")
+                    }
                 },
                 title = {
                     Column {
-                        Text(client.server.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        ConnLine(conn, hello?.version)
+                        Text(if (selecting) "${selectedRows.size} selected" else client.server.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (!selecting) ConnLine(conn, hello?.version)
                     }
                 },
                 actions = {
-                    IconButton(onClick = {
-                        if (conn == ConnState.Connected) {
-                            scope.launch { runCatching { client.request("list") } }
-                            syncBionicNames(force = true)
-                            loadBionicCatalog()
-                        } else client.reconnectNow()
-                    }) { Icon(Icons.Filled.Refresh, "Refresh") }
+                    if (selecting) {
+                        IconButton(onClick = { if (selectedRows.isNotEmpty()) deleteConfirm = true }) {
+                            Icon(Icons.Filled.Delete, "Delete selected chats", tint = Red)
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            if (conn == ConnState.Connected) {
+                                scope.launch { runCatching { client.request("list") } }
+                                syncBionicNames(force = true)
+                                loadBionicCatalog()
+                            } else client.reconnectNow()
+                        }) { Icon(Icons.Filled.Refresh, "Refresh") }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
             )
@@ -212,9 +236,6 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     Tab(selected = tab == 0, onClick = { hub.homeTab.value = 0 }, text = { Text("Chats") })
                     Tab(selected = tab == 1, onClick = { hub.homeTab.value = 1 }, enabled = bionic, text = { Text("Projects") })
                 }
-                // The LINE-style card a held row shows (set in onHoldStart, cleared on lift). It was
-                // defined but never called from here until 1.6.65, so holding only ever vibrated.
-                holdPreview?.let { data -> HoldPreviewOverlay(data, onDismiss = { holdPreview = null }) }
                 if (tab == 1 && bionic) {
                     BionicScreen(hub, client, embedded = true)
                 } else if (rows.isEmpty()) {
@@ -237,33 +258,25 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 is ChatRow.Bridge -> {
                                     val s = row.s
                                     Card(
-                        // Tap opens the chat; holding shows a quick preview of it (rename and delete live in the menu).
+                        // Tap opens the chat (or toggles selection while selecting); holding starts
+                        // multi-select with this chat checked. Rename and delete live in the menu.
                         Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
-                            onTap = { hub.route.value = Route.Session(s.id) },
-                            onHoldStart = {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val token = ++holdToken
-                                holdPreview = HoldPreviewData(
-                                    title = s.title,
-                                    subtitle = paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
-                                        ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
-                                            .joinToString(" · "),
-                                    stateLabel = s.state,
-                                    updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
-                                )
-                                // The look inside the chat: the bridge keeps every session's recent events in
-                                // memory (subscribed or not), so this is a cheap slice, not a transcript rebuild.
-                                scope.launch {
-                                    val lines = runCatching { parsePreviewLines(client.entries(s.id)) }.getOrDefault(emptyList())
-                                    if (holdToken == token) holdPreview = holdPreview?.copy(loading = false, lines = lines)
-                                }
-                            },
-                            onHoldEnd = { holdPreview = null },
+                            onTap = { if (selecting) toggleRow(row) else hub.route.value = Route.Session(s.id) },
+                            onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
+                            onHoldEnd = {},
                         ),
                         colors = CardDefaults.cardColors(containerColor = Surface),
                     ) {
                         Column(Modifier.padding(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (selecting) {
+                                    Checkbox(
+                                        checked = selectedRows.any { it.key == row.key },
+                                        onCheckedChange = { toggleRow(row) },
+                                        colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                }
                                 Text(
                                     s.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -297,12 +310,14 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (s.preview.isNotBlank()) {
+                            if (s.summary.isNotBlank()) {
+                                // The AI one-liner about what the chat is about, in place of the old
+                                // fragment of the last message (Kyle: the fragment was scuffed).
                                 Spacer(Modifier.height(8.dp))
                                 Text(
-                                    plainText(s.preview).trim().lines().takeLast(2).joinToString("\n"),
-                                    Modifier.fillMaxWidth().background(Black).padding(8.dp),
-                                    fontFamily = Mono, fontSize = 11.sp, color = OffWhite.copy(alpha = 0.75f),
+                                    s.summary,
+                                    Modifier.fillMaxWidth(),
+                                    fontSize = 12.sp, color = OffWhite.copy(alpha = 0.7f),
                                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
                             }
@@ -316,29 +331,22 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                 }
                                 is ChatRow.Desktop -> Card(
                                     Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
-                                        onTap = { openDesktop(row.project, row.chat) },
-                                        onHoldStart = {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            val token = ++holdToken
-                                            holdPreview = HoldPreviewData(
-                                                title = row.title,
-                                                subtitle = row.subtitle,
-                                                stateLabel = if (row.chat.running) "running" else "idle",
-                                                updatedText = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
-                                            )
-                                            // Desktop-only chat: nothing in the bridge holds it yet, so the bridge
-                                            // asks the driver for one --entries page (seconds; loading line meanwhile).
-                                            scope.launch {
-                                                val lines = runCatching { parsePreviewLines(client.bionicEntries(row.project.id, row.chat.id)) }.getOrDefault(emptyList())
-                                                if (holdToken == token) holdPreview = holdPreview?.copy(loading = false, lines = lines)
-                                            }
-                                        },
-                                        onHoldEnd = { holdPreview = null },
+                                        onTap = { if (selecting) toggleRow(row) else openDesktop(row.project, row.chat) },
+                                        onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
+                                        onHoldEnd = {},
                                     ),
                                     colors = CardDefaults.cardColors(containerColor = Surface),
                                 ) {
                                     Column(Modifier.padding(14.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (selecting) {
+                                                Checkbox(
+                                                    checked = selectedRows.any { it.key == row.key },
+                                                    onCheckedChange = { toggleRow(row) },
+                                                    colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                            }
                                             Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Spacer(Modifier.width(8.dp))
                                             StateChip(if (row.chat.running) "running" else "idle")
@@ -438,6 +446,43 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
         )
     }
+
+    // Multi-select delete: one red/black confirm for the whole selection, then each row goes the way
+    // its kind expects (bridge session stopped and removed from the list, desktop-only chat deleted
+    // in Bionic). The bridge pushes the new list, so the rows leave on their own.
+    if (deleteConfirm) {
+        val rows = selectedRows.toList()
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = false },
+            containerColor = Surface,
+            title = { Text("Delete ${rows.size} chat${if (rows.size == 1) "" else "s"}?") },
+            text = {
+                Text(
+                    "Bridge sessions are stopped and removed from the list; a Bionic chat stays in Bionic on your PC. " +
+                        "Desktop-only chats are deleted in Bionic.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteConfirm = false
+                    scope.launch {
+                        var done = 0
+                        for (row in rows) {
+                            runCatching {
+                                when (row) {
+                                    is ChatRow.Bridge -> client.delete(row.s.id)
+                                    is ChatRow.Desktop -> client.bionicDeleteChat(row.project.id, row.chat.id, force = true)
+                                }
+                            }.onSuccess { done++ }
+                        }
+                        exitSelecting()
+                        say(if (done == rows.size) "Deleted $done chat${if (done == 1) "" else "s"}" else "Deleted $done of ${rows.size}")
+                    }
+                }) { Text("Delete", color = Red) }
+            },
+            dismissButton = { TextButton(onClick = { deleteConfirm = false }) { Text("Cancel") } },
+        )
+    }
 }
 
 /** One row of the home list: a bridge session, or a Bionic chat that never ran through the bridge. */
@@ -459,50 +504,15 @@ fun ConnLine(conn: ConnState, bridgeVersion: String? = null) {
     Text(text, color = color, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
-// ---------------------------------------------------------------- hold-to-preview
-
-/** One line of the hold-preview transcript: who said what, when. */
-private data class PreviewLine(val kind: String, val text: String, val ts: Long)
-
-private data class HoldPreviewData(
-    val title: String,
-    val subtitle: String,
-    val stateLabel: String,
-    val updatedText: String,
-    val loading: Boolean = true,
-    val lines: List<PreviewLine> = emptyList(),
-)
-
-/** The bridge's entries/bionic-entries reply (["entries"]: [{ kind, text, ts }]) into preview lines. */
-private fun parsePreviewLines(arr: JSONArray?): List<PreviewLine> {
-    if (arr == null) return emptyList()
-    val out = mutableListOf<PreviewLine>()
-    for (i in 0 until arr.length()) {
-        val e = arr.optJSONObject(i) ?: continue
-        val kind = e.optString("kind")
-        val text = e.optString("text")
-        if (kind.isBlank() || text.isBlank()) continue
-        val prev = out.lastOrNull()
-        // A streamed message arrives as several deltas of the same kind and the chat screen merges
-        // them into one bubble, so the preview merges them too. Without this a running chat's tail is
-        // five half-sentence "Thinking…" boxes instead of one thinking block (Kyle, 1.6.66 review).
-        if (prev != null && prev.kind == kind && (kind == "think" || kind == "text")) {
-            val ts = e.optLong("ts")
-            out[out.lastIndex] = prev.copy(text = "${prev.text} $text", ts = if (ts > 0) ts else prev.ts)
-            continue
-        }
-        out += PreviewLine(kind, text, e.optLong("ts"))
-    }
-    return out
-}
+// ---------------------------------------------------------------- hold-to-select
 
 private const val HOLD_TIMEOUT_MS = 420L
 private const val HOLD_SLOP_PX = 24f
 
 /**
  * Tap fires onTap once the finger lifts quickly. Holding about 400 ms without moving fires
- * onHoldStart once and keeps firing onHoldEnd when the finger lifts, so the caller can show a
- * LINE-style preview for exactly as long as the row is held. Scrolling or dragging cancels both.
+ * onHoldStart once and keeps firing onHoldEnd when the finger lifts, so the caller can open
+ * multi-select from the row the finger landed on. Scrolling or dragging cancels both.
  * An event an inner clickable consumed (the 3-dot menu) is never a row tap: the child owns that
  * gesture. Events after the hold starts are consumed so an inner clickable cannot fire either.
  */
@@ -538,92 +548,3 @@ private fun Modifier.holdGesture(onTap: () -> Unit, onHoldStart: () -> Unit, onH
         }
     }
 
-/**
- * The floating card a held row shows: a LINE-style mini transcript of the chat itself (your lines on
- * the right in a red-tinted bubble, the agent's on the left), not the overview card's fragment. The
- * header stays; the body fills in once the bridge (or, for a desktop-only chat, the driver behind it)
- * answers. Scrollable while held, so a long tail is readable.
- */
-@Composable
-private fun HoldPreviewOverlay(data: HoldPreviewData, onDismiss: () -> Unit) {
-    Popup(
-        alignment = Alignment.Center,
-        onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = false, dismissOnBackPress = true, dismissOnClickOutside = true),
-    ) {
-        Card(colors = CardDefaults.cardColors(containerColor = Surface)) {
-            Column(Modifier.widthIn(max = 340.dp).padding(16.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(data.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Spacer(Modifier.width(8.dp))
-                    StateChip(data.stateLabel)
-                }
-                if (data.subtitle.isNotBlank()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(data.subtitle, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Spacer(Modifier.height(10.dp))
-                when {
-                    data.loading -> Text("Loading\u2026", color = Gray, fontSize = 12.sp)
-                    data.lines.isEmpty() -> Text("No messages yet", color = Gray, fontSize = 12.sp)
-                    else -> Column(
-                        // A black panel inside the card, like the chat screen itself: the transcript
-                        // floats on the same black the messages sit on, not on the card's surface.
-                        Modifier.fillMaxWidth().background(Black).clip(RoundedCornerShape(10.dp))
-                            .heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        data.lines.takeLast(12).forEach { line -> PreviewBubble(line) }
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(data.updatedText, color = Gray, fontSize = 11.sp)
-            }
-        }
-    }
-}
-
-/**
- * One message of the mini transcript, built like the chat screen itself: your lines right-aligned in
- * a red-tinted rounded bubble under a You label, the agent's reply as plain text on the left (no box,
- * the chat has none either), thinking and tool noise as dim lines. Deltas are merged before this, so
- * a thinking block is one line, not five fragments.
- */
-@Composable
-private fun PreviewBubble(line: PreviewLine) {
-    val user = line.kind == "user"
-    val body = when (line.kind) {
-        "think" -> "Thinking\u2026 " + line.text
-        "tool" -> "Tool: " + line.text
-        "toolres" -> line.text
-        "ask" -> "Asking: " + line.text
-        "answer" -> line.text
-        "review" -> "Review: " + line.text
-        "err" -> line.text
-        else -> line.text
-    }
-    val (color, maxLines) = when (line.kind) {
-        "think" -> Gray to 3
-        "toolres" -> Gray to 1
-        "tool" -> OffWhite.copy(alpha = 0.75f) to 1
-        "ask" -> Amber to 3
-        "err" -> Red to 2
-        "user" -> OffWhite to 6
-        else -> OffWhite to 6
-    }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
-        if (user) {
-            Column(
-                Modifier.widthIn(max = 290.dp).clip(RoundedCornerShape(12.dp))
-                    .background(RedDeep.copy(alpha = 0.4f)).padding(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Text("You", color = Red, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                Text(body, color = color, fontSize = 13.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
-            }
-        } else {
-            Column(Modifier.widthIn(max = 300.dp)) {
-                Text(body, color = color, fontSize = 13.sp, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
-            }
-        }
-    }
-}

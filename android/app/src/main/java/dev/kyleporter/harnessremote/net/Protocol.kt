@@ -95,6 +95,8 @@ data class SessionSummary(
     val runningSince: Long,
     val seq: Long,
     val preview: String,
+    /** One-line AI summary of what the chat is about ("" until the bridge generates one). */
+    val summary: String = "",
     val reply: String = "",
     val ask: String = "",
     /** Other bridge sessions on the same Bionic chat, left out of the list (the bridge shows one per chat). */
@@ -310,6 +312,7 @@ fun parseSession(o: JSONObject) = SessionSummary(
     runningSince = o.optLong("runningSince"),
     seq = o.optLong("seq"),
     preview = o.str("preview"),
+    summary = o.str("summary"),
     reply = o.str("reply"),
     ask = o.str("ask"),
     aliases = o.optJSONArray("aliases")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optString(i).ifBlank { null } } }.orEmpty(),

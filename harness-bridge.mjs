@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.62';
+const VERSION = '1.5.64';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1232,7 +1232,7 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
-      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); return; // a restarted driver must not replay again
+      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); return; // a restarted driver must not replay again
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
         if (!name) return;
@@ -1257,6 +1257,7 @@ function piRecordHandler(s, p) {
           rpcWrite(p, { type: 'prompt', ...next });
           setState(s, 'running');
         } else if (p.restartWhenIdle) quietKill(p);
+        maybeSummarize(s);
         return;
       case 'message_update': {
         const e = o.assistantMessageEvent || {};
@@ -1429,7 +1430,7 @@ function scheduleSave() {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt }));
+    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }));
     try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
   }, 1000);
 }
@@ -1474,31 +1475,119 @@ function summary(s) {
     id: s.id, title: s.title, harness: s.harness, cwd: s.cwd, model: s.model || s.bionicModel || '', provider: s.provider || '', thinking: s.thinking || '', permissions: s.permissions || 'ask', review: !!s.review, reviewModel: s.reviewModel || '', runningSince: s.runningSince || 0,
     createdAt: s.createdAt, updatedAt: s.updatedAt, turns: s.turns, state: s.state, seq: s.seq,
     preview: clipText(last.text, 160, true),
+    summary: s.summary || '',
     reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
     ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
     bionicProject: b?.project || '', bionicSession: b?.sessionId || '',
   };
 }
 
-// Hold preview on the phone: the last n conversation events of a session, oldest first, as
-// { kind, text, ts }. Lifecycle noise (status, exit and friends) stays out; every text is clipped so one
-// huge message cannot crowd the rest out of the little card. The driver's --entries page is the
-// same shape for chats that never ran through the bridge (bionic-entries below).
-const PREVIEW_CLIP = { user: 400, text: 400, think: 240, tool: 160, toolres: 160, ask: 300, answer: 200, review: 200, err: 200 };
+// ---------------------------------------------------------------- chat summaries
+// One-line AI summaries for the phone's chat list: each card shows what the chat is about instead of
+// a fragment of the last message (Kyle: the fragment was "scuffed af"). Generated when a session
+// settles (and after a replay), refreshed every few turns, cached on the session and persisted.
 
-function previewEntries(s, n) {
-  const count = Math.min(Math.max(Number(n) || 20, 1), 60);
-  const out = [];
-  for (let i = s.events.length - 1; i >= 0 && out.length < count; i--) {
+const SUMMARY_MIN_TURNS = 3;
+const SUMMARY_COOLDOWN_MS = 60_000;
+
+function summaryDigest(s) {
+  const parts = [];
+  for (let i = s.events.length - 1; i >= 0 && parts.length < 30; i--) {
     const e = s.events[i];
-    const max = PREVIEW_CLIP[e.kind];
-    if (!max) continue; // status, exit and friends are lifecycle, not conversation
+    if (!['user', 'text', 'tool'].includes(e.kind)) continue;
     const text = stripAnsi(String(e.text ?? '')).replace(/\s+/g, ' ').trim();
     if (!text) continue;
-    out.push({ kind: e.kind, text: text.length > max ? `${text.slice(0, max)}…` : text, ts: e.ts || 0 });
+    parts.push(`${e.kind === 'user' ? 'User' : e.kind === 'tool' ? 'Tool' : 'Agent'}: ${text.slice(0, 200)}`);
   }
-  return out.reverse();
+  // Cap the whole digest: the always-loaded helper model carries only a 2048 context, so the
+  // prompt (system + title + digest) has to fit inside it even when that is the fallback.
+  return parts.reverse().join('\n').slice(0, 1600);
 }
+
+function summaryEligible(s) {
+  if (s.summaryBusy) return false;
+  if (s.state === 'running' || s.state === 'waiting') return false; // only once the chat is quiet
+  if (s.summaryAt && Date.now() - s.summaryAt < SUMMARY_COOLDOWN_MS) return false;
+  if (!s.events.some((e) => e.kind === 'user' && String(e.text || '').trim())) return false; // nothing to say yet
+  if (s.summary && s.turns - (s.summaryTurns || 0) < SUMMARY_MIN_TURNS) return false;
+  return true;
+}
+
+function maybeSummarize(s) {
+  if (summaryEligible(s)) generateSummary(s);
+}
+
+async function generateSummary(s) {
+  s.summaryBusy = true;
+  try {
+    // The AI around these chats is Basalt (resident, OpenAI-compatible at 8080). The summary rides the
+    // SAME preset Kyle has selected in the app: the resident one. Not the first id in /v1/models - on
+    // 2026-12-27 the first id (qwen4) was a different weight file than his pick (qwen4-unc), so every
+    // summary swapped the GPU to qwen4 and every chat turn swapped it back, endlessly. Env pin wins;
+    // else the resident preset; else an already-loaded LM Studio model; else give up (a summary is
+    // never worth loading a second model into his VRAM).
+    let base = (process.env.BIONIC_GUARD_REVIEW_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+    let model = String(process.env.BIONIC_GUARD_REVIEW_MODEL || '');
+    if (!model) {
+      try {
+        const rm = await fetchJson(`${base}/v1/models`, 4000);
+        const resident = ((rm.data || []).find((m) => m.status && m.status.value === 'loaded') || {}).id;
+        model = String(resident || '');
+      } catch { /* Basalt not answering: LM Studio below */ }
+    }
+    if (!model && !process.env.BIONIC_GUARD_REVIEW_MODEL) {
+      // LM Studio only ever gets an ALREADY loaded model: Kyle's VRAM holds Basalt plus his desktop
+      // and a cold-load for a summary would be a second model in VRAM (his rule, 2026-12-27).
+      base = config.lmstudio;
+      const j = await fetchJson(`${config.lmstudio}/api/v0/models`, 5000);
+      const chat = (j.data || []).filter((m) => m.state === 'loaded' && (!m.type || m.type === 'llm' || m.type === 'vlm'));
+      model = (chat.find((m) => (m.loaded_context_length || 0) >= 8192) || chat[0] || {}).id;
+    }
+    if (!model) throw new Error('no summary model: no resident Basalt preset and no loaded LM Studio model');
+    const r = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        max_tokens: 80,
+        messages: [
+          { role: 'system', content: 'You write one-line summaries of chat sessions for a phone list. Reply with exactly one sentence of at most 90 characters saying what the chat is about. No quotes, no markdown, no preamble.' },
+          { role: 'user', content: `Chat title: ${s.title}\n\nRecent conversation:\n${summaryDigest(s)}` },
+        ],
+      }),
+      // 90s: the first call may pay for loading Kyle's Qwen into memory.
+      signal: AbortSignal.timeout(90000),
+    });
+    if (!r.ok) throw new Error(`LM Studio answered ${r.status}`);
+    const body = await r.json();
+    const text = String(body.choices?.[0]?.message?.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!text) throw new Error('the model returned an empty summary');
+    s.summary = text;
+    s.summaryTurns = s.turns;
+    console.log(`summary(${s.id}) [${model}]: ${text}`);
+    broadcastSessions();
+    scheduleSave();
+  } catch (e) {
+    // Cooldown either way: a dead LM Studio must not turn every settle into a retry storm.
+    console.error(`summary(${s.id}): ${e.message}`);
+  } finally {
+    s.summaryAt = Date.now();
+    s.summaryBusy = false;
+  }
+}
+
+// A restart leaves every quiet chat eligible for a fresh summary: work through the 40 most recent
+// one at a time (a single engine; parallel completions would thrash it) so the phone's list fills
+// with AI summaries on its own instead of waiting for the next settle. Deferred past module
+// evaluation (the consts near here are only initialized once it finishes) and wrapped, so a
+// summary bug can never take the bridge down with it.
+setImmediate(async () => {
+  const recent = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 40);
+  for (const s of recent) {
+    try { if (summaryEligible(s)) await generateSummary(s); } catch (e) { console.error('summary sweep:', e.message); }
+  }
+});
 
 function stripAnsi(s) {
   return s.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]/g, '');
@@ -3101,28 +3190,6 @@ async function handle(c, raw) {
         const r = await bionicOneShot(['--chat-status', t.project, t.sessionId]);
         if (!r.ok) throw new Error(r.error);
         return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort: String(r.effort ?? '') });
-      }
-      case 'entries': {
-        // Hold preview on the chat list: the last n conversation events of a bridge session, straight
-        // from its in-memory buffer (pushEvent keeps events even with nobody subscribed), oldest first.
-        const s = need(msg.id);
-        return reply({ t: 'entries', id: s.id, entries: previewEntries(s, msg.n) });
-      }
-      case 'bionic-entries': {
-        // Same preview for a Bionic chat that never ran through the bridge: one driver --entries page
-        // behind it (a node spawn, so seconds, not instant; the phone shows a loading line meanwhile).
-        // The driver pages newest-first; the preview wants oldest-first, so reverse.
-        const project = String(msg.project ?? '').trim();
-        const sessionId = String(msg.session ?? '').trim();
-        if (!project || !sessionId) throw new Error('Missing Bionic chat id');
-        const n = Math.min(Math.max(Number(msg.n) || 20, 1), 60);
-        const r = await bionicOneShot(['--entries', project, sessionId, String(n)], 60000);
-        if (!r.ok) throw new Error(r.error);
-        const entries = (Array.isArray(r.entries) ? r.entries : []).slice().reverse()
-          .map((e) => ({ kind: e && e.role === 'user' ? 'user' : 'text', text: String((e && e.text) ?? '').replace(/\s+/g, ' ').trim(), ts: Number(e && e.created) || 0 }))
-          .filter((e) => e.text)
-          .slice(-n);
-        return reply({ t: 'entries', entries });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
