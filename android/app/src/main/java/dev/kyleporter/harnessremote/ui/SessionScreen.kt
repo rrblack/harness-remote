@@ -204,9 +204,9 @@ fun cleanTerminal(raw: String): String {
     }
 }
 
-// Message timestamps under each message: "14:32" for today, "Dec 26 · 14:32" for older days.
+// Message timestamps under each message: "14:32" for today, full "Dec 26, 2026 · 14:32" for other days.
 private val tsToday = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-private val tsOther = java.text.SimpleDateFormat("MMM d · HH:mm", java.util.Locale.getDefault())
+private val tsOther = java.text.SimpleDateFormat("MMM d, yyyy · HH:mm", java.util.Locale.getDefault())
 private fun fmtTs(ts: Long): String {
     if (ts <= 0) return ""
     val now = java.util.Calendar.getInstance()
@@ -583,11 +583,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             delay(60)
             runCatching { composerFocus.requestFocus() }
         }
-        // Say what happened: without this the message just vanishes from the list and reads as
-        // skipped or stuck waiting to be delivered. showSnackbar suspends, so it needs a coroutine.
-        scope.launch {
-            snackbar.showSnackbar("Reverted: the text is back in the composer, ready to edit and resend", withDismissAction = true)
-        }
+        // No confirmation snackbar: Kyle found it annoying. The text landing in the focused
+        // composer is the feedback.
         act { client.revertMessage(id, user.seq, user.entryId, user.text) }
     }
 
