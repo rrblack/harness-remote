@@ -97,6 +97,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     var menuFor by remember { mutableStateOf<String?>(null) } // session id whose dropdown is open
     var renameTarget by remember { mutableStateOf<SessionSummary?>(null) }
     var deleteTarget by remember { mutableStateOf<SessionSummary?>(null) }
+    var desktopMenuFor by remember { mutableStateOf<String?>(null) } // desktop (Bionic-only) chat id whose dropdown is open
+    var desktopRename by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
+    var desktopDelete by remember { mutableStateOf<Pair<BionicProject, BionicChat>?>(null) }
     var holdPreview by remember { mutableStateOf<HoldPreviewData?>(null) } // chat shown while a row is held (LINE style)
     val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
@@ -317,6 +320,15 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                                             Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             Spacer(Modifier.width(8.dp))
                                             StateChip(if (row.chat.running) "running" else "idle")
+                                            Box {
+                                                IconButton(onClick = { desktopMenuFor = row.chat.id }, modifier = Modifier.size(32.dp)) {
+                                                    Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                                                }
+                                                DropdownMenu(expanded = desktopMenuFor == row.chat.id, onDismissRequest = { desktopMenuFor = null }) {
+                                                    DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { desktopMenuFor = null; desktopRename = row.project to row.chat })
+                                                    DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { desktopMenuFor = null; desktopDelete = row.project to row.chat })
+                                                }
+                                            }
                                         }
                                         Spacer(Modifier.height(4.dp))
                                         Text(row.subtitle, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -333,6 +345,29 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 }
             }
         }
+    }
+
+    // Desktop (Bionic-only) rows: rename and delete act on the chat in Bionic itself, then the catalog
+    // refetches so the merged list reflects it. Mirrors the bridge-row menu.
+    desktopRename?.let { (p, chat) ->
+        key(chat.id) {
+            RenameChatDialog(
+                current = chat.name,
+                failText = "Bionic could not rename the chat",
+                onRename = { name -> client.bionicRenameChat(p.id, chat.id, name) },
+                onDone = { name -> desktopRename = null; say("Renamed to \u201c$name\u201d"); loadBionicCatalog() },
+                onDismiss = { desktopRename = null },
+                onFailure = { msg -> desktopRename = null; say(msg) },
+            )
+        }
+    }
+    desktopDelete?.let { (p, chat) ->
+        DeleteChatDialog(
+            chat = chat,
+            onDelete = { client.bionicDeleteChat(p.id, chat.id, force = true) },
+            onDone = { desktopDelete = null; say("Deleted"); loadBionicCatalog() },
+            onDismiss = { desktopDelete = null },
+        )
     }
 
     // A Bionic chat is renamed in Bionic itself (the bridge then updates every copy of it); any other
