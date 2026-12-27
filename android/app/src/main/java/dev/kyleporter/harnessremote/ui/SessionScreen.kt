@@ -1569,40 +1569,39 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin from onSizeChanged on the item root below: when the grown text is
-            // measured, requestScrollToItem stores the pending scroll, which LazyColumn
-            // consumes at the start of the NEXT measure pass. The pin therefore lands one
-            // pass behind a wrap and the block draws one line low for a single frame;
-            // the one-line bottom slack absorbs that overshoot so nothing clips
-            // (verified frame-by-frame on Kyle's 14:30 recording: every dip was exactly
-            // one line, one frame). onSizeChanged only fires when the height actually
-            // changes, so this is bounded to one request per growth, never a
-            // layoutInfo-style loop. LaunchedEffect(shown) stays as a fallback for growth
-            // that does not change the height.
+            // Pin from the reveal loop itself, before each write (see below): the pending
+            // scroll is consumed in the measure pass that lays out the grown text, so no
+            // frame draws the block low. onSizeChanged on the item root below stays as a
+            // safety net for height changes that do not come from the loop (a markdown
+            // block flipping style, a snap when live flips off); it only fires when the
+            // height actually changes, so it is bounded, never a layoutInfo-style loop.
             var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
-            LaunchedEffect(shown) {
-                if (pinOnReveal()) listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
-            }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
                     if (!liveNow) {
                         if (shown != textNow) {
-                            shown = textNow // the LaunchedEffect(shown) pin follows this write
+                            if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                            shown = textNow
                         } else break
                     } else if (shown != textNow) {
                         if (!textNow.startsWith(shown)) {
-                            shown = textNow // the LaunchedEffect(shown) pin follows this write
+                            if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                            shown = textNow
                             continue
                         }
                         val gap = textNow.length - shown.length
                         // Cap at ~one line per frame (40 chars < a full line at any width): a
-                        // bigger step grows the item by several lines in one frame, and the
-                        // one-pass-late pin then lags by more than the 28dp slack can absorb.
+                        // bigger step grows the item by several lines in one frame.
                         val step = (gap / 6).coerceIn(3, 40)
+                        // Pin BEFORE the write: the pending scroll is consumed at the start of
+                        // the measure pass that lays out the grown text, so the grown frame
+                        // draws already scrolled. Pinning from onSizeChanged instead fires
+                        // during that pass, so its request waits for the next one and the
+                        // block draws one line low for a frame (the jitter under the
+                        // timestamp row); the slack only ever absorbed one line.
+                        if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
-                        // No pin here: LaunchedEffect(shown) pins after composition, so the
-                        // request lands against the freshly measured height, not the stale one.
                     }
                 }
             }
@@ -1711,17 +1710,25 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         while (true) {
             withFrameNanos { }
             if (!liveNow) {
-                if (shown != textNow) shown = textNow else break
+                if (shown != textNow) {
+                    if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                    shown = textNow
+                } else break
             } else if (shown != textNow) {
-                if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                if (!textNow.startsWith(shown)) {
+                    if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                    shown = textNow
+                    continue
+                }
                 val gap = textNow.length - shown.length
                 val step = (gap / 6).coerceIn(3, 40)
+                // Pin before the write, same as the assistant reply: the pending scroll is
+                // consumed in the measure pass that lays out the grown text, instead of
+                // one pass late (the up/down switch under the header row).
+                if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                 shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
             }
         }
-    }
-    LaunchedEffect(shown) {
-        if (pinOnReveal()) listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
