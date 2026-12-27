@@ -10,7 +10,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -826,6 +825,17 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // dropped (1.6.111). Set around every programmatic scroll below; nested dispatch
     // happens inside the suspending call, so the flag covers it.
     val programmaticScroll = remember { mutableStateOf(false) }
+    // Scroll to the true bottom of the LIST, not items.lastIndex: the Writing-line item sits
+    // below the last chat item, so pinning to items.lastIndex aligns that item's bottom with
+    // the viewport bottom and pushes the Writing line off-screen (1.6.116). layoutInfo counts
+    // every list item, including unsent bubbles and the status line.
+    val scrollToBottom: suspend () -> Unit = {
+        val last = listState.layoutInfo.totalItemsCount - 1
+        if (last >= 0) {
+            programmaticScroll.value = true
+            try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
+        }
+    }
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
@@ -858,12 +868,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // instead of a single bottom-align that clamps against estimated heights for every
         // unmeasured item above. The re-pin loop covers any residual estimate error.
         listState.scrollToItem(items.lastIndex, scrollOffset = 0)
-        listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+        scrollToBottom()
         for (n in 1..6) {
             delay(120)
             val now = shownNow
             if (now.isEmpty() || !follow) break
-            listState.scrollToItem(now.lastIndex, scrollOffset = Int.MAX_VALUE)
+            scrollToBottom()
         }
     }
     LaunchedEffect(items, follow) {
@@ -877,8 +887,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         if (follow && items.isNotEmpty() && System.currentTimeMillis() >= suppressPin.value) {
             // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
             // max and leave the row dipping below the fold for a frame (see pinToBottom).
-            programmaticScroll.value = true
-            try { listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } finally { programmaticScroll.value = false }
+            scrollToBottom()
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -1131,7 +1140,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 SmallFloatingActionButton(
                     // Scroll explicitly: the batch pin skips live streaming items (the delta
                     // drain owns following then), so setting follow alone would not move.
-                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { programmaticScroll.value = true; try { listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } finally { programmaticScroll.value = false } } } },
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) scrollToBottom() } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1596,40 +1605,56 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // that one transition). The reveal loop only writes text.
             val windowed = (assistantLive || shown != textNow) && viewportHeightPx > 0
             val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
-            val windowMaxPx = with(LocalDensity.current) { windowMax.toPx() }
-            val scope = rememberCoroutineScope()
             var lastHeight by remember(item.key) { mutableStateOf(0) }
             val pendingDelta = remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(item.key) {
                 snapshotFlow { pendingDelta.value }.collect { d ->
                     if (d != 0) {
                         pendingDelta.value = 0
+                        // Absolute pin to the true list bottom, not scrollBy(d): scrollBy
+                        // clamps against the previous layout's max, so the window<->full
+                        // settle transition landed one layout low and the action row dipped.
                         if (pinOnReveal()) {
-                            programmaticScroll?.value = true
-                            try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                            if (last >= 0) {
+                                programmaticScroll?.value = true
+                                try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                            }
                         }
                     }
                 }
             }
             val innerScroll = remember(item.key) { ScrollState(0) }
             var innerAuto by remember(item.key) { mutableStateOf(true) }
-            var lastInnerHeight by remember(item.key) { mutableStateOf(0) }
-            val pendingInnerDelta = remember(item.key) { mutableStateOf(0) }
+            // Absolute bottom pin, not a delta drain (1.6.116): the delta version zeroed the
+            // accumulated growth before scrolling and scrollBy clamped against the previous
+            // layout's max, so deltas were lost forever and the window fell behind the text
+            // (the last line clipped under the action row, then snapped). maxValue is read
+            // at apply time, after the layout that grew the content, so nothing can be lost
+            // and repeated pins are no-ops. Fires on every layout that changes maxValue,
+            // including a keyboard-driven window resize (onSizeChanged would miss that).
             LaunchedEffect(item.key) {
-                snapshotFlow { pendingInnerDelta.value }.collect { d ->
-                    if (d != 0) {
-                        pendingInnerDelta.value = 0
-                        if (innerAuto) {
-                            programmaticScroll?.value = true
-                            try { innerScroll.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
-                        }
+                snapshotFlow { innerScroll.maxValue }.collect {
+                    if (innerAuto) {
+                        programmaticScroll?.value = true
+                        try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
                     }
                 }
+            }
+            // Re-arm: innerAuto was set false on the first user touch and never set back, so
+            // the window froze for the rest of the stream after any scroll-up inside it.
+            // Back at the inner bottom, or back at the outer bottom (FAB / follow resumed),
+            // following resumes.
+            LaunchedEffect(item.key) {
+                snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
+            }
+            LaunchedEffect(item.key) {
+                snapshotFlow { listState?.canScrollForward ?: false }.collect { if (!it) innerAuto = true }
             }
             val innerConnection = remember {
                 object : NestedScrollConnection {
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                        if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y > 0f) innerAuto = false
+                        if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y != 0f) innerAuto = false
                         return Offset.Zero
                     }
                 }
@@ -1652,15 +1677,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
-                // First measure: snap straight to the bottom instead of dragging the item
-                // into view with growth deltas (the first-second slide). Also re-fires after
-                // a dispose/recompose when scrolling back from history.
-                if (lastHeight == 0 && windowed && pinOnReveal()) {
-                    scope.launch {
-                        programmaticScroll?.value = true
-                        try { listState?.scrollToItem(index, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-                    }
-                }
+                // Entry is handled by the born-at-bottom list state + initialJump loop, and
+                // the inner maxValue pin handles the window. The old first-measure snap
+                // targeted this item (not the list bottom) and hid the Writing line.
                 // Only the window<->full transition changes the outer height while live;
                 // anchor it by signed delta so the action row does not jump at settle.
                 if (lastHeight != 0 && size.height != lastHeight) {
@@ -1672,18 +1691,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Column {
                 if (windowed) {
                     Box(Modifier.heightIn(max = windowMax)) {
-                        Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection).onSizeChanged { size ->
-                            // First measure (fresh compose or re-entry after dispose): start at
-                            // the bottom of the window, not the top.
-                            if (lastInnerHeight == 0 && size.height > windowMaxPx) {
-                                scope.launch {
-                                    programmaticScroll?.value = true
-                                    try { innerScroll.scrollBy((size.height - windowMaxPx).toFloat()) } finally { programmaticScroll?.value = false }
-                                }
-                            }
-                            if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
-                            lastInnerHeight = size.height
-                        }) {
+                        // The maxValue pin above handles first measure and every growth.
+                        Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                             SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
                         }
                     }
@@ -1783,30 +1792,46 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // only writes text.
     val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
     val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
-    val windowMaxPx = with(LocalDensity.current) { windowMax.toPx() }
-    val scope = rememberCoroutineScope()
     var lastHeight by remember(item.key) { mutableStateOf(0) }
     val pendingDelta = remember(item.key) { mutableStateOf(0) }
     LaunchedEffect(item.key) {
         snapshotFlow { pendingDelta.value }.collect { d ->
             if (d != 0) {
                 pendingDelta.value = 0
+                // Absolute pin to the true list bottom (see the assistant branch, 1.6.116).
                 if (pinOnReveal()) {
-                    programmaticScroll?.value = true
-                    try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                    if (last >= 0) {
+                        programmaticScroll?.value = true
+                        try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                    }
                 }
             }
         }
     }
     val innerScroll = remember(item.key) { ScrollState(0) }
-    var lastInnerHeight by remember(item.key) { mutableStateOf(0) }
-    val pendingInnerDelta = remember(item.key) { mutableStateOf(0) }
+    var innerAuto by remember(item.key) { mutableStateOf(true) }
+    // Same absolute maxValue pin and re-arm as the assistant window (1.6.116): the old delta
+    // drain had no user-scroll gate, so it yanked the expanded block while Kyle read it.
     LaunchedEffect(item.key) {
-        snapshotFlow { pendingInnerDelta.value }.collect { d ->
-            if (d != 0) {
-                pendingInnerDelta.value = 0
+        snapshotFlow { innerScroll.maxValue }.collect {
+            if (innerAuto) {
                 programmaticScroll?.value = true
-                try { innerScroll.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
+            }
+        }
+    }
+    LaunchedEffect(item.key) {
+        snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
+    }
+    LaunchedEffect(item.key) {
+        snapshotFlow { listState?.canScrollForward ?: false }.collect { if (!it) innerAuto = true }
+    }
+    val innerConnection = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y != 0f) innerAuto = false
+                return Offset.Zero
             }
         }
     }
@@ -1828,12 +1853,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (lastHeight == 0 && live && pinOnReveal()) {
-            scope.launch {
-                programmaticScroll?.value = true
-                try { listState?.scrollToItem(index, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-            }
-        }
+        // No first-measure snap here either: it targeted this block, not the list bottom.
         if (lastHeight != 0 && size.height != lastHeight) {
             pendingDelta.value += size.height - lastHeight
         }
@@ -1859,16 +1879,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         if (expanded) {
             if (windowed) {
                 Box(Modifier.heightIn(max = windowMax)) {
-                    Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).onSizeChanged { size ->
-                        if (lastInnerHeight == 0 && size.height > windowMaxPx) {
-                            scope.launch {
-                                programmaticScroll?.value = true
-                                try { innerScroll.scrollBy((size.height - windowMaxPx).toFloat()) } finally { programmaticScroll?.value = false }
-                            }
-                        }
-                        if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
-                        lastInnerHeight = size.height
-                    }) {
+                    // The maxValue pin above handles first measure and every growth.
+                    Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                         SelectionContainer {
                             Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
                         }
