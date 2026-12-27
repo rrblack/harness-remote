@@ -868,6 +868,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         scope.launch {
             delay(60)
             runCatching { composerFocus.requestFocus() }
+            // Re-focus can reset the selection to the start; put the cursor back at the end.
+            if (input == user.text) composerSel = TextFieldValue(user.text, selection = TextRange(user.text.length))
         }
         // No confirmation snackbar: Kyle found it annoying. The text landing in the focused
         // composer is the feedback.
@@ -1580,6 +1582,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
+                // Reset the guard on a shrink (markdown reflow to fewer lines): without it the
+                // next growth below the old max never re-pins and the block drifts low.
+                if (size.height < lastPinnedHeight) lastPinnedHeight = size.height
                 if (size.height > lastPinnedHeight) {
                     lastPinnedHeight = size.height
                     if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
@@ -1697,6 +1702,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
+        if (size.height < lastPinnedHeight) lastPinnedHeight = size.height
         if (size.height > lastPinnedHeight) {
             lastPinnedHeight = size.height
             if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
