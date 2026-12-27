@@ -795,6 +795,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // max is a no-op, so the gate only ever cost a pin.
         if (follow && System.currentTimeMillis() >= suppressPin.value) {
             listState.scrollBy(100_000f)
+            // Retry once against the fresh layout, same reason as pinToBottom in ItemView: a
+            // single scrollBy can clamp to the previous layout's max.
+            if (follow && System.currentTimeMillis() >= suppressPin.value && listState.canScrollForward) {
+                listState.scrollBy(100_000f)
+            }
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -1477,23 +1482,30 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
+            // Pin to the bottom, retrying once against the fresh layout. A single scrollBy can
+            // clamp to the previous layout's max when an advance grows the item by several lines:
+            // the row dips below the column's bottom edge for a frame (clipped, half-height)
+            // before the next iteration catches up. After the first scrollBy returns, layoutInfo
+            // is fresh, so a still-true canScrollForward means the item is now measured taller
+            // and one more scroll lands it. scrollBy at the max is a no-op.
+            suspend fun pinToBottom() {
+                if (!pinOnReveal()) return
+                listState?.scrollBy(100_000f)
+                if (pinOnReveal() && listState?.canScrollForward == true) listState?.scrollBy(100_000f)
+            }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
                     if (!liveNow) {
                         if (shown != textNow) {
                             shown = textNow
-                            // Pin in the same layout pass as the snap, not a frame later. No
-                            // canScrollForward gate: after a pin lands at the bottom it is
-                            // stale-false from the previous layout, and gating on it skips
-                            // every other pin, leaving the action row one step behind until
-                            // the frame after. scrollBy at the max is a no-op.
-                            if (pinOnReveal()) listState?.scrollBy(100_000f)
+                            // Pin in the same layout pass as the snap, not a frame later.
+                            pinToBottom()
                         } else break
                     } else if (shown != textNow) {
                         if (!textNow.startsWith(shown)) {
                             shown = textNow
-                            if (pinOnReveal()) listState?.scrollBy(100_000f)
+                            pinToBottom()
                             continue
                         }
                         val gap = textNow.length - shown.length
@@ -1502,7 +1514,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                         // Pin immediately, before the frame waits: scrollBy suspends until the
                         // layout that measures this advance applies it, so the timestamp row
                         // never drifts behind the growing text.
-                        if (pinOnReveal()) listState?.scrollBy(100_000f)
+                        pinToBottom()
                     }
                 }
             }
@@ -1511,8 +1523,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Column {
                 SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive) }
                 // Action row under the reply (Kyle's spec): the timestamp sits at the far left of the
-                // row, then copy the whole message, then fork it into a new chat.
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                // row, then copy the whole message, then fork it into a new chat. Top padding keeps
+                // the last revealed line from sitting flush against the row while streaming.
+                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     val stamp = fmtTs(item.ts)
                     if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
                     IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
