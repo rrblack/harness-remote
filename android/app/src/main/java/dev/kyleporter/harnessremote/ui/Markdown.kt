@@ -107,11 +107,14 @@ private sealed interface Block {
 }
 
 // URL may contain spaces: local file paths (C:\…\My Folder\file.mp4) do, even though
-// bionic-attached:// URLs never do. Non-greedy up to the closing paren, as in Markdown,
-// but the paren is optional at end of line: a model message sometimes emits
+// bionic-attached:// URLs never do. The destination may also contain one level of balanced
+// parens (a model writes `![cmp1.png (1620×1212)](C:/…/cmp1.png (1620×1212))`): a plain
+// non-greedy `.+?` stopped at the first `)` inside the URL, truncating the path so the
+// fetch failed and the picture fell back to its markdown source (plus a stray `)` line).
+// The paren is optional at end of line: a model message sometimes emits
 // ![alt](bionic-attached://id.png?w=… with the closing paren missing (verified in the
 // stored transcript), and strict Markdown would drop the picture entirely.
-private val imageRe = Regex("!\\[([^\\]]*)\\]\\((.+?)(?:\\s+\"[^\"]*\")?(?:\\)|$)")
+private val imageRe = Regex("!\\[([^\\]]*)\\]\\(((?:[^()]|\\([^()]*\\))*?)(?:\\s+\"[^\"]*\")?(?:\\)|$)")
 
 // A quoted or placeholder picture (an ![alt](...) example in prose, or ![alt](bionic-attached://<id>.png)
 // copied out of source comments) is not a picture: left as text instead of a failed-image row that

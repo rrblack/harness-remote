@@ -32,6 +32,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.ui.draw.rotate
@@ -1737,26 +1738,23 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
 private class BlockAnchor {
     private var top = 0f
     private var height = 0
-    private var armTop = 0f
-    private var armHeight = 0
     var onShift: (Float) -> Unit = {}
     var armed by mutableStateOf(false)
 
     fun arm() {
-        armTop = top
-        armHeight = height
         armed = true
     }
 
     fun placed(y: Float, h: Int) {
-        top = y
+        // Incremental: while armed (an expand/collapse just toggled), every placement
+        // whose height changed reports the top's movement since the PREVIOUS placement,
+        // so an animated expansion is tracked frame by frame instead of one jump that
+        // the list then snaps back. The 800 ms window disarms it in rememberBlockAnchor.
         val changed = h != height
+        val dy = y - top
+        top = y
         height = h
-        if (armed && changed) {
-            armed = false
-            val dy = y - armTop
-            if (dy != 0f) onShift(dy)
-        }
+        if (armed && changed && dy != 0f) onShift(dy)
     }
 }
 
@@ -1806,7 +1804,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     // Opening a block pauses following (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
@@ -1880,7 +1878,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
         Row {
             Dot(dot, Modifier.padding(top = 6.dp))
             Text(
