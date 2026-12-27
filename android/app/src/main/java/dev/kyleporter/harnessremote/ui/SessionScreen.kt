@@ -599,14 +599,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val itemsCache = remember(id) { ItemsCache() }
     val buildLock = remember(id) { Mutex() }
     val diskFile = remember(id) { transcriptFile(context, id) }
-    // Only seed when history has NOT arrived yet. On a warm reopen the event flow already
-    // holds the latest history; painting the (older) seed first and then rebuilding from the
-    // events swapped the visible content on open (1.6.102). With events present, the tail
-    // build below paints the newest events directly and the full build only adds older items
-    // above, so the bottom stays put.
-    var shown by remember(id) {
-        mutableStateOf(if (events.isEmpty()) SessionTranscriptCache.get(id) ?: loadTranscriptSync(diskFile) ?: emptyList() else emptyList())
-    }
+    // Never paint a cached seed: a seed is a snapshot from an earlier build, and if any
+    // message arrived since it was written, the first paint showed the old messages and then
+    // swapped to the real history (Kyle's 18:30 recording). The first paint is always built
+    // from events: the tail build below paints the newest 250 events as soon as they land,
+    // and the full build only adds older items above it, so the bottom never moves. Before
+    // events land the chat shows a loading row, not stale content (1.6.103).
+    var shown by remember(id) { mutableStateOf(emptyList<Item>()) }
     val shownNow by rememberUpdatedState(shown)
     // Save the parsed list when leaving the chat so the next cold open can seed from disk.
     DisposableEffect(id) {
@@ -1025,6 +1024,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                // History has not landed yet: a loading row, not stale seed content.
+                if (shown.isEmpty() && events.isEmpty()) {
+                    item { Text("Loading…", Modifier.fillMaxWidth().padding(vertical = 24.dp), color = Gray, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                }
                 items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
                     ItemView(
                         item,
