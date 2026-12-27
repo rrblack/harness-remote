@@ -652,8 +652,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // Prefetch a few items ahead of the viewport so their first layout (markdown parse,
     // text line-breaking, image fetch) is paid before they arrive; without it a fast
     // fling hitches on every long item it meets.
-    val listState = remember(id) {
+    // Born at the bottom: once the first items exist, the state starts on the last item with a
+    // bottom-align offset, so the FIRST layout already shows the latest message. A scrollToItem
+    // issued after the first layout clamps against estimated heights for the unmeasured items
+    // above the viewport and lands mid-chat ("Found it-", ~73% down a 4000-item list), then
+    // walks down as items measure. Recreating the state on the empty -> non-empty transition is
+    // the only way to set the initial position before layout; items stays non-empty after that.
+    val listState = remember(id, items.isNotEmpty()) {
         androidx.compose.foundation.lazy.LazyListState(
+            firstVisibleItemIndex = if (items.isEmpty()) 0 else items.lastIndex,
+            firstVisibleItemScrollOffset = if (items.isEmpty()) 0 else Int.MAX_VALUE,
             prefetchStrategy = androidx.compose.foundation.lazy.LazyListPrefetchStrategy(nestedPrefetchItemCount = 6)
         )
     }
@@ -838,6 +846,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(id, items) {
         if (initialJump || items.isEmpty()) return@LaunchedEffect
         initialJump = true
+        // Two steps: top-aligning the last item first forces it to be measured and laid out,
+        // then bottom-aligning it only needs local backfill (one viewport of preceding items),
+        // instead of a single bottom-align that clamps against estimated heights for every
+        // unmeasured item above. The re-pin loop covers any residual estimate error.
+        listState.scrollToItem(items.lastIndex, scrollOffset = 0)
         listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
         for (n in 1..6) {
             delay(120)
