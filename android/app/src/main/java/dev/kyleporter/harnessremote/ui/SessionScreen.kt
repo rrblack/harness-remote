@@ -852,7 +852,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (!programmaticScroll.value && source == NestedScrollSource.UserInput && available.y > 0f) follow = false
+                if (!programmaticScroll.value && source == NestedScrollSource.UserInput) {
+                    if (available.y > 0f) follow = false
+                    // Near-bottom re-arm (1.6.121): exact-bottom re-arm left follow off
+                    // forever when the user stopped a line short. The true last item being
+                    // on screen means caught up; the batch/first-measure pins settle it.
+                    else if (available.y < 0f) {
+                        val info = listState.layoutInfo
+                        if (info.visibleItemsInfo.any { it.index == info.totalItemsCount - 1 }) follow = true
+                    }
+                }
                 return Offset.Zero
             }
         }
@@ -1161,7 +1170,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 SmallFloatingActionButton(
                     // Scroll explicitly: the batch pin skips live streaming items (the delta
                     // drain owns following then), so setting follow alone would not move.
-                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..3) { delay(120); if (follow) scrollToBottom() } } } },
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..6) { delay(100); if (follow) scrollToBottom() } } } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1680,12 +1689,23 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
             }
             LaunchedEffect(item.key) {
-                snapshotFlow { listState?.canScrollForward ?: false }.collect { if (!it) innerAuto = true }
+                // Near-bottom too: last item on screen re-arms even a few px short (1.6.121).
+                snapshotFlow {
+                    val st = listState ?: return@snapshotFlow false
+                    !st.canScrollForward || st.layoutInfo.visibleItemsInfo.any { it.index == st.layoutInfo.totalItemsCount - 1 }
+                }.collect { if (it) innerAuto = true }
             }
-            val innerConnection = remember {
+            val innerDensity = LocalDensity.current
+            val innerBottomThresholdPx = with(innerDensity) { 48.dp.toPx() }
+            val innerConnection = remember(innerDensity) {
                 object : NestedScrollConnection {
                     override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                        if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y != 0f) innerAuto = false
+                        if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput) {
+                            if (available.y > 0f) innerAuto = false
+                            // Near-bottom re-arm (1.6.121): exact-bottom re-arm left the
+                            // window frozen when the user stopped a line short.
+                            else if (available.y < 0f && innerScroll.maxValue - innerScroll.value <= innerBottomThresholdPx) innerAuto = true
+                        }
                         return Offset.Zero
                     }
                 }
@@ -1734,7 +1754,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     // Fixed height from the first measure, not heightIn(max): while content
                     // is shorter than the cap the box grew with every reveal step and the
                     // outer list moved for the first second or two of every stream (1.6.119).
-                    Box(Modifier.height(windowMax)) {
+                    // BottomStart: short content sits just above the action row instead of
+                    // leaving a dead gap under it (1.6.121).
+                    Box(Modifier.height(windowMax), contentAlignment = Alignment.BottomStart) {
                         // The maxValue pin above handles first measure and every growth.
                         Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                             SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
@@ -1859,12 +1881,22 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
     }
     LaunchedEffect(item.key) {
-        snapshotFlow { listState?.canScrollForward ?: false }.collect { if (!it) innerAuto = true }
+        // Near-bottom too, same as the assistant window (1.6.121).
+        snapshotFlow {
+            val st = listState ?: return@snapshotFlow false
+            !st.canScrollForward || st.layoutInfo.visibleItemsInfo.any { it.index == st.layoutInfo.totalItemsCount - 1 }
+        }.collect { if (it) innerAuto = true }
     }
-    val innerConnection = remember {
+    val innerDensity = LocalDensity.current
+    val innerBottomThresholdPx = with(innerDensity) { 48.dp.toPx() }
+    val innerConnection = remember(innerDensity) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y != 0f) innerAuto = false
+                if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput) {
+                    if (available.y > 0f) innerAuto = false
+                    // Near-bottom re-arm, same as the assistant window (1.6.121).
+                    else if (available.y < 0f && innerScroll.maxValue - innerScroll.value <= innerBottomThresholdPx) innerAuto = true
+                }
                 return Offset.Zero
             }
         }
@@ -1923,7 +1955,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         if (expanded) {
             if (windowed) {
                 // Fixed height, same reason as the assistant window (1.6.119).
-                Box(Modifier.height(windowMax)) {
+                // BottomStart: short content sits just above the action row (1.6.121).
+                Box(Modifier.height(windowMax), contentAlignment = Alignment.BottomStart) {
                     // The maxValue pin above handles first measure and every growth.
                     Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                         SelectionContainer {
