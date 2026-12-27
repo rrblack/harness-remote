@@ -834,10 +834,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val programmaticScroll = remember { mutableStateOf(false) }
     // Scroll to the true bottom of the LIST, not items.lastIndex: the Writing-line item sits
     // below the last chat item, so pinning to items.lastIndex aligns that item's bottom with
-    // the viewport bottom and pushes the Writing line off-screen (1.6.116). layoutInfo counts
-    // every list item, including unsent bubbles and the status line.
+    // the viewport bottom and pushes the Writing line off-screen (1.6.116). The count below
+    // covers every list item, including unsent bubbles and the status line.
     val scrollToBottom: suspend () -> Unit = {
-        val last = listState.layoutInfo.totalItemsCount - 1
+        // Deterministic last index from the item lists, not layoutInfo (stale at tap time):
+        // a short pin left canScrollForward true, so follow/innerAuto never re-armed and the
+        // jump never kept up for the rest of the stream (1.6.119).
+        val last = items.size + unsent.size + (if (showWorking) 1 else 0) - 1
         if (last >= 0) {
             programmaticScroll.value = true
             try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
@@ -1147,7 +1150,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 SmallFloatingActionButton(
                     // Scroll explicitly: the batch pin skips live streaming items (the delta
                     // drain owns following then), so setting follow alone would not move.
-                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) scrollToBottom() } },
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..3) { delay(120); if (follow) scrollToBottom() } } } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1649,6 +1652,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     }
                 }
             }
+            // Re-arm must snap NOW: snapshotFlow{maxValue} only emits on change, so a
+            // re-armed window waited for the next batch (or never, if the stream paused)
+            // before catching up (1.6.119).
+            LaunchedEffect(innerAuto) {
+                if (innerAuto) {
+                    programmaticScroll?.value = true
+                    try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
+                }
+            }
             // Re-arm: innerAuto was set false on the first user touch and never set back, so
             // the window froze for the rest of the stream after any scroll-up inside it.
             // Back at the inner bottom, or back at the outer bottom (FAB / follow resumed),
@@ -1708,7 +1720,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
                 if (windowed) {
-                    Box(Modifier.heightIn(max = windowMax)) {
+                    // Fixed height from the first measure, not heightIn(max): while content
+                    // is shorter than the cap the box grew with every reveal step and the
+                    // outer list moved for the first second or two of every stream (1.6.119).
+                    Box(Modifier.height(windowMax)) {
                         // The maxValue pin above handles first measure and every growth.
                         Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                             SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
@@ -1822,6 +1837,13 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             }
         }
     }
+    // Re-arm snap, same reason as the assistant window (1.6.119).
+    LaunchedEffect(innerAuto) {
+        if (innerAuto) {
+            programmaticScroll?.value = true
+            try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
+        }
+    }
     LaunchedEffect(item.key) {
         snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
     }
@@ -1889,7 +1911,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         }
         if (expanded) {
             if (windowed) {
-                Box(Modifier.heightIn(max = windowMax)) {
+                // Fixed height, same reason as the assistant window (1.6.119).
+                Box(Modifier.height(windowMax)) {
                     // The maxValue pin above handles first measure and every growth.
                     Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                         SelectionContainer {
