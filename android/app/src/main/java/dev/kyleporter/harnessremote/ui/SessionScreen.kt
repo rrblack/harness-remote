@@ -1616,14 +1616,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // Hugging height + pre-write pin (1.6.125): no window, no inner scroll, no
-            // gap. The reveal loop is the sole pin owner while streaming and issues
-            // requestScrollToItem BEFORE writing the next shown step, so the pending
-            // scroll is consumed by the layout pass that measures the grown text, not
-            // one frame after it. Earlier pre-write attempts aimed at items.lastIndex,
-            // leaving the Writing line (the true list bottom) off-screen; this targets
-            // totalItemsCount - 1, stable during a stream because no items are added
-            // while text grows. Copy and fork always use the real item.text.
+            // Hugging height + awaited pin (1.6.127): no window, no inner scroll, no
+            // gap. The reveal loop is the sole pin owner while streaming. A pre-issued
+            // requestScrollToItem still resolves against the previous layout's total
+            // height (ghost frame in the 23:18 recording), so instead each step writes
+            // the text and then AWAITS scrollToItem to the true list bottom
+            // (totalItemsCount - 1, stable during a stream) before the next write.
+            // The grown text is never drawn at the old scroll offset. Copy and fork
+            // always use the real item.text.
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
@@ -1633,13 +1633,16 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
                     if (!textNow.startsWith(shown)) { shown = textNow; continue }
-                    if (pinOnReveal()) {
-                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                        if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-                    }
                     val gap = textNow.length - shown.length
                     val step = (gap / 6).coerceIn(3, 40)
                     shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
+                    if (pinOnReveal()) {
+                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                        if (last >= 0) {
+                            programmaticScroll?.value = true
+                            try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                        }
+                    }
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
@@ -1710,9 +1713,9 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view for both the expanded body and the collapsed preview. The reveal
-    // loop is the sole pin owner while live: it pre-issues requestScrollToItem to the
-    // true list bottom before writing the next step (1.6.125, same shape as the reply),
-    // and the body hugs its content instead of living in a fixed-height window.
+    // loop is the sole pin owner while live: each step writes the text and then awaits
+    // scrollToItem to the true list bottom before the next write (1.6.127, same shape
+    // as the reply), and the body hugs its content instead of living in a window.
     var shown by remember(item.key) { mutableStateOf(item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
@@ -1722,13 +1725,16 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
             if (!textNow.startsWith(shown)) { shown = textNow; continue }
-            if (pinOnReveal()) {
-                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-            }
             val gap = textNow.length - shown.length
             val step = (gap / 6).coerceIn(3, 40)
             shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
+            if (pinOnReveal()) {
+                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                if (last >= 0) {
+                    programmaticScroll?.value = true
+                    try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                }
+            }
         }
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
