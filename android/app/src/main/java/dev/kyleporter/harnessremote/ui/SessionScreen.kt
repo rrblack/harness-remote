@@ -647,6 +647,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     val items = shown
+    // While the last item is a live assistant/thinking block, a 2-line slack spacer
+    // renders as the list's last item (1.6.128). The pin targets it, so the action row
+    // and Writing line sit two lines above the fold and a one-layout-late pin can never
+    // clip them; at settle the spacer disappears and the batch pin re-anchors.
+    val streamingSpacer = effectiveSession?.busy == true && (items.lastOrNull() is Item.Assistant || items.lastOrNull() is Item.Thinking)
     val showWorking = effectiveSession != null && (effectiveSession.state == "waiting" || (!interactive && effectiveSession.state == "running"))
     val scope = rememberCoroutineScope()
     // Activity-result callbacks (photo/file pickers, save location) and the permission gate can
@@ -843,7 +848,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // Deterministic last index from the item lists, not layoutInfo (stale at tap time):
         // a short pin left canScrollForward true, so follow/innerAuto never re-armed and the
         // jump never kept up for the rest of the stream (1.6.119).
-        val last = items.size + unsent.size + (if (showWorking) 1 else 0) - 1
+        val last = items.size + unsent.size + (if (showWorking) 1 else 0) + (if (streamingSpacer) 1 else 0) - 1
         if (last >= 0) {
             programmaticScroll.value = true
             try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
@@ -907,10 +912,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     LaunchedEffect(items, follow) {
-        // While the last item is a streaming assistant/thinking block, its reveal loop owns
-        // the pin: this batch pin racing it on stale cached heights was the dip (1.6.109).
-        val last = items.lastOrNull()
-        if (session?.busy == true && (last is Item.Assistant || last is Item.Thinking)) return@LaunchedEffect
+        // While a live assistant/thinking block streams, its reveal loop owns the pin;
+        // this batch pin racing it on stale cached heights was the dip (1.6.109).
+        if (streamingSpacer) return@LaunchedEffect
         // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
         // max is a no-op, so the gate only ever cost a pin.
@@ -1014,6 +1018,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // streaming (1.6.99): it absorbs the pin's one-pass lag so nothing clips, and because it
     // lives inside the last item the list's bottom margin stays exactly what it always was.
     val streamSlack = if (busy) with(LocalDensity.current) { (21f * LocalConfiguration.current.fontScale + 2f).toDp() } else 0.dp
+    // Two text lines of slack as the list's last item while streaming (1.6.128): the
+    // pin bottom-aligns this spacer, so the action row and Writing line ride two lines
+    // above the fold and a one-layout-late pin cannot clip them.
+    val streamSpacerHeight = with(LocalDensity.current) { (2f * (21f * LocalConfiguration.current.fontScale + 2f)).toDp() }
     // Only the LAST ask in the transcript can be pending. Searching for any unanswered Ask
     // resurrects ancient ones (e.g. a prompt answered on the PC before a restart, whose answer
     // event never landed) as a panel for a question nobody is asking anymore.
@@ -1162,6 +1170,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             apiHarness = harness?.apiModels != null,
                         )
                     }
+                }
+                if (streamingSpacer) {
+                    item(key = "streamSpacer") { Spacer(Modifier.fillMaxWidth().height(streamSpacerHeight)) }
                 }
             }
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
@@ -1616,14 +1627,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // Hugging height + awaited pin (1.6.127): no window, no inner scroll, no
-            // gap. The reveal loop is the sole pin owner while streaming. A pre-issued
-            // requestScrollToItem still resolves against the previous layout's total
-            // height (ghost frame in the 23:18 recording), so instead each step writes
-            // the text and then AWAITS scrollToItem to the true list bottom
-            // (totalItemsCount - 1, stable during a stream) before the next write.
-            // The grown text is never drawn at the old scroll offset. Copy and fork
-            // always use the real item.text.
+            // Hugging height + pre-write pin to the slack spacer (1.6.128): no window,
+            // no inner scroll. The reveal loop is the sole pin owner and issues
+            // requestScrollToItem BEFORE writing the next shown step, targeting the
+            // list's true bottom (totalItemsCount - 1, the 2-line spacer while
+            // streaming). Awaiting scrollToItem instead made it worse (1.6.127): it
+            // returns against the stale layout, so serializing forced one stale
+            // layout per step. The spacer absorbs the residual one-layout lag.
+            // Copy and fork always use the real item.text.
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
@@ -1633,16 +1644,13 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
                     if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                    if (pinOnReveal()) {
+                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                        if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+                    }
                     val gap = textNow.length - shown.length
                     val step = (gap / 6).coerceIn(3, 40)
                     shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
-                    if (pinOnReveal()) {
-                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                        if (last >= 0) {
-                            programmaticScroll?.value = true
-                            try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-                        }
-                    }
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
@@ -1713,9 +1721,9 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view for both the expanded body and the collapsed preview. The reveal
-    // loop is the sole pin owner while live: each step writes the text and then awaits
-    // scrollToItem to the true list bottom before the next write (1.6.127, same shape
-    // as the reply), and the body hugs its content instead of living in a window.
+    // loop is the sole pin owner while live: it pre-issues requestScrollToItem to the
+    // true list bottom (the slack spacer) before writing the next step (1.6.128, same
+    // shape as the reply), and the body hugs its content instead of living in a window.
     var shown by remember(item.key) { mutableStateOf(item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
@@ -1725,16 +1733,13 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
             if (!textNow.startsWith(shown)) { shown = textNow; continue }
+            if (pinOnReveal()) {
+                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+            }
             val gap = textNow.length - shown.length
             val step = (gap / 6).coerceIn(3, 40)
             shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
-            if (pinOnReveal()) {
-                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                if (last >= 0) {
-                    programmaticScroll?.value = true
-                    try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-                }
-            }
         }
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
