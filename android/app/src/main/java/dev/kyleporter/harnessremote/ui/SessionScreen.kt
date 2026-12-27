@@ -29,6 +29,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -97,6 +98,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -644,10 +647,23 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(id, items) {
         if (!initialJump && items.isNotEmpty()) {
             initialJump = true
-            listState.scrollToItem(items.lastIndex)
+            // Global-bottom offset, not the item's top: the first paint can be the seeded
+            // transcript (the previous open's parse), whose last item is older than the live
+            // history. Top-aligning it opened the chat mid-message and the follow pin then
+            // walked it down (Kyle's 18:12 recording); bottom-aligning shows the newest seeded
+            // message and the history batch corrects the rest.
+            listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
+    // The composer's value+selection bound together so a programmatic fill (revert, queue edit,
+    // cancelled send) can put the cursor at the END of the text; an unbound value lands it at the
+    // start (Kyle, 18:16).
+    var composerSel by remember(id) { mutableStateOf(TextFieldValue(hub.draft(id))) }
+    fun setInput(t: String, cursorToEnd: Boolean = false) {
+        input = t
+        composerSel = if (cursorToEnd) TextFieldValue(t, selection = TextRange(t.length)) else TextFieldValue(t)
+    }
     val composerFocus = remember { FocusRequester() } // the undo arrow drops a message's text here and focuses it
     val clipboard = LocalClipboardManager.current
     var error by remember { mutableStateOf<String?>(null) }
@@ -835,7 +851,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // it. The bridge truncates its transcript and tells the phone (the list filters down and rebuilds);
     // the driver rolls Bionic's own copy back in parallel, queued ahead of any resend that follows.
     fun revertUserMessage(user: Item.User) {
-        input = user.text
+        setInput(user.text, cursorToEnd = true)
         follow = true
         scope.launch {
             delay(60)
@@ -979,9 +995,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 // one layout pass behind a wrap (requestScrollToItem is consumed at the start
                 // of the next measure, after the item already grew), so without slack the whole
                 // block drew one line low for a frame and the "Writing..." line was sliced by
-                // the composer edge. 28dp of bottom padding keeps the global max 28dp above
-                // the fold: a one-line (21sp) lag still leaves every row fully visible.
-                contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 28.dp),
+                // the composer edge. Bottom slack only while a reply is streaming: one text line of breathing room
+                // that absorbs the pin's one-pass lag so nothing clips. At rest it is zero, so
+                // the margin under the last line is exactly what it always was (Kyle, 18:16).
+                contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = if (busy) with(LocalDensity.current) { (21f * LocalConfiguration.current.fontScale + 2f).toDp() } else 0.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
@@ -1006,7 +1023,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
                         onForkReply = { forkTarget = it },
                         onQueueEdit = { u ->
-                            input = u.text
+                            setInput(u.text, cursorToEnd = true)
                             act { client.bionicQueueRemove(id, u.seq) }
                         },
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
@@ -1029,7 +1046,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 items(unsent, key = { "o" + it.cid }) { msg ->
                     UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
                         client.cancelOutgoing(msg.cid)
-                        if (input.isBlank()) input = msg.text
+                        if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
                     }
                 }
                 // The status line scrolls with the chat (Kyle's spec): it is an ordinary list
@@ -1150,8 +1167,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     enabled = files.size < MAX_ATTACHED_FILES,
                 ) { Icon(AttachFileIcon, "Attach a file", tint = Gray) }
                 OutlinedTextField(
-                    value = input,
-                    onValueChange = { input = it },
+                    value = composerSel,
+                    onValueChange = { composerSel = it; input = it.text },
                     modifier = Modifier.weight(1f).focusRequester(composerFocus),
                     placeholder = {
                         Text(
@@ -1177,12 +1194,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             val text = input
                             val sending = photos.toList()
                             val sendingFiles = files.toList()
-                            input = ""
+                            setInput("")
                             photos.clear()
                             files.clear()
                             follow = true
                             act {
-                                try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                                try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                             }
                         },
                     ) { Text("⚡", fontSize = 20.sp) }
@@ -1193,12 +1210,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         val text = input
                         val sending = photos.toList()
                         val sendingFiles = files.toList()
-                        input = ""
+                        setInput("")
                         photos.clear()
                         files.clear()
                         follow = true
                         act {
-                            try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { input = text; photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                            try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                         }
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (canSend) Red else Gray) }
@@ -1513,7 +1530,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // measured, requestScrollToItem stores the pending scroll, which LazyColumn
             // consumes at the start of the NEXT measure pass. The pin therefore lands one
             // pass behind a wrap and the block draws one line low for a single frame;
-            // the 28dp bottom contentPadding absorbs that overshoot so nothing clips
+            // the one-line bottom slack absorbs that overshoot so nothing clips
             // (verified frame-by-frame on Kyle's 14:30 recording: every dip was exactly
             // one line, one frame). onSizeChanged only fires when the height actually
             // changes, so this is bounded to one request per growth, never a
