@@ -154,6 +154,7 @@ import dev.kyleporter.harnessremote.Route
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.BridgeEvent
 import dev.kyleporter.harnessremote.net.ConnState
+import dev.kyleporter.harnessremote.net.SessionSummary
 import dev.kyleporter.harnessremote.net.Outgoing
 import dev.kyleporter.harnessremote.net.baseName
 import kotlinx.coroutines.delay
@@ -581,6 +582,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // A second bridge session on a Bionic chat is left out of the list (one entry per chat); while it is open
     // here, follow the listed one on the same chat (same title and state).
     val session = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
+    // A sessions broadcast that momentarily omits this chat would null `session`, blanking the
+    // red Working line and flipping busy (and with it the live windows) for a frame. Hold the
+    // last seen entry for the Working/busy checks; actions still use the live `session`.
+    var lastSession by remember(id) { mutableStateOf<SessionSummary?>(null) }
+    if (session != null) lastSession = session
+    val effectiveSession = session ?: lastSession
     val harness = hello?.harnesses?.find { it.id == session?.harness }
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
@@ -640,7 +647,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     val items = shown
-    val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
+    val showWorking = effectiveSession != null && (effectiveSession.state == "waiting" || (!interactive && effectiveSession.state == "running"))
     val scope = rememberCoroutineScope()
     // Activity-result callbacks (photo/file pickers, save location) and the permission gate can
     // fire after this chat has left composition; launching on the rememberCoroutineScope then
@@ -977,7 +984,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         is Item.Assistant -> "Writing"
         else -> null
     }
-    val busy = session?.busy == true
+    val busy = effectiveSession?.busy == true
     // One text line of slack, applied to the status line's own bottom padding while a reply is
     // streaming (1.6.99): it absorbs the pin's one-pass lag so nothing clips, and because it
     // lives inside the last item the list's bottom margin stays exactly what it always was.
@@ -1605,6 +1612,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // that one transition). The reveal loop only writes text.
             val windowed = (assistantLive || shown != textNow) && viewportHeightPx > 0
             val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+            val scope = rememberCoroutineScope()
             var lastHeight by remember(item.key) { mutableStateOf(0) }
             val pendingDelta = remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(item.key) {
@@ -1677,9 +1685,19 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
-                // Entry is handled by the born-at-bottom list state + initialJump loop, and
-                // the inner maxValue pin handles the window. The old first-measure snap
-                // targeted this item (not the list bottom) and hid the Writing line.
+                // First measure of a NEW windowed item mid-chat: the batch pin skips live
+                // items and the inner pin only scrolls inside the window, so without this
+                // the new block (and the Writing line) sits below the fold until the FAB.
+                // Targets the true list bottom, not this item (1.6.117).
+                if (lastHeight == 0 && windowed && pinOnReveal()) {
+                    scope.launch {
+                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                        if (last >= 0) {
+                            programmaticScroll?.value = true
+                            try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                        }
+                    }
+                }
                 // Only the window<->full transition changes the outer height while live;
                 // anchor it by signed delta so the action row does not jump at settle.
                 if (lastHeight != 0 && size.height != lastHeight) {
@@ -1754,15 +1772,16 @@ private fun ReviewLine(item: Item.Review) {
 @Composable
 private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
-    // When a live block finishes, its two-line preview vanishes at once and the list shrinks
-    // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
-    // a moment so the height change lands after the next content, not on the same frame.
+    // Hold the two-line preview briefly after a live block finishes, so the list does not
+    // shrink under the viewport mid-turn (the visible bounce of fast dialogue). Only a
+    // true->false transition starts the hold: initializing previewKept on first compose
+    // flashed the preview on every chat open, and the old `streamed` gate hid it until the
+    // second batch and reset whenever the block re-entered composition (1.6.117).
     var previewKept by remember(item.key) { mutableStateOf(false) }
+    var wasLive by remember(item.key) { mutableStateOf(false) }
     LaunchedEffect(live) {
-        if (live) { previewKept = false; return@LaunchedEffect }
-        previewKept = true
-        delay(1100)
-        previewKept = false
+        if (live) { wasLive = true; return@LaunchedEffect }
+        if (wasLive) { previewKept = true; delay(1100); previewKept = false }
     }
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view of the text for both the expanded body and the collapsed preview: while a
@@ -1770,17 +1789,6 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // up/down jitter of an expanded thinking block. The reveal loop below advances it in calm
     // <= one-line steps and pins at measure time; when the block is done the text snaps through.
     var shown by remember(item.key) { mutableStateOf(item.text) }
-    // Only a block whose text actually changed while live is really streaming. On opening a chat the
-    // trailing partial block can briefly read as live (stale busy flag) with old history text; showing
-    // its last lines for a second then hiding them is a flash, not a stream. Gate the preview on a
-    // change seen while live.
-    var streamed by remember(item.key) { mutableStateOf(false) }
-    var lastSeenText by remember(item.key) { mutableStateOf<String?>(null) }
-    LaunchedEffect(item.text, live) {
-        if (live && lastSeenText != null && item.text != lastSeenText) streamed = true
-        lastSeenText = item.text
-        // No settle snap here: the frame loop below catches up in steps once live flips off.
-    }
     // Frame-loop reveal, same shape as the assistant reply (1.6.95): a time throttle let a batch
     // land as several lines at once with no pin between, so the block's bottom drifted below the
     // fold and snapped back on the next batch (the up/down switch Kyle saw). The loop advances
@@ -1792,6 +1800,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // only writes text.
     val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
     val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+    val scope = rememberCoroutineScope()
     var lastHeight by remember(item.key) { mutableStateOf(0) }
     val pendingDelta = remember(item.key) { mutableStateOf(0) }
     LaunchedEffect(item.key) {
@@ -1853,7 +1862,17 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        // No first-measure snap here either: it targeted this block, not the list bottom.
+        // First measure of a live block mid-chat: same fold problem as the assistant
+        // branch; pin to the true list bottom when following (1.6.117).
+        if (lastHeight == 0 && live && pinOnReveal()) {
+            scope.launch {
+                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                if (last >= 0) {
+                    programmaticScroll?.value = true
+                    try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                }
+            }
+        }
         if (lastHeight != 0 && size.height != lastHeight) {
             pendingDelta.value += size.height - lastHeight
         }
@@ -1891,7 +1910,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
                     Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
                 }
             }
-        } else if (streamed && (live || previewKept)) {
+        } else if (shown.isNotBlank() && (live || previewKept)) {
             // Fixed 2-line height (minLines) so streaming never changes this block's height. The
             // spinner and the status line carry the live feel; the preview carries the content.
             Text(
