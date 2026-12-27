@@ -1107,18 +1107,11 @@ fun MarkdownText(
     live: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
-    // While the reply is still streaming, parse nothing: every markdown construct flips style
-    // as it completes mid-stream (a pipe row becomes a dark table box, a fence becomes a mono
-    // block, a heading lands), and each flip re-lays out the whole message under the follow
-    // pin, which is the erratic jumping and ghosting. Plain text only grows monotonically.
-    // The full markdown render happens once, when the turn settles and live goes false.
-    if (live) {
-        Text(text, color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
-        return
-    }
-    val blocks = remember(text) { parseBlocks(text) }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        blocks.forEach { b ->
+    // One renderer for both paths: a block's style is decided once it is parsed, and the
+    // measure-time pin in SessionScreen places the grown item in the same frame, so a
+    // style landing is no longer the dip it used to be under coroutine pins.
+    @Composable
+    fun renderBlock(b: Block) {
             when (b) {
                 is Block.Paragraph -> InlineMd(b.text, onLink, color, fontSize, lineHeight = fontSize * 1.4f)
                 is Block.Heading -> InlineMd(
@@ -1177,6 +1170,24 @@ fun MarkdownText(
                 is Block.Video -> MarkdownVideo(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenVideo) { f, name -> onSaveMedia(f, null, name) }
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
+    }
+    // While streaming, render every completed block (blank-line terminated) as markdown so
+    // headings and bold show as they arrive, and keep only the trailing partial block as
+    // plain text: it is still growing, and its constructs (an unclosed **, a half-typed
+    // heading) must not flip style under the reader. Completed blocks never restyle.
+    if (live) {
+        val cut = text.lastIndexOf("\n\n")
+        val done = if (cut >= 0) text.substring(0, cut) else ""
+        val tail = if (cut >= 0) text.substring(cut + 2) else text
+        val doneBlocks = remember(done) { if (done.isEmpty()) emptyList() else parseBlocks(done) }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            doneBlocks.forEach { renderBlock(it) }
+            if (tail.isNotBlank()) Text(tail, color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
         }
+        return
+    }
+    val blocks = remember(text) { parseBlocks(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        blocks.forEach { renderBlock(it) }
     }
 }

@@ -1493,9 +1493,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // A delay-based throttle made it worse: accumulated text lands in one bigger step.
             // So a frame loop advances the shown text toward the real text by a slice of the
             // remaining gap each frame, so the message grows at a steady rate whatever the
-            // batching does. MarkdownText renders plain text while live (no style flips), and
-            // the full text snaps through the moment the turn settles. Copy and fork always
-            // use the real item.text, never this view.
+            // batching does. MarkdownText renders completed blocks as markdown while live and
+            // only the trailing partial block as plain text, and the full text snaps through
+            // the moment the turn settles. Copy and fork always use the real item.text,
+            // never this view.
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
