@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.64';
+const VERSION = '1.5.65';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -200,6 +200,56 @@ config.lmstudio = localUrl(config.lmstudio, 1234);
 
 const port = Number(flag('--port') || config.port);
 const host = String(flag('--host') || config.host);
+
+// Detach by default when run from a terminal: spawn a background child that owns the server,
+// confirm it bound, print the pairing code, and exit. Closing the terminal then cannot kill the
+// bridge (it used to: a first-time user who closed the window was left with a dead bridge and no
+// way to see why). --detached marks the child; --no-detach keeps the old foreground behavior.
+// Top-level await, and every path exits: the parent must never fall through and start its own
+// server on the same port, or it races the child and prints a second, dead pairing code.
+if (!argv.includes('--detached') && !argv.includes('--no-detach')) {
+  const already = await fetchJson(`http://127.0.0.1:${port}/health`).catch(() => null);
+  if (already && already.name === 'harness-bridge') {
+    console.error(`A Harness Bridge (${already.version || '?'}) is already running on port ${port}, so you don't need a second one.`);
+    console.error('Use the window it is running in. For a new pairing code, stop that one with Ctrl+C and start it again.');
+    process.exit(0);
+  }
+  const givenCode = flag('--pairing-code');
+  const code = typeof givenCode === 'string' && /^\d{6}$/.test(givenCode) ? givenCode : String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  const logDir = path.join(os.homedir(), '.harness-remote');
+  fs.mkdirSync(logDir, { recursive: true });
+  // Windows rejects redirected stdio on a detached spawn, so the child's console output is
+  // dropped there (the parent prints everything the user needs); elsewhere it appends to logs.
+  const out = IS_WIN ? 'ignore' : fs.createWriteStream(path.join(logDir, 'bridge.log'), { flags: 'a' });
+  const err = IS_WIN ? 'ignore' : fs.createWriteStream(path.join(logDir, 'bridge.err'), { flags: 'a' });
+  const childArgs = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--detached') continue;
+    if (argv[i] === '--pairing-code') { i++; continue; }
+    childArgs.push(argv[i]);
+  }
+  childArgs.push('--detached', '--pairing-code', code);
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...childArgs], {
+    detached: true, windowsHide: true, stdio: IS_WIN ? 'ignore' : ['ignore', out, err],
+    cwd: path.dirname(fileURLToPath(import.meta.url)),
+  });
+  child.unref();
+  const deadline = Date.now() + 8000;
+  let up = null;
+  while (Date.now() < deadline) {
+    up = await fetchJson(`http://127.0.0.1:${port}/health`).catch(() => null);
+    if (up && up.name === 'harness-bridge') break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!up || up.name !== 'harness-bridge') {
+    console.error(`The background bridge did not come up on port ${port}.`);
+    process.exit(1);
+  }
+  console.log(`Harness Bridge ${VERSION} is running in the background (port ${port}). Safe to close this window.`);
+  console.log(`\nPairing code: ${code}   (valid 10 minutes, one use)`);
+  console.log('Open Harness Remote on your phone → Add computer → enter the address and this code.\n');
+  process.exit(0);
+}
 const transcriptsDir = config.transcripts === false ? null : path.resolve(config.transcripts || path.join(path.dirname(configPath), 'transcripts'));
 
 function localUrl(value, defaultPort) {
@@ -3305,8 +3355,9 @@ async function handle(c, raw) {
 
 // ---------------------------------------------------------------- pairing
 
+const givenPairingCode = flag('--pairing-code');
 const pairing = {
-  code: String(crypto.randomInt(0, 1000000)).padStart(6, '0'),
+  code: typeof givenPairingCode === 'string' && /^\d{6}$/.test(givenPairingCode) ? givenPairingCode : String(crypto.randomInt(0, 1000000)).padStart(6, '0'),
   expires: Date.now() + 10 * 60 * 1000,
   failures: 0,
 };
@@ -3740,7 +3791,8 @@ server.listen(port, host, () => {
   console.log('Open Harness Remote on your phone → Add computer → enter the address and this code.\n');
   if (!tls) console.log('Traffic is not encrypted. Use Tailscale/WireGuard or set "tls" in the config when off your home network.\n');
   if (IS_WIN) console.log('Windows: if the phone cannot connect, allow Node.js through Windows Defender Firewall for Private networks and make sure your Wi-Fi is set to Private.\n');
-  console.log('Leave this window open while you use the app. Press Ctrl+C to stop.\n');
+  if (argv.includes('--detached')) console.log('Running detached in the background. Logs: ~/.harness-remote/bridge.log\n');
+  else console.log('Leave this window open while you use the app. Press Ctrl+C to stop.\n');
   for (const x of sessions.values()) markTranscript(x);
 });
 

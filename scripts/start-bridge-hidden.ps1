@@ -17,7 +17,7 @@ if (-not $node) { Log 'node not found on PATH'; exit 1 }
 $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'
 $env:TMP = $env:TEMP
 Start-Process -FilePath $node `
-  -ArgumentList 'harness-bridge.mjs' `
+  -ArgumentList 'harness-bridge.mjs', '--detached' `
   -WorkingDirectory $root `
   -WindowStyle Hidden `
   -RedirectStandardOutput (Join-Path $logDir 'bridge.log') `
