@@ -1261,7 +1261,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
     val storageGate = rememberStorageGate { lifeScope.launch { snackbar.showSnackbar("Storage permission denied", withDismissAction = true) } }
     fun saveToDownloadsNow(save: MediaSave) = storageGate {
-        scope.launch {
+        // Runs from the permission-result callback, which can land after this chat is left;
+        // launching on the composition scope there is what threw "The coroutine scope left
+        // the composition". lifecycleScope outlives composition.
+        lifeScope.launch {
             val f = resolveMediaSaveFile(context, save)
             val ok = runCatching { saveToDownloads(context, save.name, f, mimeForName(save.name)) }.isSuccess
             snackbar.showSnackbar(if (ok) "Saved ${save.name} to Downloads" else "Could not save ${save.name}", withDismissAction = true)
@@ -1466,20 +1469,30 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // While this reply is still streaming, the whole growing text used to be re-parsed and
-            // re-laid-out on every ~80 ms bridge batch, and markdown style flips as constructs
-            // complete mid-stream (a fence opening, a closing marker landing) made the text jump,
-            // ghost and cut in. Time-windowed throttle, same shape as ThinkingBlock: calm steps
-            // while live, snap to the full text the moment the turn settles. Copy and fork always
-            // use the real item.text, never this throttled view.
+            // While this reply is still streaming, reveal it steadily instead of in bridge
+            // batches: batches arrive in bursts (a gap, then a chunk), and every chunk re-laid
+            // out the message under the follow pin, which read as erratic jumping and ghosting.
+            // A delay-based throttle made it worse: accumulated text lands in one bigger step.
+            // So a frame loop advances the shown text toward the real text by a slice of the
+            // remaining gap each frame, so the message grows at a steady rate whatever the
+            // batching does. MarkdownText renders plain text while live (no style flips), and
+            // the full text snaps through the moment the turn settles. Copy and fork always
+            // use the real item.text, never this view.
             var shown by remember(item.key) { mutableStateOf(item.text) }
-            var lastShownAt by remember(item.key) { mutableStateOf(0L) }
-            LaunchedEffect(item.text, assistantLive) {
-                if (!assistantLive) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
-                val wait = 150L - (System.currentTimeMillis() - lastShownAt)
-                if (wait > 0) delay(wait)
-                shown = item.text
-                lastShownAt = System.currentTimeMillis()
+            val liveNow by rememberUpdatedState(assistantLive)
+            val textNow by rememberUpdatedState(item.text)
+            LaunchedEffect(item.key) {
+                while (true) {
+                    withFrameNanos { }
+                    if (!liveNow) {
+                        if (shown != textNow) shown = textNow else break
+                    } else if (shown != textNow) {
+                        if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                        val gap = textNow.length - shown.length
+                        val step = (gap / 6).coerceIn(3, 240)
+                        shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))

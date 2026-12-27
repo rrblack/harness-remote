@@ -37,6 +37,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -97,13 +99,17 @@ fun localPathOf(link: String, cwd: String?): String? {
 fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // The storage gate invokes its action from the permission-result callback, which can land
+    // after this dialog is gone; launching on the composition scope there threw "The coroutine
+    // scope left the composition". lifecycleScope outlives composition.
+    val lifeScope = LocalLifecycleOwner.current.lifecycleScope
     val snackbar = remember { SnackbarHostState() }
     val name = remember(path) { baseName(path).ifBlank { path } }
     var attempt by remember(path) { mutableIntStateOf(0) }
     var text by remember(path) { mutableStateOf<String?>(null) }
     var error by remember(path) { mutableStateOf<String?>(null) }
     var saving by remember(path) { mutableStateOf(false) }
-    val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
+    val storageGate = rememberStorageGate { lifeScope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
 
     LaunchedEffect(path, attempt) {
         text = null
@@ -119,7 +125,7 @@ fun FileViewerDialog(client: BridgeClient, path: String, onDismiss: () -> Unit) 
 
     fun save() = storageGate {
         saving = true
-        scope.launch {
+        lifeScope.launch {
             val tmp = File(context.cacheDir, "artifacts/${name.replace('/', '_').replace('\\', '_')}")
             try {
                 client.downloadFile(path, tmp)
