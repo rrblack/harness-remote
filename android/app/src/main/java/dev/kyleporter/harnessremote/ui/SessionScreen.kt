@@ -1634,7 +1634,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // item expands to full height at settle (the outer delta drain below anchors
             // that one transition). The reveal loop only writes text.
             val windowed = (assistantLive || shown != textNow) && viewportHeightPx > 0
-            val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+            // Capped at 520dp: filling the whole viewport left a huge dead gap before
+            // text came in (1.6.119-121). Text flows top-down from the first line.
+            val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp).coerceAtMost(520.dp) }
             val scope = rememberCoroutineScope()
             var lastHeight by remember(item.key) { mutableStateOf(0) }
             val pendingDelta = remember(item.key) { mutableStateOf(0) }
@@ -1754,9 +1756,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     // Fixed height from the first measure, not heightIn(max): while content
                     // is shorter than the cap the box grew with every reveal step and the
                     // outer list moved for the first second or two of every stream (1.6.119).
-                    // BottomStart: short content sits just above the action row instead of
-                    // leaving a dead gap under it (1.6.121).
-                    Box(Modifier.height(windowMax), contentAlignment = Alignment.BottomStart) {
+                    // Top-anchored: text comes in from the top, first line first. The
+                    // 1.6.121 BottomStart variant made new lines push old ones up.
+                    Box(Modifier.height(windowMax)) {
                         // The maxValue pin above handles first measure and every growth.
                         Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                             SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
@@ -1839,7 +1841,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // fixed-height internally scrolling window so the outer list never moves; the loop
     // only writes text.
     val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
-    val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+    // Same 520dp cap as the assistant window (1.6.122).
+    val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp).coerceAtMost(520.dp) }
     val scope = rememberCoroutineScope()
     var lastHeight by remember(item.key) { mutableStateOf(0) }
     val pendingDelta = remember(item.key) { mutableStateOf(0) }
@@ -1955,8 +1958,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         if (expanded) {
             if (windowed) {
                 // Fixed height, same reason as the assistant window (1.6.119).
-                // BottomStart: short content sits just above the action row (1.6.121).
-                Box(Modifier.height(windowMax), contentAlignment = Alignment.BottomStart) {
+                // Top-anchored, same as the assistant window (1.6.122).
+                Box(Modifier.height(windowMax)) {
                     // The maxValue pin above handles first measure and every growth.
                     Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
                         SelectionContainer {
