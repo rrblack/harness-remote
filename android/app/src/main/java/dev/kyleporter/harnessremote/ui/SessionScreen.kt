@@ -599,7 +599,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val itemsCache = remember(id) { ItemsCache() }
     val buildLock = remember(id) { Mutex() }
     val diskFile = remember(id) { transcriptFile(context, id) }
-    var shown by remember(id) { mutableStateOf(SessionTranscriptCache.get(id) ?: loadTranscriptSync(diskFile) ?: emptyList()) }
+    // Only seed when history has NOT arrived yet. On a warm reopen the event flow already
+    // holds the latest history; painting the (older) seed first and then rebuilding from the
+    // events swapped the visible content on open (1.6.102). With events present, the tail
+    // build below paints the newest events directly and the full build only adds older items
+    // above, so the bottom stays put.
+    var shown by remember(id) {
+        mutableStateOf(if (events.isEmpty()) SessionTranscriptCache.get(id) ?: loadTranscriptSync(diskFile) ?: emptyList() else emptyList())
+    }
     val shownNow by rememberUpdatedState(shown)
     // Save the parsed list when leaving the chat so the next cold open can seed from disk.
     DisposableEffect(id) {
