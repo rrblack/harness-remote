@@ -668,20 +668,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         )
     }
     var initialJump by remember(id) { mutableStateOf(false) }
-    // Subscribe returns the whole history in one batch, so on first sight of it jump straight to the
-    // last item (scrollToItem measures directly to the end; the scrollBy pin steps frame by frame and
-    // took half a second on a long chat). The pin loops take over from there.
-    LaunchedEffect(id, items) {
-        if (!initialJump && items.isNotEmpty()) {
-            initialJump = true
-            // Global-bottom offset, not the item's top: the first paint can be the seeded
-            // transcript (the previous open's parse), whose last item is older than the live
-            // history. Top-aligning it opened the chat mid-message and the follow pin then
-            // walked it down (Kyle's 18:12 recording); bottom-aligning shows the newest seeded
-            // message and the history batch corrects the rest.
-            listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
-        }
-    }
     var input by remember(id) { mutableStateOf(hub.draft(id)) }
     // The composer's value+selection bound together so a programmatic fill (revert, queue edit,
     // cancelled send) can put the cursor at the END of the text; an unbound value lands it at the
@@ -853,6 +839,23 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // row under the growing reply crept down frame by frame, and the last text line cut into it.
     // NOTE: a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a layoutInfo
     // collector re-measures the list on every emission and spins. Do not reintroduce it.
+    // Open on the latest message. The first scroll clamps against estimated heights for the
+    // unmeasured items above the viewport, so it can land mid-chat and only the follow pin
+    // corrects it a second later. Re-pin a bounded number of times while layout measures more
+    // items; scrollToItem at the true max is a no-op, so extra pins are harmless. Not a
+    // layoutInfo collector (1.6.79 froze). Reads shownNow, not the captured items: the full
+    // build prepending older items changes lastIndex, and the loop must track it.
+    LaunchedEffect(id, items) {
+        if (initialJump || items.isEmpty()) return@LaunchedEffect
+        initialJump = true
+        listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+        for (n in 1..6) {
+            delay(120)
+            val now = shownNow
+            if (now.isEmpty() || !follow) break
+            listState.scrollToItem(now.lastIndex, scrollOffset = Int.MAX_VALUE)
+        }
+    }
     LaunchedEffect(items, follow) {
         // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
