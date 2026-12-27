@@ -57,6 +57,8 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -607,6 +609,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val items = shown
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
+    // Activity-result callbacks (photo/file pickers, save location) and the permission gate can
+    // fire after this chat has left composition; launching on the rememberCoroutineScope then
+    // throws "The coroutine scope left the composition", which surfaced as an error snackbar.
+    // lifecycleScope outlives composition (it dies with the Activity), so late results are
+    // handled instead of erroring.
+    val lifeScope = LocalLifecycleOwner.current.lifecycleScope
     // A fresh scroll state per chat: reusing one carried the previous chat's scroll position into this
     // one, so an opened chat flashed old history before the follow pin walked it down to the bottom.
     // Prefetch a few items ahead of the viewport so their first layout (markdown parse,
@@ -714,7 +722,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val pending = remember(id) { hub.pendingAttachments(id) }
     val photos = pending.photos
     val pickPhotos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS)) { uris ->
-        scope.launch {
+        lifeScope.launch {
             val room = (MAX_PHOTOS - photos.size).coerceAtLeast(0)
             if (uris.size > room) error = "Up to $MAX_PHOTOS photos per message: added the first $room"
             for (uri in uris.take(room)) {
@@ -727,7 +735,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val files = pending.files
     val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
+        if (uri != null) lifeScope.launch {
             runCatching { loadFile(context, uri, fileLimit) }
                 .onSuccess { files += it }
                 .onFailure {
@@ -1245,13 +1253,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         pendingSave = null
         val uri = result.data?.data
         if (result.resultCode == android.app.Activity.RESULT_OK && save != null && uri != null) {
-            scope.launch {
+            lifeScope.launch {
                 val ok = runCatching { writeMediaSave(context, save, uri) }.isSuccess
                 snackbar.showSnackbar(if (ok) "Saved ${save.name}" else "Could not save ${save.name}", withDismissAction = true)
             }
         }
     }
-    val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission denied", withDismissAction = true) } }
+    val storageGate = rememberStorageGate { lifeScope.launch { snackbar.showSnackbar("Storage permission denied", withDismissAction = true) } }
     fun saveToDownloadsNow(save: MediaSave) = storageGate {
         scope.launch {
             val f = resolveMediaSaveFile(context, save)
@@ -1476,7 +1484,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
-                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
+                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive) }
                 // Action row under the reply (Kyle's spec): the timestamp sits at the far left of the
                 // row, then copy the whole message, then fork it into a new chat.
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {

@@ -1104,8 +1104,18 @@ fun MarkdownText(
     onOpenImage: (url: String, file: File?) -> Unit = { _, _ -> },
     onOpenVideo: (url: String, file: File) -> Unit = { _, _ -> },
     onSaveMedia: (file: File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> },
+    live: Boolean = false,
 ) {
     val clipboard = LocalClipboardManager.current
+    // While the reply is still streaming, parse nothing: every markdown construct flips style
+    // as it completes mid-stream (a pipe row becomes a dark table box, a fence becomes a mono
+    // block, a heading lands), and each flip re-lays out the whole message under the follow
+    // pin, which is the erratic jumping and ghosting. Plain text only grows monotonically.
+    // The full markdown render happens once, when the turn settles and live goes false.
+    if (live) {
+        Text(text, color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+        return
+    }
     val blocks = remember(text) { parseBlocks(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { b ->

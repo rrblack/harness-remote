@@ -54,6 +54,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -142,6 +144,10 @@ fun ChatSidePanel(
     val context = LocalContext.current
     LaunchedEffect(Unit) { DownloadManager.restoreSaved(context) }
     val scope = rememberCoroutineScope()
+    // The permission gate can fire after this panel leaves composition; launching on the
+    // rememberCoroutineScope then throws "The coroutine scope left the composition".
+    // lifecycleScope outlives composition (it dies with the Activity).
+    val lifeScope = LocalLifecycleOwner.current.lifecycleScope
     var root by remember(sessionId) { mutableStateOf("") }
     var files by remember(sessionId) { mutableStateOf<List<FileEntry>>(emptyList()) }
     var loading by remember(sessionId) { mutableStateOf(false) }
@@ -150,7 +156,7 @@ fun ChatSidePanel(
     var loadedAt by remember(sessionId) { mutableStateOf(0L) } // wall clock of the last successful listing
     var viewLocal by remember { mutableStateOf<LocalFile?>(null) } // a saved text file open in the viewer
     val downloads by DownloadManager.states.collectAsState()
-    val storageGate = rememberStorageGate { scope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
+    val storageGate = rememberStorageGate { lifeScope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
     val slide = remember { Animatable(0f) }
     var shown by remember { mutableStateOf(false) }
 
