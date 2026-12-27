@@ -1433,9 +1433,11 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
             color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
         )
         Text(
-            if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending…" else "not sent yet · goes out when the connection is back · tap to cancel",
+            // Cancel is available the whole time a message is in flight (Kyle, 14:54): the label
+            // is tappable in every state and always says so, so "sending…" is not a dead end.
+            if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending… \u00b7 tap to cancel" else "not sent yet · goes out when the connection is back · tap to cancel",
             color = Amber, fontSize = 10.sp,
-            modifier = Modifier.clickable(enabled = !connected || upload != null, onClick = onCancel),
+            modifier = Modifier.clickable(onClick = onCancel),
         )
     }
 }
