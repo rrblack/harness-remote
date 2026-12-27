@@ -7,6 +7,7 @@ import androidx.compose.foundation.BorderStroke
 import dev.kyleporter.harnessremote.net.Activity
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.gestures.scrollBy
@@ -1036,7 +1037,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         },
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            var viewportHeightPx by remember(id) { mutableStateOf(0) }
+            Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeightPx = it.height }) {
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(followConnection),
                 state = listState,
@@ -1083,6 +1085,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         listState = listState,
                         pinOnReveal = pinOnReveal,
                         programmaticScroll = programmaticScroll,
+                        viewportHeightPx = viewportHeightPx,
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1517,7 +1520,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, index: Int = 0) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0, index: Int = 0) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1583,18 +1586,16 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin by measured delta, not by absolute target. requestScrollToItem(index,
-            // Int.MAX_VALUE) resolves against the item heights cached from the PREVIOUS
-            // layout, so every pin lands short by the growth since then; while a scroll is
-            // in flight it queues competing coroutines that land even staler. That stale
-            // absolute pin is the dip, and no ordering of it (before/after the write)
-            // can fix it. Instead the reveal loop only writes text; onSizeChanged below
-            // measures the exact growth and the drain scrolls by that many pixels, which
-            // is exact by construction. The loop steps even after live flips off (no
-            // settle snap). The two-line slack keeps the action row two lines above the
-            // viewport bottom while catching up, so the one layout scrollBy takes to
-            // apply is invisible.
-            val liveSlack = with(LocalDensity.current) { (42f * LocalConfiguration.current.fontScale + 4f).toDp() }
+            // Fixed-height window while growing: the outer list must NEVER move during
+            // streaming. Every outer scroll (absolute pin, delta pin) applies one layout
+            // after the growth, so the action row moves for a frame every frame — that is
+            // the jitter, and no slack hides movement, only clipping. Instead the text
+            // lives in a capped, internally scrolling window; the action row stays at the
+            // window bottom forever, and the outer list only re-measures once, when the
+            // item expands to full height at settle (the outer delta drain below anchors
+            // that one transition). The reveal loop only writes text.
+            val windowed = (assistantLive || shown != textNow) && viewportHeightPx > 0
+            val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
             var lastHeight by remember(item.key) { mutableStateOf(0) }
             val pendingDelta = remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(item.key) {
@@ -1605,6 +1606,29 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                             programmaticScroll?.value = true
                             try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
                         }
+                    }
+                }
+            }
+            val innerScroll = remember(item.key) { ScrollState(0) }
+            var innerAuto by remember(item.key) { mutableStateOf(true) }
+            var lastInnerHeight by remember(item.key) { mutableStateOf(0) }
+            val pendingInnerDelta = remember(item.key) { mutableStateOf(0) }
+            LaunchedEffect(item.key) {
+                snapshotFlow { pendingInnerDelta.value }.collect { d ->
+                    if (d != 0) {
+                        pendingInnerDelta.value = 0
+                        if (innerAuto) {
+                            programmaticScroll?.value = true
+                            try { innerScroll.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                        }
+                    }
+                }
+            }
+            val innerConnection = remember {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput && available.y > 0f) innerAuto = false
+                        return Offset.Zero
                     }
                 }
             }
@@ -1625,20 +1649,28 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(bottom = if (assistantLive || shown != textNow) liveSlack else 0.dp).onSizeChanged { size ->
-                // Signed delta: a completed paragraph also SHRINKS the item (the plain tail's
-                // 21dp blank line becomes 6dp block spacing), and an unpinned shrink leaves
-                // the viewport anchored to where the bottom was, so the row jumps up then
-                // down on the next growth. Scrolling by the signed change keeps the bottom
-                // anchored through flips as well as growth.
-                if (lastHeight != 0 && size.height != lastHeight && (assistantLive || shown != textNow)) {
+            Row(Modifier.fillMaxWidth().onSizeChanged { size ->
+                // Only the window<->full transition changes the outer height while live;
+                // anchor it by signed delta so the action row does not jump at settle.
+                if (lastHeight != 0 && size.height != lastHeight) {
                     pendingDelta.value += size.height - lastHeight
                 }
                 lastHeight = size.height
             }) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
-                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive) }
+                if (windowed) {
+                    Box(Modifier.heightIn(max = windowMax)) {
+                        Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection).onSizeChanged { size ->
+                            if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
+                            lastInnerHeight = size.height
+                        }) {
+                            SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
+                        }
+                    }
+                } else {
+                    SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = false) }
+                }
                 // Action row under the reply (Kyle's spec): the timestamp sits at the far left of the
                 // row, then copy the whole message, then fork it into a new chat. Top padding keeps
                 // the last revealed line from sitting flush against the row while streaming.
@@ -1655,7 +1687,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll, viewportHeightPx = viewportHeightPx)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
@@ -1692,7 +1724,7 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // When a live block finishes, its two-line preview vanishes at once and the list shrinks
     // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
@@ -1727,10 +1759,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // toward the real text by <= one line per frame and pins at measure time on every growth.
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
-    // Same shape as the assistant reply: the loop only writes text; height growth is
-    // pinned by measured delta (onSizeChanged below), never by an absolute scroll
-    // target resolved against stale cached heights.
-    val liveSlack = with(LocalDensity.current) { (42f * LocalConfiguration.current.fontScale + 4f).toDp() }
+    // Same shape as the assistant reply: while growing, the expanded body lives in a
+    // fixed-height internally scrolling window so the outer list never moves; the loop
+    // only writes text.
+    val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
+    val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
     var lastHeight by remember(item.key) { mutableStateOf(0) }
     val pendingDelta = remember(item.key) { mutableStateOf(0) }
     LaunchedEffect(item.key) {
@@ -1741,6 +1774,18 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
                     programmaticScroll?.value = true
                     try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
                 }
+            }
+        }
+    }
+    val innerScroll = remember(item.key) { ScrollState(0) }
+    var lastInnerHeight by remember(item.key) { mutableStateOf(0) }
+    val pendingInnerDelta = remember(item.key) { mutableStateOf(0) }
+    LaunchedEffect(item.key) {
+        snapshotFlow { pendingInnerDelta.value }.collect { d ->
+            if (d != 0) {
+                pendingInnerDelta.value = 0
+                programmaticScroll?.value = true
+                try { innerScroll.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
             }
         }
     }
@@ -1762,11 +1807,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (lastHeight != 0 && size.height != lastHeight && (live || shown != item.text)) {
+        if (lastHeight != 0 && size.height != lastHeight) {
             pendingDelta.value += size.height - lastHeight
         }
         lastHeight = size.height
-    }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(top = 2.dp, bottom = if (expanded && (live || shown != item.text)) liveSlack else 2.dp)) {
+    }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)
@@ -1785,8 +1830,21 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             )
         }
         if (expanded) {
-            SelectionContainer {
-                Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+            if (windowed) {
+                Box(Modifier.heightIn(max = windowMax)) {
+                    Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).onSizeChanged { size ->
+                        if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
+                        lastInnerHeight = size.height
+                    }) {
+                        SelectionContainer {
+                            Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+                        }
+                    }
+                }
+            } else {
+                SelectionContainer {
+                    Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+                }
             }
         } else if (streamed && (live || previewKept)) {
             // Fixed 2-line height (minLines) so streaming never changes this block's height. The
