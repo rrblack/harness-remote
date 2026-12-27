@@ -1571,6 +1571,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // the moment the turn settles. Copy and fork always use the real item.text,
             // never this view.
             var shown by remember(item.key) { mutableStateOf(item.text) }
+            val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
             // The reveal loop is the ONLY pin owner while this reply grows. The general
             // batch pin (LaunchedEffect(items, follow)) skips live assistant/thinking items
@@ -1587,7 +1588,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
-                    if (shown == textNow) break
+                    // Caught up but still live: keep waiting for the next batch. Exiting
+                    // here froze the reply at whatever the first batch revealed (1.6.109).
+                    if (shown == textNow) { if (!liveNow) break else continue }
                     if (!textNow.startsWith(shown)) {
                         if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                         shown = textNow
@@ -1701,6 +1704,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // land as several lines at once with no pin between, so the block's bottom drifted below the
     // fold and snapped back on the next batch (the up/down switch Kyle saw). The loop advances
     // toward the real text by <= one line per frame and pins at measure time on every growth.
+    val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
     // Same shape as the assistant reply: this loop alone pins while the block grows, it
     // steps (never snaps) after live flips off, and the bottom slack below absorbs any
@@ -1710,7 +1714,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
-            if (shown == textNow) break
+            // Caught up but still live: keep waiting for the next batch (1.6.109 froze here).
+            if (shown == textNow) { if (!liveNow) break else continue }
             if (!textNow.startsWith(shown)) {
                 if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                 shown = textNow
