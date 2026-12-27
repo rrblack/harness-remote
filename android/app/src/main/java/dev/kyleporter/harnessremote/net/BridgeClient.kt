@@ -674,7 +674,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             }
             url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true) -> url
             url.startsWith("file://", ignoreCase = true) || Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) ->
-                server.baseUrl.trimEnd('/') + "/file?path=" + enc(url.removePrefix("file://"))
+                // session lets the bridge serve files the agent viewed with view_images (outside
+                // the usual /file scope) for this chat only.
+                server.baseUrl.trimEnd('/') + "/file?path=" + enc(url.removePrefix("file://")) + "&session=" + enc(sessionId)
             else -> null
         }
     }

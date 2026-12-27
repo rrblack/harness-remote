@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.66';
+const VERSION = '1.5.67';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1268,6 +1268,18 @@ function piRecordHandler(s, p) {
           (s.attachments ??= {})[o.id] = { fileName: String(o.fileName || ''), fileSha256Base64: o.fileSha256Base64, fileSizeBytes: Number(o.fileSizeBytes) || 0 };
         }
         return;
+      case 'viewed_image': {
+        // A file the Bionic agent just viewed with view_images: remember its real path so GET /file
+        // can serve it to the phone for the lifted ![name](path) line. /file stays scope-limited for
+        // everything else; only paths a driver reported for this session get through.
+        if (typeof o.path === 'string' && o.path) {
+          const resolved = path.resolve(o.path);
+          let real = resolved;
+          try { real = realpath(resolved); } catch {}
+          (s.viewedPaths ??= new Set()).add(real);
+        }
+        return;
+      }
       case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
       case 'user_entry': {
         // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
@@ -3655,14 +3667,19 @@ async function routeRequest(req, res) {
     if (!tokenOk(token)) return json(res, 401, { error: 'Missing or wrong token' });
     const want = String(url.searchParams.get('path') || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
     if (!want) return json(res, 400, { error: 'Missing ?path=' });
+    const sid = String(url.searchParams.get('session') || '');
+    const viewedPaths = sid ? sessions.get(sid)?.viewedPaths : undefined;
     const resolved = path.resolve(want);
     let real = null;
     try { real = realpath(resolved); } catch {}
     const target = real || resolved; // a missing file is judged by where it would be (404 inside the scope, 403 outside)
     let cfgDir = path.dirname(configPath);
     try { cfgDir = realpath(cfgDir); } catch {}
-    if (isUnder(target, cfgDir) || isUnder(resolved, path.dirname(configPath)) || !fileScopeDirs().some((d) => isUnder(target, d))) {
-      return json(res, 403, { error: 'Only files in Bionic projects or in the folder of a session open on this bridge can be downloaded' });
+    // In scope, or a file this session's driver reported as viewed with view_images (the phone
+    // shows it via the lifted ![name](path) line). The config folder stays blocked either way.
+    if (isUnder(target, cfgDir) || isUnder(resolved, path.dirname(configPath)) ||
+        (!fileScopeDirs().some((d) => isUnder(target, d)) && !(viewedPaths && viewedPaths.has(target)))) {
+      return json(res, 403, { error: 'Only files in Bionic projects, in the folder of a session open on this bridge, or viewed by the agent in this session can be downloaded' });
     }
     if (!real) return json(res, 404, { error: 'No such file' });
     let st;

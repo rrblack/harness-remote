@@ -1039,6 +1039,33 @@ function liftAttachedImages(text, emit) {
   }
 }
 
+// view_images' result is plain text ("Viewed image <path> (resized from ...).\n[image <name>]"):
+// no bionic-attached markdown for liftAttachedImages to catch. The phone renders pictures only in
+// assistant text, so lift each viewed file as ![name](path) — the app resolves local paths over
+// GET /file. Report the path to the bridge first: /file is scope-limited, and it only serves
+// out-of-scope files a driver has reported as viewed for that session.
+const liftedViewed = new Set(); // paths already lifted for this driver process (replay + live share it)
+function liftViewedImages(toolName, text, emit) {
+  if (!text || !/^view_?images$/i.test(String(toolName || '')) || !text.includes('Viewed image ')) return;
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('Viewed image ')) continue;
+    let p = lines[i].slice('Viewed image '.length).trim();
+    const cut = p.indexOf(' (resized from ');
+    if (cut >= 0) p = p.slice(0, cut).trim();
+    else if (/\.$/.test(p) && !/\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(p)) p = p.replace(/\.$/, '');
+    if (!p || liftedViewed.has(p)) continue;
+    liftedViewed.add(p);
+    // The [image <name>] marker on the next line names the file for the phone; else use the basename.
+    let name = '';
+    const m = /^\[image\s+([^\]]+)\]/.exec((lines[i + 1] || '').trim());
+    if (m) name = m[1].trim();
+    if (!name) name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
+    out({ type: 'viewed_image', path: p });
+    emit(`![${name}](${p})`);
+  }
+}
+
 function replayEntries(entries) {
   const names = new Map();
   let ci = 0, last = null;
@@ -1077,6 +1104,7 @@ function replayEntries(entries) {
           isError: !!((p.details && p.details.isError) || p.isError), durationMs: 0, result: { content: [{ type: 'text', text: rt }] }, ts: ts(e) });
         last = null;
         liftAttachedImages(rt, (md) => text('text_delta', md, ts(e)));
+        liftViewedImages(names.get(id) || p.name || p.toolName || 'tool', rt, (md) => text('text_delta', md, ts(e)));
       }
     }
   }
@@ -1818,6 +1846,7 @@ function onEntry(e) {
       t.isError = !!(p.details && p.details.isError);
       if (t.finished) endTool(p.uniqueToolCallId, t.isError, t.result);
       liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
+      liftViewedImages(t.name, t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
     }
   } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
