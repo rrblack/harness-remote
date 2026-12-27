@@ -90,6 +90,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -781,36 +782,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(listState) {
         snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
     }
-    // Follow pinning tied to layout truth, not coroutine churn: snapshotFlow emits exactly when the
-    // list's scrollable extent changes (streamed content pushes below the viewport), so each real
-    // growth gets one clamped pin, coalesced per frame. The old growth-keyed LaunchedEffect restarted
-    // on every text delta (~12.5 Hz while a model thinks) and raced layout passes; variable-step
-    // instant pins at that cadence read as jitter in the streaming text.
-    // NOTE (1.6.80): a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a
-    // layoutInfo collector re-measures the list on every emission and spins. Do not reintroduce it.
-    LaunchedEffect(listState, follow) {
-        if (!follow) return@LaunchedEffect
-        snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
-            // Pin in steps until the list truly cannot scroll further: one big scrollBy lands mid-list when
-            // the extent is still growing (lazy items compose below the viewport), and the collector only
-            // wakes on transitions, so a chat opened on a long history used to sit mid-message.
-            if (canScrollForward && System.currentTimeMillis() >= suppressPin.value) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
+    // General pin for growth that is not the streaming reveal (new items, tool results, notes):
+    // fires when a fresh batch lands, after composition, so the scroll rides the layout that
+    // measures the new content. The streaming reveal pins itself from inside its own loop (see
+    // ItemView), because separate loops always ran one layout behind the growth: the timestamp
+    // row under the growing reply crept down frame by frame, and the last text line cut into it.
+    // NOTE: a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a layoutInfo
+    // collector re-measures the list on every emission and spins. Do not reintroduce it.
+    LaunchedEffect(items, follow) {
+        if (follow && System.currentTimeMillis() >= suppressPin.value && listState.canScrollForward) {
+            listState.scrollBy(100_000f)
         }
     }
-    // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
-    // collector on the frame AFTER layout grew the list, so every ~80 ms bridge batch showed one late
-    // frame of un-pinned content (the visible bounce). This loop pins within the frame the growth lands.
-    LaunchedEffect(listState, follow, session?.busy == true) {
-        if (!follow || session?.busy != true) return@LaunchedEffect
-        // Short grace before pinning: when a turn ends the live thinking block collapses to its
-        // one-line header and the list shrinks under the viewport; pinning instantly would yank
-        // the view. 250 ms lets the shrink settle, then the pin resumes.
-        delay(250)
-        while (true) {
-            withFrameNanos { }
-            if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) listState.scrollBy(100_000f)
-        }
-    }
+    // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
+    // the current follow/suppressPin state instead of the values captured when it launched.
+    val pinOnReveal by rememberUpdatedState { follow && System.currentTimeMillis() >= suppressPin.value }
 
     fun act(block: suspend () -> Unit) {
         scope.launch {
@@ -990,6 +976,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             act { client.bionicQueueRemove(id, u.seq) }
                         },
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
+                        listState = listState,
+                        pinOnReveal = pinOnReveal,
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1421,7 +1409,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1490,12 +1478,20 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 while (true) {
                     withFrameNanos { }
                     if (!liveNow) {
-                        if (shown != textNow) shown = textNow else break
+                        if (shown != textNow) {
+                            shown = textNow
+                            // Pin in the same layout pass as the snap, not a frame later.
+                            if (pinOnReveal() && listState?.canScrollForward == true) listState.scrollBy(100_000f)
+                        } else break
                     } else if (shown != textNow) {
                         if (!textNow.startsWith(shown)) { shown = textNow; continue }
                         val gap = textNow.length - shown.length
                         val step = (gap / 6).coerceIn(3, 240)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
+                        // Pin immediately, before the frame waits: scrollBy suspends until the
+                        // layout that measures this advance applies it, so the timestamp row
+                        // never drifts behind the growing text.
+                        if (pinOnReveal() && listState?.canScrollForward == true) listState.scrollBy(100_000f)
                     }
                 }
             }
