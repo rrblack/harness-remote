@@ -1569,7 +1569,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
@@ -1606,7 +1606,7 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // When a live block finishes, its two-line preview vanishes at once and the list shrinks
     // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
@@ -1619,14 +1619,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         previewKept = false
     }
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
-    // One throttled view of the text for both the expanded body and the collapsed preview: while a
+    // One revealed view of the text for both the expanded body and the collapsed preview: while a
     // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
-    // up/down jitter of an expanded thinking block. Time-based throttle: each change waits out the
-    // remainder of a 400 ms window, so updates are calm steps that never stall during a continuous
-    // stream (a plain delay(400) per change would be cancelled by the next batch and freeze). When
-    // the block is done the text snaps through at once.
+    // up/down jitter of an expanded thinking block. The reveal loop below advances it in calm
+    // <= one-line steps and pins at measure time; when the block is done the text snaps through.
     var shown by remember(item.key) { mutableStateOf(item.text) }
-    var lastShownAt by remember(item.key) { mutableStateOf(0L) }
     // Only a block whose text actually changed while live is really streaming. On opening a chat the
     // trailing partial block can briefly read as live (stale busy flag) with old history text; showing
     // its last lines for a second then hiding them is a flash, not a stream. Gate the preview on a
@@ -1636,16 +1633,40 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     LaunchedEffect(item.text, live) {
         if (live && lastSeenText != null && item.text != lastSeenText) streamed = true
         lastSeenText = item.text
-        if (!live) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
-        val wait = 400L - (System.currentTimeMillis() - lastShownAt)
-        if (wait > 0) delay(wait)
-        shown = item.text
-        lastShownAt = System.currentTimeMillis()
+        if (!live) shown = item.text
+    }
+    // Frame-loop reveal, same shape as the assistant reply (1.6.95): a time throttle let a batch
+    // land as several lines at once with no pin between, so the block's bottom drifted below the
+    // fold and snapped back on the next batch (the up/down switch Kyle saw). The loop advances
+    // toward the real text by <= one line per frame and pins at measure time on every growth.
+    val liveNow by rememberUpdatedState(live)
+    val textNow by rememberUpdatedState(item.text)
+    var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
+    LaunchedEffect(item.key) {
+        while (true) {
+            withFrameNanos { }
+            if (!liveNow) {
+                if (shown != textNow) shown = textNow else break
+            } else if (shown != textNow) {
+                if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                val gap = textNow.length - shown.length
+                val step = (gap / 6).coerceIn(3, 40)
+                shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
+            }
+        }
+    }
+    LaunchedEffect(shown) {
+        if (pinOnReveal()) listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
-    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().onSizeChanged { size ->
+        if (size.height > lastPinnedHeight) {
+            lastPinnedHeight = size.height
+            if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+        }
+    }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)
