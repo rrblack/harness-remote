@@ -329,6 +329,27 @@ fun inlineMarkdown(text: String, codeColor: Color = OffWhite, onLink: ((String) 
                     i = endUrl + 1
                 } else { append('['); i++ }
             }
+            // Bare URLs (https://..., http://..., www....) with no [text](url) wrapper: agents
+            // paste these constantly, and without this they were plain text, not tappable.
+            text.startsWith("https://", i, ignoreCase = true) || text.startsWith("http://", i, ignoreCase = true) ||
+                text.startsWith("www.", i, ignoreCase = true) -> {
+                var end = i
+                while (end < text.length && !text[end].isWhitespace() &&
+                    text[end] !in setOf(')', ']', '}', '<', '>', '"', '\'')) end++
+                // Trailing sentence punctuation belongs to the sentence, not the URL.
+                while (end > i && text[end - 1] in setOf('.', ',', ';', ':', '!', '?')) end--
+                val raw = text.substring(i, end)
+                if (raw.length > 4) {
+                    val url = if (raw.startsWith("www.", ignoreCase = true)) "https://$raw" else raw
+                    val linkStyle = SpanStyle(color = Red, textDecoration = TextDecoration.Underline)
+                    if (onLink != null) {
+                        withLink(LinkAnnotation.Clickable("url", TextLinkStyles(linkStyle)) { onLink(url) }) { append(raw) }
+                    } else {
+                        withStyle(linkStyle) { append(raw) }
+                    }
+                    i = end
+                } else { append(text[i]); i++ }
+            }
             else -> { append(text[i]); i++ }
         }
     }
