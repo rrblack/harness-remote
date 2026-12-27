@@ -621,6 +621,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         shown = full
         SessionTranscriptCache.put(id, full)
     }
+    // Refresh the disk seed when a turn settles, not only on dispose: a cold open then seeds at
+    // the newest message instead of wherever the last dispose left off (1.6.99).
+    LaunchedEffect(session?.busy, id) {
+        if (session?.busy != true) {
+            val snap = shownNow
+            if (snap.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snap) }
+        }
+    }
     val items = shown
     val showWorking = session != null && (session.state == "waiting" || (!interactive && session.state == "running"))
     val scope = rememberCoroutineScope()
@@ -922,6 +930,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         else -> null
     }
     val busy = session?.busy == true
+    // One text line of slack, applied to the status line's own bottom padding while a reply is
+    // streaming (1.6.99): it absorbs the pin's one-pass lag so nothing clips, and because it
+    // lives inside the last item the list's bottom margin stays exactly what it always was.
+    val streamSlack = if (busy) with(LocalDensity.current) { (21f * LocalConfiguration.current.fontScale + 2f).toDp() } else 0.dp
     // Only the LAST ask in the transcript can be pending. Searching for any unanswered Ask
     // resurrects ancient ones (e.g. a prompt answered on the PC before a restart, whose answer
     // event never landed) as a panel for a question nobody is asking anymore.
@@ -995,10 +1007,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 // one layout pass behind a wrap (requestScrollToItem is consumed at the start
                 // of the next measure, after the item already grew), so without slack the whole
                 // block drew one line low for a frame and the "Writing..." line was sliced by
-                // the composer edge. Bottom slack only while a reply is streaming: one text line of breathing room
-                // that absorbs the pin's one-pass lag so nothing clips. At rest it is zero, so
-                // the margin under the last line is exactly what it always was (Kyle, 18:16).
-                contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = if (busy) with(LocalDensity.current) { (21f * LocalConfiguration.current.fontScale + 2f).toDp() } else 0.dp),
+                // the composer edge. The slack itself lives in the status line's own bottom
+                // padding (streamSlack below) so the list's bottom margin stays flush.
+                contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
@@ -1054,6 +1065,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 if (showWorking) {
                     item(key = "working") {
                         WorkingLine(
+                            modifier = Modifier.padding(bottom = streamSlack),
                             waiting = session?.state == "waiting",
                             waitingOnCard = pendingAsk != null,
                             live = liveActivity,
