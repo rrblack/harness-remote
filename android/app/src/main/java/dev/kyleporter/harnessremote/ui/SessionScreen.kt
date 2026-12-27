@@ -1596,6 +1596,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // that one transition). The reveal loop only writes text.
             val windowed = (assistantLive || shown != textNow) && viewportHeightPx > 0
             val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+            val windowMaxPx = with(LocalDensity.current) { windowMax.toPx() }
+            val scope = rememberCoroutineScope()
             var lastHeight by remember(item.key) { mutableStateOf(0) }
             val pendingDelta = remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(item.key) {
@@ -1650,6 +1652,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
+                // First measure: snap straight to the bottom instead of dragging the item
+                // into view with growth deltas (the first-second slide). Also re-fires after
+                // a dispose/recompose when scrolling back from history.
+                if (lastHeight == 0 && windowed && pinOnReveal()) {
+                    scope.launch {
+                        programmaticScroll?.value = true
+                        try { listState?.scrollToItem(index, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+                    }
+                }
                 // Only the window<->full transition changes the outer height while live;
                 // anchor it by signed delta so the action row does not jump at settle.
                 if (lastHeight != 0 && size.height != lastHeight) {
@@ -1662,6 +1673,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 if (windowed) {
                     Box(Modifier.heightIn(max = windowMax)) {
                         Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection).onSizeChanged { size ->
+                            // First measure (fresh compose or re-entry after dispose): start at
+                            // the bottom of the window, not the top.
+                            if (lastInnerHeight == 0 && size.height > windowMaxPx) {
+                                scope.launch {
+                                    programmaticScroll?.value = true
+                                    try { innerScroll.scrollBy((size.height - windowMaxPx).toFloat()) } finally { programmaticScroll?.value = false }
+                                }
+                            }
                             if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
                             lastInnerHeight = size.height
                         }) {
@@ -1764,6 +1783,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // only writes text.
     val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
     val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp) }
+    val windowMaxPx = with(LocalDensity.current) { windowMax.toPx() }
+    val scope = rememberCoroutineScope()
     var lastHeight by remember(item.key) { mutableStateOf(0) }
     val pendingDelta = remember(item.key) { mutableStateOf(0) }
     LaunchedEffect(item.key) {
@@ -1807,6 +1828,12 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
+        if (lastHeight == 0 && live && pinOnReveal()) {
+            scope.launch {
+                programmaticScroll?.value = true
+                try { listState?.scrollToItem(index, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
+            }
+        }
         if (lastHeight != 0 && size.height != lastHeight) {
             pendingDelta.value += size.height - lastHeight
         }
@@ -1833,6 +1860,12 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             if (windowed) {
                 Box(Modifier.heightIn(max = windowMax)) {
                     Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).onSizeChanged { size ->
+                        if (lastInnerHeight == 0 && size.height > windowMaxPx) {
+                            scope.launch {
+                                programmaticScroll?.value = true
+                                try { innerScroll.scrollBy((size.height - windowMaxPx).toFloat()) } finally { programmaticScroll?.value = false }
+                            }
+                        }
                         if (lastInnerHeight != 0 && size.height != lastInnerHeight) pendingInnerDelta.value += size.height - lastInnerHeight
                         lastInnerHeight = size.height
                     }) {
