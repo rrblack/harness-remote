@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -1480,15 +1481,18 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin from a side effect keyed on `shown`, not from the frame loop. A pin issued
-            // from the loop (scrollToItem or requestScrollToItem alike) stored the request
-            // before the new `shown` was composed, so a measure ran against the previous
-            // height and consumed it: when an advance grew the item by several lines the
-            // action row dipped below the fold and clipped half-height for a frame, then the
-            // next advance caught up (emulator-verified, 1.6.88). LaunchedEffect(shown) runs
-            // after the composition that lays out the grown text and before the measure that
-            // places it, and scrollToItem force-remeasures, so the request is applied against
-            // the fresh height in the same pass. Int.MAX_VALUE scrollOffset pins the item's end.
+            // Pin at MEASURE time, from onSizeChanged on the item root below: when the grown
+            // text is measured, the item's new height is already known, and
+            // requestScrollToItem stores the pending scroll during that same measure, so
+            // LazyColumn places the item's end at the viewport bottom in the SAME frame,
+            // before draw. Every pin issued from a coroutine (frame loop, LaunchedEffect)
+            // lands after a measure already ran against the previous height and consumed
+            // the request, so the action row dipped one frame behind the text and clipped
+            // half-height (emulator-verified, 1.6.88). onSizeChanged only fires when the
+            // height actually changes, so this is bounded to one request per growth, never
+            // a layoutInfo-style loop. LaunchedEffect(shown) stays as a fallback for growth
+            // that does not change the height.
+            var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(shown) {
                 if (pinOnReveal()) listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
             }
@@ -1512,7 +1516,12 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth()) {
+            Row(Modifier.fillMaxWidth().onSizeChanged { size ->
+                if (size.height > lastPinnedHeight) {
+                    lastPinnedHeight = size.height
+                    if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                }
+            }) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
                 SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive) }
