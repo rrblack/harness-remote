@@ -58,6 +58,27 @@ function clampNum(v, def, min, max) {
   if (!Number.isFinite(n)) return def;
   return Math.min(max, Math.max(min, n));
 }
+// NanoGPT returns no provider attribution (no field, no header) — only usage.cost /
+// x_nanogpt_pricing.cost. Fingerprint the serving provider by matching that cost against
+// each provider's rate card (USD per 1M tokens, from nano-gpt.com/providers). Cached prompt
+// tokens bill at the cache rate instead of the input rate. Returns the provider name, or
+// "unknown" when the cost matches no card (rates changed, or no cost reported).
+const RATE_CARDS = {
+  sable: { in: 0.165, out: 0.66, cache: 0.011 },
+  heabsy: { in: 0.315, out: 1.04, cache: 0.00945 },
+};
+function providerHintFromPricing(usage, pricing) {
+  const cost = Number(pricing?.cost ?? usage?.cost);
+  const prompt = Number(usage?.prompt_tokens ?? usage?.input_tokens);
+  const completion = Number(usage?.completion_tokens ?? usage?.output_tokens);
+  if (!Number.isFinite(cost) || !Number.isFinite(prompt) || !Number.isFinite(completion)) return "unknown";
+  const cached = Number(usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens ?? 0) || 0;
+  for (const [name, card] of Object.entries(RATE_CARDS)) {
+    const expected = ((prompt - cached) * card.in + cached * card.cache + completion * card.out) / 1e6;
+    if (expected > 0 && Math.abs(cost - expected) <= Math.max(1e-9, expected * 0.005)) return name;
+  }
+  return "unknown";
+}
 // Bionic reasoningLevels are off|low|medium|high|xhigh; NanoGPT wants none|minimal|low|...
 function mapEffort(v) {
   if (v === "off") return "none";
@@ -226,23 +247,47 @@ async function handleChat(req, res, started) {
       Connection: "keep-alive",
     });
     const reader = upstream.body.getReader();
+    // Tee the stream through a line scanner for the final usage chunk (only present when the
+    // client asked for stream usage); the bytes forwarded to the client are untouched.
+    const decoder = new TextDecoder();
+    let sseBuf = "";
+    let lastUsage = null, lastPricing = null;
     try {
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         res.write(value);
+        sseBuf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = sseBuf.indexOf("\n")) >= 0) {
+          const line = sseBuf.slice(0, nl).trim();
+          sseBuf = sseBuf.slice(nl + 1);
+          if (line.startsWith("data:")) {
+            const payload = line.slice(5).trim();
+            if (payload && payload !== "[DONE]") {
+              try { const j = JSON.parse(payload); if (j.usage) lastUsage = j.usage; if (j.x_nanogpt_pricing) lastPricing = j.x_nanogpt_pricing; } catch { /* partial chunk */ }
+            }
+          }
+        }
       }
       res.end();
     } catch {
       res.end();
     }
-    console.log(new Date().toISOString(), "chat", upstream.status, mode, "stream", `${Date.now() - started}ms`);
+    console.log(new Date().toISOString(), "chat", upstream.status, mode, "stream", `provider_hint=${providerHintFromPricing(lastUsage, lastPricing)}`, `${Date.now() - started}ms`);
     return;
   }
   const text = await upstream.text();
   res.writeHead(upstream.status, { "Content-Type": "application/json" });
   res.end(text);
-  console.log(new Date().toISOString(), "chat", upstream.status, mode, `${Date.now() - started}ms`);
+  let hint = "unknown", cost = "";
+  try {
+    const j = JSON.parse(text);
+    hint = providerHintFromPricing(j.usage, j.x_nanogpt_pricing);
+    const c = Number(j.x_nanogpt_pricing?.cost ?? j.usage?.cost);
+    if (Number.isFinite(c)) cost = `cost=${c.toFixed(8)}`;
+  } catch { /* non-JSON body */ }
+  console.log(new Date().toISOString(), "chat", upstream.status, mode, `provider_hint=${hint}`, cost, `${Date.now() - started}ms`);
 }
 
 const server = http.createServer(async (req, res) => {
