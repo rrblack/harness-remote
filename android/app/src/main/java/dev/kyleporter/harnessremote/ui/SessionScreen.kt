@@ -647,24 +647,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
     val items = shown
-    // Streaming tail (1.6.123): while the last item is a live assistant reply, it renders
-    // BELOW the LazyColumn (StreamingTail), not inside it. Inside the list every growth
-    // forced an outer scroll that could only apply one layout late, which was the dip;
-    // a fixed-height window hid that by leaving a dead gap. As a sibling the tail's
-    // height is just its content height (heightIn caps only long outputs), so it hugs
-    // the text, nothing scrolls while it grows, and catch-up is a local ScrollState
-    // pin instead of outer/inner re-arm heuristics. Order is preserved: history in the
-    // list, then the tail, then unsent bubbles, then the Working line.
-    val streamingTail = if (effectiveSession?.busy == true) items.lastOrNull() as? Item.Assistant else null
-    val historyItems = if (streamingTail != null) items.dropLast(1) else items
-    val tailScroll = remember(id) { ScrollState(0) }
-    var tailAutoFollow by remember(id) { mutableStateOf(true) }
-    LaunchedEffect(streamingTail?.key) {
-        if (streamingTail != null) {
-            tailAutoFollow = true
-            tailScroll.scrollTo(0)
-        }
-    }
     val showWorking = effectiveSession != null && (effectiveSession.state == "waiting" || (!interactive && effectiveSession.state == "running"))
     val scope = rememberCoroutineScope()
     // Activity-result callbacks (photo/file pickers, save location) and the permission gate can
@@ -860,10 +842,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val scrollToBottom: suspend () -> Unit = {
         // Deterministic last index from the item lists, not layoutInfo (stale at tap time):
         // a short pin left canScrollForward true, so follow/innerAuto never re-armed and the
-        // jump never kept up for the rest of the stream (1.6.119). While a streaming tail
-        // is shown the list holds only historyItems; the tail pins itself locally.
-        val last = if (streamingTail != null) historyItems.lastIndex
-            else items.size + unsent.size + (if (showWorking) 1 else 0) - 1
+        // jump never kept up for the rest of the stream (1.6.119).
+        val last = items.size + unsent.size + (if (showWorking) 1 else 0) - 1
         if (last >= 0) {
             programmaticScroll.value = true
             try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
@@ -910,24 +890,27 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // then bottom-aligning it only needs local backfill (one viewport of preceding items),
         // instead of a single bottom-align that clamps against estimated heights for every
         // unmeasured item above. The re-pin loop covers any residual estimate error.
-        if (historyItems.isNotEmpty()) listState.scrollToItem(historyItems.lastIndex, scrollOffset = 0)
+        listState.scrollToItem(items.lastIndex, scrollOffset = 0)
         scrollToBottom()
         // Re-pin until the list actually reports no forward scroll: 6x120ms left big chats
-        // short of the bottom (Kyle, 1.6.120). scrollToItem at the true max is a no-op,
-        // so extra pins are harmless.
+        // short of the bottom (Kyle, 1.6.120). The pin reads shownNow, not the captured
+        // items, and scrollToItem at the true max is a no-op, so extra pins are harmless.
         for (n in 1..12) {
             delay(100)
-            if (!listState.canScrollForward) break
-            scrollToBottom()
+            val now = shownNow
+            if (now.isEmpty() || !listState.canScrollForward) break
+            val last = now.size + unsent.size + (if (showWorking) 1 else 0) - 1
+            if (last >= 0) {
+                programmaticScroll.value = true
+                try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
+            }
         }
     }
     LaunchedEffect(items, follow) {
-        // A streaming assistant reply lives in the tail now and pins itself; while an
-        // expanded thinking block streams, its window owns the pin. This batch pin racing
-        // a live block on stale cached heights was the dip (1.6.109).
-        if (streamingTail != null) return@LaunchedEffect
+        // While the last item is a streaming assistant/thinking block, its reveal loop owns
+        // the pin: this batch pin racing it on stale cached heights was the dip (1.6.109).
         val last = items.lastOrNull()
-        if (session?.busy == true && last is Item.Thinking) return@LaunchedEffect
+        if (session?.busy == true && (last is Item.Assistant || last is Item.Thinking)) return@LaunchedEffect
         // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
         // max is a no-op, so the gate only ever cost a pin.
@@ -1094,12 +1077,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
             var viewportHeightPx by remember(id) { mutableStateOf(0) }
-            // Full chat-area height, never shrinks: as the streaming tail grows the Box
-            // above it shrinks, and a cap derived from the shrunken Box shrinks with it
-            // (tail equilibrium at ~38% of the screen, Kyle 1.6.123). The tail cap must
-            // be derived from the largest height the chat area ever had.
-            var fullViewportHeightPx by remember(id) { mutableStateOf(0) }
-            if (viewportHeightPx > fullViewportHeightPx) fullViewportHeightPx = viewportHeightPx
             Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeightPx = it.height }) {
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(followConnection),
@@ -1118,14 +1095,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 if (shown.isEmpty() && events.isEmpty()) {
                     item { Text("Loading…", Modifier.fillMaxWidth().padding(vertical = 24.dp), color = Gray, fontSize = 13.sp, textAlign = TextAlign.Center) }
                 }
-                items(historyItems.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
+                items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
                     ItemView(
                         item,
                         index = index,
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
-                        thinkingLive = busy && item === historyItems.lastOrNull(),
-                        assistantLive = false,
+                        thinkingLive = busy && item === items.lastOrNull(),
+                        assistantLive = busy && item === items.lastOrNull(),
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
@@ -1162,29 +1139,26 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         },
                     )
                 }
-                // With a streaming tail, unsent bubbles and the Working line render as
-                // siblings below the tail instead (transcript order is preserved). Without
-                // a tail they stay list items, so scrolling up takes them off screen.
-                if (streamingTail == null) {
-                    items(unsent, key = { "o" + it.cid }) { msg ->
-                        UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
-                            client.cancelOutgoing(msg.cid)
-                            if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
-                        }
+                items(unsent, key = { "o" + it.cid }) { msg ->
+                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
+                        client.cancelOutgoing(msg.cid)
+                        if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
                     }
-                    if (showWorking) {
-                        item(key = "working") {
-                            WorkingLine(
-                                modifier = Modifier.padding(bottom = streamSlack),
-                                waiting = session?.state == "waiting",
-                                waitingOnCard = pendingAsk != null,
-                                live = liveActivity,
-                                fallback = activity,
-                                turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
-                                clockOffset = client.clockOffset,
-                                apiHarness = harness?.apiModels != null,
-                            )
-                        }
+                }
+                // The status line scrolls with the chat (Kyle's spec): it is an ordinary list
+                // item, so scrolling up takes it off screen instead of pinning it above the composer.
+                if (showWorking) {
+                    item(key = "working") {
+                        WorkingLine(
+                            modifier = Modifier.padding(bottom = streamSlack),
+                            waiting = session?.state == "waiting",
+                            waitingOnCard = pendingAsk != null,
+                            live = liveActivity,
+                            fallback = activity,
+                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
+                            clockOffset = client.clockOffset,
+                            apiHarness = harness?.apiModels != null,
+                        )
                     }
                 }
             }
@@ -1192,71 +1166,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             // row that pushes the message box around.
             // While the side panel is open its own host shows them, above its scrim.
             if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
-            if (!follow || (streamingTail != null && (!tailAutoFollow || tailScroll.canScrollForward))) {
+            if (!follow) {
                 SmallFloatingActionButton(
-                    // One tap re-arms both layers: the history list and, while streaming,
-                    // the tail's own scroll. Setting follow alone would not move either.
-                    // Shown on canScrollForward too, so a missed flag flip still offers it.
-                    onClick = {
-                        follow = true; tailAutoFollow = true
-                        scope.launch {
-                            if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..6) { delay(100); if (follow) scrollToBottom() } }
-                            if (streamingTail != null) { tailScroll.scrollTo(tailScroll.maxValue); delay(100); tailScroll.scrollTo(tailScroll.maxValue) }
-                        }
-                    },
+                    // Scroll explicitly: the batch pin skips live streaming items (the delta
+                    // drain owns following then), so setting follow alone would not move.
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..6) { delay(100); if (follow) scrollToBottom() } } } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
                 ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
             }
-            }
-            // The live reply, unsent bubbles, and the Working line, in transcript order,
-            // below the history list. Rendered only while the tail is streaming; at
-            // settle they fold back into the list and the batch pin anchors the move.
-            if (streamingTail != null) {
-                StreamingTail(
-                    item = streamingTail,
-                    live = busy,
-                    onLink = { openLink(it) },
-                    imageClient = client,
-                    imageSessionId = id,
-                    imageCacheDir = context.cacheDir,
-                    onOpenVideo = { _, file -> zoomVideo = file },
-                    onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
-                    onOpenImage = { url, file ->
-                        if (file != null && file.extension.equals("gif", ignoreCase = true)) zoomGif = file
-                        else if (file != null) scope.launch {
-                            val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
-                            if (thumb != null) zoomImage = ZoomImage(thumb, file)
-                        } else if (url.startsWith("data:image/", ignoreCase = true)) {
-                            zoomImage = ZoomImage(url.substringAfter(',', ""), null)
-                        }
-                    },
-                    onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
-                    onForkReply = { forkTarget = it },
-                    viewportHeightPx = fullViewportHeightPx,
-                    tailScroll = tailScroll,
-                    tailAutoFollow = { tailAutoFollow },
-                    setTailAutoFollow = { tailAutoFollow = it },
-                )
-                unsent.forEach { msg ->
-                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
-                        client.cancelOutgoing(msg.cid)
-                        if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
-                    }
-                }
-                if (showWorking) {
-                    WorkingLine(
-                        modifier = Modifier.padding(bottom = streamSlack),
-                        waiting = session?.state == "waiting",
-                        waitingOnCard = pendingAsk != null,
-                        live = liveActivity,
-                        fallback = activity,
-                        turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
-                        clockOffset = client.clockOffset,
-                        apiHarness = harness?.apiModels != null,
-                    )
-                }
             }
             if (!structured && (session?.state == "waiting" || (interactive && session?.busy == true))) {
                 Row(
@@ -1693,24 +1612,54 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // Settled replies render in full here. The live reply is rendered by
-            // StreamingTail below the LazyColumn (1.6.123); the old in-list window
-            // and its inner-scroll pin machinery are gone.
-            Row(Modifier.fillMaxWidth()) {
-            Dot(OffWhite, Modifier.padding(top = 8.dp))
-            Column {
-                SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = false) }
-                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    val stamp = fmtTs(item.ts)
-                    if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
-                    IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
+            // Hugging height + pre-write pin (1.6.125): no window, no inner scroll, no
+            // gap. The reveal loop is the sole pin owner while streaming and issues
+            // requestScrollToItem BEFORE writing the next shown step, so the pending
+            // scroll is consumed by the layout pass that measures the grown text, not
+            // one frame after it. Earlier pre-write attempts aimed at items.lastIndex,
+            // leaving the Writing line (the true list bottom) off-screen; this targets
+            // totalItemsCount - 1, stable during a stream because no items are added
+            // while text grows. Copy and fork always use the real item.text.
+            var shown by remember(item.key) { mutableStateOf(item.text) }
+            val liveNow by rememberUpdatedState(assistantLive)
+            val textNow by rememberUpdatedState(item.text)
+            var lastHeight by remember(item.key) { mutableStateOf(0) }
+            LaunchedEffect(item.key) {
+                while (true) {
+                    withFrameNanos { }
+                    if (shown == textNow) { if (!liveNow) break else continue }
+                    if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                    if (pinOnReveal()) {
+                        val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                        if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
                     }
-                    IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
-                    }
+                    val gap = textNow.length - shown.length
+                    val step = (gap / 6).coerceIn(3, 40)
+                    shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                 }
             }
+            Row(Modifier.fillMaxWidth().onSizeChanged { size ->
+                // First measure of a new live item mid-chat: pin to the true list bottom once.
+                if (lastHeight == 0 && pinOnReveal()) {
+                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                    if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+                }
+                lastHeight = size.height
+            }) {
+                Dot(OffWhite, Modifier.padding(top = 8.dp))
+                Column {
+                    SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive || shown != textNow) }
+                    Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        val stamp = fmtTs(item.ts)
+                        if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
+                        IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
+                        }
+                        IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
             }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll, viewportHeightPx = viewportHeightPx)
@@ -1749,94 +1698,6 @@ private fun ReviewLine(item: Item.Review) {
 }
 
 
-// The live assistant reply, rendered below the LazyColumn instead of inside it (1.6.123).
-// Its height is just its content height: heightIn caps only outputs longer than the cap,
-// so short replies hug the text with no dead gap and nothing scrolls while they grow.
-// Long outputs scroll internally; follow is a local ScrollState pin with a single
-// source of truth (tailAutoFollow), re-armed by reaching within 24dp of the bottom.
-@Composable
-private fun StreamingTail(
-    item: Item.Assistant,
-    live: Boolean,
-    onLink: ((String) -> Unit)? = null,
-    imageClient: BridgeClient? = null,
-    imageSessionId: String = "",
-    imageCacheDir: java.io.File? = null,
-    onOpenVideo: (String, java.io.File) -> Unit = { _, _ -> },
-    onSaveMedia: (java.io.File?, ByteArray?, String) -> Unit = { _, _, _ -> },
-    onOpenImage: (String, java.io.File?) -> Unit = { _, _ -> },
-    onCopyMessage: (String) -> Unit = {},
-    onForkReply: (Item.Assistant) -> Unit = {},
-    viewportHeightPx: Int,
-    tailScroll: ScrollState,
-    tailAutoFollow: () -> Boolean,
-    setTailAutoFollow: (Boolean) -> Unit,
-) {
-    var shown by remember(item.key) { mutableStateOf(item.text) }
-    val liveNow by rememberUpdatedState(live)
-    val textNow by rememberUpdatedState(item.text)
-    val tailMax = if (viewportHeightPx > 0) with(LocalDensity.current) { (viewportHeightPx.toDp() * 0.62f).coerceAtLeast(120.dp) } else 520.dp
-    val density = LocalDensity.current
-    val nearBottomPx = with(density) { 48.dp.toPx() }
-    LaunchedEffect(item.key) {
-        while (true) {
-            withFrameNanos { }
-            if (shown == textNow) { if (!liveNow) break else continue }
-            if (!textNow.startsWith(shown)) { shown = textNow; continue }
-            val gap = textNow.length - shown.length
-            val step = (gap / 6).coerceIn(3, 40)
-            shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
-        }
-    }
-    LaunchedEffect(item.key) {
-        snapshotFlow { tailScroll.maxValue }.collect {
-            if (tailAutoFollow()) tailScroll.scrollTo(tailScroll.maxValue)
-        }
-    }
-    LaunchedEffect(tailAutoFollow()) {
-        if (tailAutoFollow()) tailScroll.scrollTo(tailScroll.maxValue)
-    }
-    LaunchedEffect(item.key) {
-        snapshotFlow { tailScroll.value }.collect {
-            if (tailScroll.maxValue - tailScroll.value <= nearBottomPx) setTailAutoFollow(true)
-        }
-    }
-    // Exact-bottom re-arm independent of drag source (flings and programmatic scrolls
-    // do not always hit onPreScroll): reaching the bottom by any path resumes following.
-    LaunchedEffect(item.key) {
-        snapshotFlow { tailScroll.canScrollForward }.collect { if (!it) setTailAutoFollow(true) }
-    }
-    val tailConnection = remember(density) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput) {
-                    if (available.y > 0f) setTailAutoFollow(false)
-                    else if (available.y < 0f && tailScroll.maxValue - tailScroll.value <= nearBottomPx) setTailAutoFollow(true)
-                }
-                return Offset.Zero
-            }
-        }
-    }
-    Row(Modifier.fillMaxWidth()) {
-        Dot(OffWhite, Modifier.padding(top = 8.dp))
-        Column(Modifier.weight(1f)) {
-            Column(Modifier.fillMaxWidth().heightIn(max = tailMax).verticalScroll(tailScroll).nestedScroll(tailConnection)) {
-                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
-            }
-            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                val stamp = fmtTs(item.ts)
-                if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
-                IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
-                }
-                IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
@@ -1844,92 +1705,22 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // complaint as the assistant text). Timing it out shrank the list mid-turn and made the
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
-    // One revealed view of the text for both the expanded body and the collapsed preview: while a
-    // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
-    // up/down jitter of an expanded thinking block. The reveal loop below advances it in calm
-    // <= one-line steps and pins at measure time; when the block is done the text snaps through.
+    // One revealed view for both the expanded body and the collapsed preview. The reveal
+    // loop is the sole pin owner while live: it pre-issues requestScrollToItem to the
+    // true list bottom before writing the next step (1.6.125, same shape as the reply),
+    // and the body hugs its content instead of living in a fixed-height window.
     var shown by remember(item.key) { mutableStateOf(item.text) }
-    // Frame-loop reveal, same shape as the assistant reply (1.6.95): a time throttle let a batch
-    // land as several lines at once with no pin between, so the block's bottom drifted below the
-    // fold and snapped back on the next batch (the up/down switch Kyle saw). The loop advances
-    // toward the real text by <= one line per frame and pins at measure time on every growth.
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
-    // Same shape as the assistant reply: while growing, the expanded body lives in a
-    // fixed-height internally scrolling window so the outer list never moves; the loop
-    // only writes text.
-    val windowed = expanded && (live || shown != item.text) && viewportHeightPx > 0
-    // Same 520dp cap as the assistant window (1.6.122).
-    val windowMax = with(LocalDensity.current) { (viewportHeightPx.toDp() - 64.dp).coerceAtLeast(120.dp).coerceAtMost(520.dp) }
-    val scope = rememberCoroutineScope()
     var lastHeight by remember(item.key) { mutableStateOf(0) }
-    val pendingDelta = remember(item.key) { mutableStateOf(0) }
-    LaunchedEffect(item.key) {
-        snapshotFlow { pendingDelta.value }.collect { d ->
-            if (d != 0) {
-                pendingDelta.value = 0
-                // Absolute pin to the true list bottom (see the assistant branch, 1.6.116).
-                if (pinOnReveal()) {
-                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                    if (last >= 0) {
-                        programmaticScroll?.value = true
-                        try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-                    }
-                }
-            }
-        }
-    }
-    val innerScroll = remember(item.key) { ScrollState(0) }
-    var innerAuto by remember(item.key) { mutableStateOf(true) }
-    // Same absolute maxValue pin and re-arm as the assistant window (1.6.116): the old delta
-    // drain had no user-scroll gate, so it yanked the expanded block while Kyle read it.
-    LaunchedEffect(item.key) {
-        snapshotFlow { innerScroll.maxValue }.collect {
-            if (innerAuto) {
-                programmaticScroll?.value = true
-                try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
-            }
-        }
-    }
-    // Re-arm snap, same reason as the assistant window (1.6.119).
-    LaunchedEffect(innerAuto) {
-        if (innerAuto) {
-            programmaticScroll?.value = true
-            try { innerScroll.scrollTo(innerScroll.maxValue) } finally { programmaticScroll?.value = false }
-        }
-    }
-    LaunchedEffect(item.key) {
-        snapshotFlow { innerScroll.canScrollForward }.collect { if (!it) innerAuto = true }
-    }
-    LaunchedEffect(item.key) {
-        // Near-bottom too, same as the assistant window (1.6.121).
-        snapshotFlow {
-            val st = listState ?: return@snapshotFlow false
-            !st.canScrollForward || st.layoutInfo.visibleItemsInfo.any { it.index == st.layoutInfo.totalItemsCount - 1 }
-        }.collect { if (it) innerAuto = true }
-    }
-    val innerDensity = LocalDensity.current
-    val innerBottomThresholdPx = with(innerDensity) { 48.dp.toPx() }
-    val innerConnection = remember(innerDensity) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (programmaticScroll?.value != true && source == NestedScrollSource.UserInput) {
-                    if (available.y > 0f) innerAuto = false
-                    // Near-bottom re-arm, same as the assistant window (1.6.121).
-                    else if (available.y < 0f && innerScroll.maxValue - innerScroll.value <= innerBottomThresholdPx) innerAuto = true
-                }
-                return Offset.Zero
-            }
-        }
-    }
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
-            // Caught up but still live: keep waiting for the next batch (1.6.109 froze here).
             if (shown == textNow) { if (!liveNow) break else continue }
-            if (!textNow.startsWith(shown)) {
-                shown = textNow
-                continue
+            if (!textNow.startsWith(shown)) { shown = textNow; continue }
+            if (pinOnReveal()) {
+                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
             }
             val gap = textNow.length - shown.length
             val step = (gap / 6).coerceIn(3, 40)
@@ -1940,29 +1731,19 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        // First measure of a live block mid-chat: same fold problem as the assistant
-        // branch; pin to the true list bottom when following (1.6.117).
         if (lastHeight == 0 && live && pinOnReveal()) {
-            scope.launch {
-                val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                if (last >= 0) {
-                    programmaticScroll?.value = true
-                    try { listState?.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll?.value = false }
-                }
-            }
-        }
-        if (lastHeight != 0 && size.height != lastHeight) {
-            pendingDelta.value += size.height - lastHeight
+            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
         }
         lastHeight = size.height
     }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
-                if (live) Spinner(Gray, 12.dp) else Text("✻", color = Gray, fontSize = 12.sp)
+                if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
             }
             Text(
                 when {
-                    live -> "Thinking…"
+                    live -> "Thinking\u2026"
                     seconds != null -> "Thought for ${seconds}s"
                     else -> "Thought"
                 },
@@ -1974,25 +1755,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             )
         }
         if (expanded) {
-            if (windowed) {
-                // Fixed height, same reason as the assistant window (1.6.119).
-                // Top-anchored, same as the assistant window (1.6.122).
-                Box(Modifier.height(windowMax)) {
-                    // The maxValue pin above handles first measure and every growth.
-                    Column(Modifier.fillMaxWidth().verticalScroll(innerScroll).nestedScroll(innerConnection)) {
-                        SelectionContainer {
-                            Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
-                        }
-                    }
-                }
-            } else {
-                SelectionContainer {
-                    Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
-                }
+            SelectionContainer {
+                Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (shown.isNotBlank()) {
-            // Fixed 2-line height (minLines) so streaming never changes this block's height. The
-            // spinner and the status line carry the live feel; the preview carries the content.
+            // Fixed 2-line height (minLines) so streaming never changes this block's height.
             Text(
                 shown.trimEnd().lines().takeLast(2).joinToString("\n"),
                 Modifier.padding(start = 18.dp),
