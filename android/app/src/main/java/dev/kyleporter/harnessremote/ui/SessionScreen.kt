@@ -793,7 +793,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
         // max is a no-op, so the gate only ever cost a pin.
-        if (follow && System.currentTimeMillis() >= suppressPin.value) {
+        if (follow && items.isNotEmpty() && System.currentTimeMillis() >= suppressPin.value) {
             // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
             // max and leave the row dipping below the fold for a frame (see pinToBottom).
             listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
@@ -1480,38 +1480,35 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin to the bottom with scrollToItem, not scrollBy: scrollBy requests are handled
-            // against the previous layout's max, so when an advance grows the item by several
-            // lines the row dips below the column's bottom edge and clips half-height for a
-            // frame before any retry can correct it. scrollToItem sets the target as state, so
-            // the layout that measures the grown text also applies the offset (clamped to the
-            // item's end) in the same pass. Int.MAX_VALUE scrollOffset pins the item's end.
-            suspend fun pinToBottom() {
-                if (!pinOnReveal()) return
-                listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
+            // Pin from a side effect keyed on `shown`, not from the frame loop. A pin issued
+            // from the loop (scrollToItem or requestScrollToItem alike) stored the request
+            // before the new `shown` was composed, so a measure ran against the previous
+            // height and consumed it: when an advance grew the item by several lines the
+            // action row dipped below the fold and clipped half-height for a frame, then the
+            // next advance caught up (emulator-verified, 1.6.88). LaunchedEffect(shown) runs
+            // after the composition that lays out the grown text and before the measure that
+            // places it, and scrollToItem force-remeasures, so the request is applied against
+            // the fresh height in the same pass. Int.MAX_VALUE scrollOffset pins the item's end.
+            LaunchedEffect(shown) {
+                if (pinOnReveal()) listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
             }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
                     if (!liveNow) {
                         if (shown != textNow) {
-                            shown = textNow
-                            // Pin in the same layout pass as the snap, not a frame later.
-                            pinToBottom()
+                            shown = textNow // the LaunchedEffect(shown) pin follows this write
                         } else break
                     } else if (shown != textNow) {
                         if (!textNow.startsWith(shown)) {
-                            shown = textNow
-                            pinToBottom()
+                            shown = textNow // the LaunchedEffect(shown) pin follows this write
                             continue
                         }
                         val gap = textNow.length - shown.length
                         val step = (gap / 6).coerceIn(3, 240)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
-                        // Pin immediately, before the frame waits: scrollBy suspends until the
-                        // layout that measures this advance applies it, so the timestamp row
-                        // never drifts behind the growing text.
-                        pinToBottom()
+                        // No pin here: LaunchedEffect(shown) pins after composition, so the
+                        // request lands against the freshly measured height, not the stale one.
                     }
                 }
             }
