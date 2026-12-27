@@ -620,6 +620,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         if (full.isEmpty()) return@LaunchedEffect
         shown = full
         SessionTranscriptCache.put(id, full)
+        // Write the disk seed on every build, not only on settle/dispose: the seed is what the
+        // next open paints before history lands, and a seed one turn behind shows the old
+        // messages first and then swaps to the new ones (Kyle's 18:30 recording, frames 50-54).
+        hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, full) }
     }
     // Refresh the disk seed when a turn settles, not only on dispose: a cold open then seeds at
     // the newest message instead of wherever the last dispose left off (1.6.99).
