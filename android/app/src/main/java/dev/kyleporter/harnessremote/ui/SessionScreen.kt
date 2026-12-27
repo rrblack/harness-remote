@@ -1301,9 +1301,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             setInput("")
                             photos.clear()
                             files.clear()
-                            // No follow = true: sending while scrolled up must not yank
-                            // the view to the bottom (Kyle, 1.6.125). Already following?
-                            // The batch pin tracks the new bubble on its own.
+                            // Sending re-arms following: scroll back to the latest message
+                            // (replaces the 1.6.125 stay-put behavior). The items-keyed pin
+                            // re-pins once the new bubble lands.
+                            follow = true
+                            scope.launch { if (items.isNotEmpty()) scrollToBottom() }
                             act {
                                 try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                             }
@@ -1319,7 +1321,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         setInput("")
                         photos.clear()
                         files.clear()
-                        // No follow = true: see the interrupt send above.
+                        // Sending re-arms following: scroll back to the latest message.
+                        follow = true
+                        scope.launch { if (items.isNotEmpty()) scrollToBottom() }
                         act {
                             try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                         }
