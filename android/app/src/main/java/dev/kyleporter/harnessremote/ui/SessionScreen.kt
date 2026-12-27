@@ -96,7 +96,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -1617,41 +1616,34 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // Hugging height + measured-delta pin (1.6.130): no window, no inner
-            // scroll, no spacer. The reveal loop only writes text. Pinning by an
-            // absolute target (requestScrollToItem to the true bottom) resolves
-            // against the PREVIOUS layout's item heights, so it under-scrolls by
-            // exactly the growth since then and stays one growth behind forever
-            // (worst in the first seconds, when bursts and block flips change the
-            // height most; steady small deltas hide it, which is why it sometimes
-            // never shows). Instead onSizeChanged measures the exact height
-            // change (wrap, fence/table flip, shrink alike) and the drain below
-            // scrolls by that many pixels: exact by construction, never stale.
-            // The one-line streamSlack on the Working line absorbs the single
-            // frame between measure and drain. Copy and fork use the real text.
+            // Hugging height + pre-write pin (1.6.131): no window, no inner
+            // scroll, no spacer. The reveal loop issues requestScrollToItem
+            // BEFORE every write of shown (step and snap alike), so the pending
+            // scroll is consumed in the measure pass that lays out the grown
+            // text and no frame draws low (1.6.108). The 1.6.130 measured-delta
+            // drain was reverted: scrollBy runs after layout and clamps to the
+            // previous layout's max, losing every delta, so the view froze
+            // until settle. Step cap 28 chars (~0.6 line) keeps one frame's
+            // growth inside the one-line streamSlack, so even a one-pass lag
+            // cannot dip the action row through it (the first-seconds bursts
+            // were the only case exceeding it). Copy and fork use the real text.
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
             var lastHeight by remember(item.key) { mutableStateOf(0) }
-            val pendingDelta = remember(item.key) { mutableStateOf(0) }
-            LaunchedEffect(item.key) {
-                snapshotFlow { pendingDelta.value }.collect { d ->
-                    if (d != 0) {
-                        pendingDelta.value = 0
-                        if (pinOnReveal()) {
-                            programmaticScroll?.value = true
-                            try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
-                        }
-                    }
-                }
-            }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
                     val next = if (!textNow.startsWith(shown)) textNow
-                        else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-                    if (next != shown) shown = next
+                        else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 28).coerceAtMost(textNow.length))
+                    if (next != shown) {
+                        if (pinOnReveal()) {
+                            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+                        }
+                        shown = next
+                    }
                 }
             }
             Row(Modifier.fillMaxWidth().onSizeChanged { size ->
@@ -1659,11 +1651,6 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 if (lastHeight == 0 && pinOnReveal()) {
                     val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
                     if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-                } else if (lastHeight != 0 && size.height != lastHeight && (assistantLive || shown != textNow)) {
-                    // Signed delta: growth and shrink (a block flip) both keep the
-                    // bottom anchored; an unpinned shrink leaves the viewport
-                    // anchored where the bottom was and the row jumps on growth.
-                    pendingDelta.value += size.height - lastHeight
                 }
                 lastHeight = size.height
             }) {
@@ -1684,7 +1671,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll, viewportHeightPx = viewportHeightPx)
-        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, listState = listState, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, listState = listState, pinOnReveal = pinOnReveal)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
         is Item.Output -> if (item.err) WarningBlock(item) else SelectionContainer {
@@ -1727,32 +1714,27 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view for both the expanded body and the collapsed preview. The reveal
-    // loop only writes text while live (1.6.130, same shape as the reply): the pin
-    // is the measured-delta drain below, driven by onSizeChanged, not an absolute
-    // target resolved against stale heights. The body hugs its content.
+    // loop pins before every write while live (1.6.131, same shape as the reply:
+    // pre-write requestScrollToItem, consumed in the measure pass that lays out
+    // the grown text; the 1.6.130 delta drain clamped to the previous max and
+    // froze the view). The body hugs its content.
     var shown by remember(item.key) { mutableStateOf(item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
     var lastHeight by remember(item.key) { mutableStateOf(0) }
-    val pendingDelta = remember(item.key) { mutableStateOf(0) }
-    LaunchedEffect(item.key) {
-        snapshotFlow { pendingDelta.value }.collect { d ->
-            if (d != 0) {
-                pendingDelta.value = 0
-                if (pinOnReveal()) {
-                    programmaticScroll?.value = true
-                    try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
-                }
-            }
-        }
-    }
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
             val next = if (!textNow.startsWith(shown)) textNow
-                else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-            if (next != shown) shown = next
+                else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 28).coerceAtMost(textNow.length))
+            if (next != shown) {
+                if (pinOnReveal()) {
+                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+                    if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+                }
+                shown = next
+            }
         }
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
@@ -1762,8 +1744,6 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         if (lastHeight == 0 && live && pinOnReveal()) {
             val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
             if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-        } else if (lastHeight != 0 && size.height != lastHeight && (live || shown != item.text)) {
-            pendingDelta.value += size.height - lastHeight
         }
         lastHeight = size.height
     }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
@@ -1805,27 +1785,16 @@ private const val TOOL_PREVIEW_CHARS = 500
 private const val LIVE_LINES = 8
 
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val running = item.result == null
     // While running, this block grows from progress ticks (last 8 lines) and a
     // streaming summary, but progress does not change `items`, so the batch pin
     // never refires and the Working line slid below the fold until the result
-    // landed (1.6.130). Same measured-delta pin as the reply/thinking: exact
-    // height change from onSizeChanged, drained as scrollBy.
+    // landed (1.6.130). onSizeChanged re-pins to the true list bottom on every
+    // height change while running; a delta scrollBy was tried first and lost
+    // every delta to clamping against the previous layout's max.
     var lastHeight by remember(item.key) { mutableStateOf(0) }
-    val pendingDelta = remember(item.key) { mutableStateOf(0) }
-    LaunchedEffect(item.key) {
-        snapshotFlow { pendingDelta.value }.collect { d ->
-            if (d != 0) {
-                pendingDelta.value = 0
-                if (pinOnReveal()) {
-                    programmaticScroll?.value = true
-                    try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
-                }
-            }
-        }
-    }
     val dot = when {
         running && item.preparing -> Gray
         running -> Amber
@@ -1838,7 +1807,10 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // by line count AND by character count; tap to expand, tap again to collapse.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (lastHeight != 0 && size.height != lastHeight && running) pendingDelta.value += size.height - lastHeight
+        if (lastHeight != 0 && size.height != lastHeight && running && pinOnReveal()) {
+            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
+            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
+        }
         lastHeight = size.height
     }.padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
         Row {
