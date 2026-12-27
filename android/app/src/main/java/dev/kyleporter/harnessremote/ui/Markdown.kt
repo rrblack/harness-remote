@@ -172,14 +172,25 @@ private fun parseBlocks(md: String): List<Block> {
         when {
             trimmed.startsWith("```") -> {
                 endPara()
-                val code = StringBuilder()
-                i++
-                while (i < lines.size && !lines[i].trim().startsWith("```")) {
-                    if (code.isNotEmpty()) code.append('\n')
-                    code.append(lines[i])
-                    i++
+                // An unterminated fence (the closing marker has not streamed in yet) must not
+                // swallow the rest of the message as a dark mono box: that style flip on every
+                // batch is the cutting-in glitch. Keep the partial body as ordinary paragraph
+                // text until the fence closes, then one clean flip to a Code block.
+                var j = i + 1
+                while (j < lines.size && !lines[j].trim().startsWith("```")) j++
+                if (j >= lines.size) {
+                    val body = lines.subList(i + 1, lines.size).joinToString("\n").trim()
+                    if (body.isNotEmpty()) para.append(body)
+                    i = lines.size // the loop's i++ steps past the end
+                } else {
+                    val code = StringBuilder()
+                    for (k in i + 1 until j) {
+                        if (code.isNotEmpty()) code.append('\n')
+                        code.append(lines[k])
+                    }
+                    out += Block.Code(code.toString())
+                    i = j // the loop's i++ steps past the closing fence
                 }
-                out += Block.Code(code.toString())
             }
             trimmed.isEmpty() -> endPara()
             trimmed.matches(Regex("^([-*_])\\s*(\\1\\s*){2,}$")) -> { endPara(); out += Block.Rule }

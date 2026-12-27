@@ -961,6 +961,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
+                        assistantLive = busy && item === items.lastOrNull(),
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
@@ -1404,7 +1405,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1456,10 +1457,26 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
-        is Item.Assistant -> Row(Modifier.fillMaxWidth()) {
+        is Item.Assistant -> {
+            // While this reply is still streaming, the whole growing text used to be re-parsed and
+            // re-laid-out on every ~80 ms bridge batch, and markdown style flips as constructs
+            // complete mid-stream (a fence opening, a closing marker landing) made the text jump,
+            // ghost and cut in. Time-windowed throttle, same shape as ThinkingBlock: calm steps
+            // while live, snap to the full text the moment the turn settles. Copy and fork always
+            // use the real item.text, never this throttled view.
+            var shown by remember(item.key) { mutableStateOf(item.text) }
+            var lastShownAt by remember(item.key) { mutableStateOf(0L) }
+            LaunchedEffect(item.text, assistantLive) {
+                if (!assistantLive) { shown = item.text; lastShownAt = System.currentTimeMillis(); return@LaunchedEffect }
+                val wait = 150L - (System.currentTimeMillis() - lastShownAt)
+                if (wait > 0) delay(wait)
+                shown = item.text
+                lastShownAt = System.currentTimeMillis()
+            }
+            Row(Modifier.fillMaxWidth()) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
-                SelectionContainer { MarkdownText(item.text, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
+                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia) }
                 // Action row under the reply (Kyle's spec): the timestamp sits at the far left of the
                 // row, then copy the whole message, then fork it into a new chat.
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -1472,6 +1489,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                         Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
                     }
                 }
+            }
             }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand)
