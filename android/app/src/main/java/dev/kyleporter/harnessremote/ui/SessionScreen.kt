@@ -1008,19 +1008,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         if (input.isBlank()) input = msg.text
                     }
                 }
-                if (showWorking) {
-                    item(key = "working") {
-                        WorkingLine(
-                            waiting = session?.state == "waiting",
-                            waitingOnCard = pendingAsk != null,
-                            live = liveActivity,
-                            fallback = activity,
-                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
-                            clockOffset = client.clockOffset,
-                            apiHarness = harness?.apiModels != null,
-                        )
-                    }
-                }
             }
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
             // row that pushes the message box around.
@@ -1034,6 +1021,22 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     contentColor = OffWhite,
                 ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
             }
+            }
+            // The status line lives OUTSIDE the scrolling list, in a fixed slot above the
+            // composer. As a LazyColumn item it sat half below the viewport whenever the pin
+            // lagged one frame behind the growing reply, so the line clipped and vanished
+            // frame by frame while generating.
+            if (showWorking) {
+                WorkingLine(
+                    waiting = session?.state == "waiting",
+                    waitingOnCard = pendingAsk != null,
+                    live = liveActivity,
+                    fallback = activity,
+                    turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
+                    clockOffset = client.clockOffset,
+                    apiHarness = harness?.apiModels != null,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                )
             }
 
             if (!structured && (session?.state == "waiting" || (interactive && session?.busy == true))) {
@@ -1883,11 +1886,11 @@ private fun formatTokens(chars: Long): String {
 }
 
 @Composable
-private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, apiHarness: Boolean = false) {
+private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, apiHarness: Boolean = false, modifier: Modifier = Modifier) {
     if (waiting) {
         Text(
             if (waitingOnCard) "● Waiting for your approval below" else "● Waiting for your input",
-            color = Amber, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
+            color = Amber, fontSize = 13.sp, modifier = modifier.padding(vertical = 4.dp),
         )
         return
     }
@@ -1898,8 +1901,6 @@ private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity
             now = System.currentTimeMillis()
         }
     }
-    val shimmer by rememberInfiniteTransition(label = "shimmer")
-        .animateFloat(0.55f, 1f, infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "alpha")
     val label = live?.label?.ifBlank { null } ?: fallback ?: "Working"
     val since = if (live != null && live.since > 0) live.since + clockOffset else turnStartLocal
     val secs = if (since > 0) ((now - since) / 1000).coerceAtLeast(0) else -1
@@ -1907,12 +1908,14 @@ private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity
         live?.chars?.takeIf { it > 0 }?.let(::formatTokens),
         secs.takeIf { it >= 0 }?.let(::formatElapsed),
     ).joinToString(" · ")
-    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+    Column(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) { Spinner(Red, 13.dp) }
             Text(
                 buildAnnotatedString {
-                    withStyle(SpanStyle(color = Red.copy(alpha = shimmer), fontWeight = FontWeight.Medium)) { append("$label…") }
+                    // Steady alpha: the old 0.55 to 1 shimmer made the label ghost in and out
+                    // against the black background while generating.
+                    withStyle(SpanStyle(color = Red, fontWeight = FontWeight.Medium)) { append("$label…") }
                     if (details.isNotEmpty()) withStyle(SpanStyle(color = Gray)) { append("  ($details)") }
                 },
                 fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
