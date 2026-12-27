@@ -974,7 +974,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(followConnection),
                 state = listState,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                // Bottom slack (1.6.95): every pin scrolls to the list's global max, which
+                // puts the last item flush against the viewport bottom. The pin always lands
+                // one layout pass behind a wrap (requestScrollToItem is consumed at the start
+                // of the next measure, after the item already grew), so without slack the whole
+                // block drew one line low for a frame and the "Writing..." line was sliced by
+                // the composer edge. 28dp of bottom padding keeps the global max 28dp above
+                // the fold: a one-line (21sp) lag still leaves every row fully visible.
+                contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
@@ -1500,16 +1507,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin at MEASURE time, from onSizeChanged on the item root below: when the grown
-            // text is measured, the item's new height is already known, and
-            // requestScrollToItem stores the pending scroll during that same measure, so
-            // LazyColumn places the item's end at the viewport bottom in the SAME frame,
-            // before draw. Every pin issued from a coroutine (frame loop, LaunchedEffect)
-            // lands after a measure already ran against the previous height and consumed
-            // the request, so the action row dipped one frame behind the text and clipped
-            // half-height (emulator-verified, 1.6.88). onSizeChanged only fires when the
-            // height actually changes, so this is bounded to one request per growth, never
-            // a layoutInfo-style loop. LaunchedEffect(shown) stays as a fallback for growth
+            // Pin from onSizeChanged on the item root below: when the grown text is
+            // measured, requestScrollToItem stores the pending scroll, which LazyColumn
+            // consumes at the start of the NEXT measure pass. The pin therefore lands one
+            // pass behind a wrap and the block draws one line low for a single frame;
+            // the 28dp bottom contentPadding absorbs that overshoot so nothing clips
+            // (verified frame-by-frame on Kyle's 14:30 recording: every dip was exactly
+            // one line, one frame). onSizeChanged only fires when the height actually
+            // changes, so this is bounded to one request per growth, never a
+            // layoutInfo-style loop. LaunchedEffect(shown) stays as a fallback for growth
             // that does not change the height.
             var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(shown) {
@@ -1528,7 +1534,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                             continue
                         }
                         val gap = textNow.length - shown.length
-                        val step = (gap / 6).coerceIn(3, 240)
+                        // Cap at ~one line per frame (40 chars < a full line at any width): a
+                        // bigger step grows the item by several lines in one frame, and the
+                        // one-pass-late pin then lags by more than the 28dp slack can absorb.
+                        val step = (gap / 6).coerceIn(3, 40)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                         // No pin here: LaunchedEffect(shown) pins after composition, so the
                         // request lands against the freshly measured height, not the stale one.
