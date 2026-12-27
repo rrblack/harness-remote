@@ -239,9 +239,6 @@ private fun fmtTs(ts: Long): String {
 
 private const val MAX_BLOCK = 6000
 
-// How many of the newest events the cold-open seed builds from when a chat has no cache at all.
-private const val TAIL_EVENTS = 250
-
 // Incremental builder: events arrive append-only (BridgeClient appends each bridge push), so the stable
 // item list, the open text buffer and the tool/ask index maps persist across builds and only the NEW
 // events are folded in each time. A full rebuild happens only when the incoming list is not a plain
@@ -587,24 +584,20 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
     val context = LocalContext.current
-    // Cold-open fix (1.6.64): the first frame must already carry the chat. Seed order:
-    // 1) the in-memory LRU (1.6.63) for re-opens inside one app process,
-    // 2) the last parsed transcript on disk for the first open after a process restart,
-    // 3) a tail build of the first events batch (newest TAIL_EVENTS) for a chat never seen before.
-    // The full rebuild runs off the main thread (and off the lock-free incremental path's main-thread
-    // budget) and swaps in over the seed; the seed keeps the screen from ever flashing black or the
-    // working line while the parse happens. The rebuild takes a per-chat lock: a cancelled effect can
-    // still be inside the non-suspending build on a pool thread when the next batch launches its own,
-    // and two concurrent folds of one ItemsCache would double items.
+    // First paint is a full build from events (below): the bridge caps history at 4000 events,
+    // so it is cheap enough for the main thread, and painting a 250-event tail first only made
+    // the full build prepend older items above and shift the scroll position (1.6.106). The
+    // LaunchedEffect rebuild runs off the main thread and takes a per-chat lock: a cancelled
+    // effect can still be inside the non-suspending build on a pool thread when the next batch
+    // launches its own, and two concurrent folds of one ItemsCache would double items.
     val itemsCache = remember(id) { ItemsCache() }
     val buildLock = remember(id) { Mutex() }
     val diskFile = remember(id) { transcriptFile(context, id) }
     // Never paint a cached seed: a seed is a snapshot from an earlier build, and if any
     // message arrived since it was written, the first paint showed the old messages and then
     // swapped to the real history (Kyle's 18:30 recording). The first paint is always built
-    // from events: the tail build below paints the newest 250 events as soon as they land,
-    // and the full build only adds older items above it, so the bottom never moves. Before
-    // events land the chat shows a loading row, not stale content (1.6.103).
+    // from events (the full list, below) as soon as they land; before events land the chat
+    // shows a loading row, not stale content (1.6.103).
     var shown by remember(id) { mutableStateOf(emptyList<Item>()) }
     val shownNow by rememberUpdatedState(shown)
     // Save the parsed list when leaving the chat so the next cold open can seed from disk.
@@ -614,20 +607,17 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             if (snapshot.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snapshot) }
         }
     }
-    var tailTried by remember(id) { mutableStateOf(false) }
-    if (!tailTried && shown.isEmpty() && events.isNotEmpty()) {
-        tailTried = true
-        // Back the window up to the start of the run it opens inside: a cut through a
-        // think/text/out/err run truncated that item's text and stamped a fake
-        // "Thought for 1s" duration from the partial run's first delta, then the full
-        // build swapped it in (Kyle's open-chat report). With the whole run present the
-        // tail build's bottom items are identical to the full build's; only older items
-        // above appear when the full build lands.
-        var tailStart = if (events.size > TAIL_EVENTS) events.size - TAIL_EVENTS else 0
-        val bufferKinds = setOf("text", "think", "out", "err")
-        while (tailStart > 0 && events[tailStart].kind in bufferKinds && events[tailStart - 1].kind == events[tailStart].kind) tailStart--
-        val tail = if (tailStart == 0) events else events.subList(tailStart, events.size)
-        shown = buildItems(tail, interactive)
+    var firstPaintDone by remember(id) { mutableStateOf(false) }
+    if (!firstPaintDone && shown.isEmpty() && events.isNotEmpty()) {
+        firstPaintDone = true
+        // First paint builds the WHOLE event list, not a tail window. A tail build painted
+        // the newest 250 events, the initial jump went to its bottom, and then the full
+        // build prepended ~3750 older items above: the pixel scroll position stayed put,
+        // so an old message was on screen until the follow pin corrected it a second
+        // later (Kyle's open-chat report). The bridge caps history at 4000 events, so the
+        // full build is cheap enough for the main thread, and first paint then already has
+        // the true last item. The LaunchedEffect below rebuilds the same list off-thread.
+        shown = buildItems(events, interactive)
     }
     LaunchedEffect(events, interactive, id) {
         if (events.isEmpty()) return@LaunchedEffect
