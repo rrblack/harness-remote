@@ -138,6 +138,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -240,6 +241,10 @@ private fun fmtTs(ts: Long): String {
 }
 
 private const val MAX_BLOCK = 6000
+
+// On resume after the reveal was frozen (scrolled up reading, 1.6.136) a backlog larger than
+// this snaps in whole instead of trickling for seconds; smaller gaps reveal normally.
+private const val REVEAL_SNAP_CHARS = 240
 
 // Incremental builder: events arrive append-only (BridgeClient appends each bridge push), so the stable
 // item list, the open text buffer and the tool/ask index maps persist across builds and only the NEW
@@ -856,7 +861,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     // reversed list pulls older messages into view (and still scrolls down/into
                     // history in the forward lists used by the other screens); < 0 drags toward
                     // the newest end.
-                    if (available.y > 0f) follow = false
+                    // Only a drag that can actually scroll into history clears following: in a
+                    // chat shorter than the screen nothing moves, and clearing follow there
+                    // stranded the jump button (canScrollBackward stays false, so the re-arm
+                    // flow never re-fires) and would freeze the live reveal (1.6.136). In the
+                    // reversed list canScrollForward means "more history above" (higher index).
+                    if (available.y > 0f) { if (listState.canScrollForward) follow = false }
                     // Near-bottom re-arm (1.6.121): dragging toward the bottom while the bottom
                     // slot (index 0) is still on screen re-arms following; the follow-keyed pin
                     // below settles the last lines.
@@ -1110,6 +1120,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
                         assistantLive = busy && item === items.lastOrNull(),
+                        // Scrolled up reading: live blocks freeze so the anchor's growth does
+                        // not push the text being read up the screen (1.6.136).
+                        following = follow,
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
@@ -1542,7 +1555,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, following: Boolean = true) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1597,21 +1610,31 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         is Item.Assistant -> {
             // Hugging height, no window, no inner scroll, no spacer, and NO pin (1.6.134):
             // the chat list is reversed, so this item sits above the bottom anchor and its
-            // growth extends upward by construction. The reveal loop only paces the text
-            // (a smooth reveal, and the first chunk drains from empty instead of snapping
-            // in, 1.6.133); it never asks the list to scroll. Step cap 40 (~1 line): the
-            // 1.6.131 cap of 28 fell behind the model's output whenever frames dipped
-            // under 60 fps and text trickled. Copy and fork use the real text.
-            var shown by remember(item.key) { mutableStateOf(if (assistantLive) "" else item.text) }
+            // growth extends upward by construction. While FOLLOWING that is the smooth
+            // stream: the reveal loop only paces the text (the first chunk drains from
+            // empty instead of snapping in, 1.6.133) and never asks the list to scroll.
+            // Step cap 40 (~1 line): the 1.6.131 cap of 28 fell behind the model's output
+            // whenever frames dipped under 60 fps and text trickled. Copy and fork use the
+            // real text.
+            // While the user has scrolled up to read (1.6.136) the reveal FREEZES: in the
+            // reversed list every visible item above the bottom anchor is pushed up by any
+            // growth of the items below it, so a reply that kept growing under the reader
+            // made the text they were reading slide up the screen ("it keeps flowing").
+            // With `shown` held, nothing moves until following re-arms; a backlog then
+            // snaps in instead of trickling for seconds. rememberSaveable keeps the
+            // revealed text when a long scroll-up disposes the item.
+            var shown by rememberSaveable(item.key) { mutableStateOf(if (assistantLive) "" else item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            LaunchedEffect(item.key) {
+            val followNow by rememberUpdatedState(following)
+            LaunchedEffect(item.key, assistantLive) {
                 while (true) {
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
-                    val next = if (!textNow.startsWith(shown)) textNow
-                        else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-                    if (next != shown) shown = next
+                    if (!followNow) continue
+                    val gap = textNow.length - shown.length
+                    shown = if (gap > REVEAL_SNAP_CHARS || !textNow.startsWith(shown)) textNow
+                        else textNow.substring(0, (shown.length + gap / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
                 }
             }
             Row(Modifier.fillMaxWidth()) {
@@ -1631,16 +1654,21 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand)
-        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, following = following)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
-        is Item.Output -> if (item.err) WarningBlock(item) else SelectionContainer {
-            Text(
-                item.text,
-                Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(8.dp)).padding(10.dp),
-                fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = OffWhite,
-            )
+        is Item.Output -> {
+            // Terminal output streams in place (interactive harnesses): hold its text while
+            // the user is scrolled up reading, same as the chat reply (1.6.136).
+            val outText = holdWhileReading(item.key, following, item.text)
+            if (item.err) WarningBlock(item.copy(text = outText)) else SelectionContainer {
+                Text(
+                    outText,
+                    Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(8.dp)).padding(10.dp),
+                    fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, color = OffWhite,
+                )
+            }
         }
         is Item.Note -> Text(
             item.text,
@@ -1667,8 +1695,20 @@ private fun ReviewLine(item: Item.Review) {
 }
 
 
+/** The last live snapshot of a block, held while the user is scrolled up reading (1.6.136):
+ *  in the reversed chat list the growth of the bottom-most visible item pushes every item
+ *  above it up the screen. While [following] is true the fresh [live] value is shown and
+ *  remembered (after apply); while it is false the remembered one is shown, so the block
+ *  keeps its height until following re-arms (or the jump button is tapped). */
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}) {
+private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
+    val held = remember(key) { mutableStateOf(live) }
+    if (following) SideEffect { held.value = live }
+    return if (following) live else held.value
+}
+
+@Composable
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // The two-line preview stays after the thought finishes (Kyle, 1.6.118: same disappearance
     // complaint as the assistant text). Timing it out shrank the list mid-turn and made the
@@ -1678,16 +1718,18 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // loop only paces the text (no pin: the reversed list grows upward from the bottom
     // anchor, 1.6.134). The body hugs its content. A live block starts shown EMPTY
     // (1.6.133) so the first chunk reveals instead of snapping in.
-    var shown by remember(item.key) { mutableStateOf(if (live) "" else item.text) }
+    var shown by rememberSaveable(item.key) { mutableStateOf(if (live) "" else item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
-    LaunchedEffect(item.key) {
+    val followNow by rememberUpdatedState(following)
+    LaunchedEffect(item.key, live) {
         while (true) {
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
-            val next = if (!textNow.startsWith(shown)) textNow
-                else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-            if (next != shown) shown = next
+            if (!followNow) continue // frozen while scrolled up to read (1.6.136)
+            val gap = textNow.length - shown.length
+            shown = if (gap > REVEAL_SNAP_CHARS || !textNow.startsWith(shown)) textNow
+                else textNow.substring(0, (shown.length + gap / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
         }
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
@@ -1731,21 +1773,34 @@ private const val TOOL_PREVIEW_LINES = 3
 private const val TOOL_PREVIEW_CHARS = 500
 private const val LIVE_LINES = 8
 
+/** Live snapshot of a tool block, so it can be frozen while the user reads above (1.6.136). */
+private data class ToolLive(
+    val progress: String?,
+    val summary: String,
+    val result: String?,
+    val isError: Boolean,
+    val preparing: Boolean,
+    val review: Item.Review?,
+)
+
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
-    val running = item.result == null
     // While running, this block grows from progress ticks (last 8 lines) and a streaming
     // summary without `items` changing. In the reversed chat list (1.6.134) that growth
     // extends upward from the bottom anchor by itself, so no pin is needed at all (the
-    // 1.6.131 measure-time pin landed a frame late and is gone).
+    // 1.6.131 measure-time pin landed a frame late and is gone). Scrolled up to read, the
+    // same growth moved the text the user was reading, so the live snapshot is held while
+    // not following (1.6.136).
+    val live = holdWhileReading(item.key, following, ToolLive(progress, item.summary, item.result, item.isError, item.preparing, item.review))
+    val running = live.result == null
     val dot = when {
-        running && item.preparing -> Gray
+        running && live.preparing -> Gray
         running -> Amber
-        item.isError -> Red
+        live.isError -> Red
         else -> Green
     }
-    val lines = item.result?.trimEnd()?.lines().orEmpty()
+    val lines = live.result?.trimEnd()?.lines().orEmpty()
     val fullText = lines.joinToString("\n")
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
@@ -1756,24 +1811,24 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
             Text(
                 buildString {
                     append(toolLabel(item.name))
-                    if (item.summary.isNotBlank()) append("(").append(item.summary).append(")")
+                    if (live.summary.isNotBlank()) append("(").append(live.summary).append(")")
                 },
                 color = OffWhite, fontFamily = Mono, fontSize = 13.sp, fontWeight = FontWeight.Medium,
                 maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
             )
         }
-        item.review?.let { ReviewLine(it) }
+        live.review?.let { ReviewLine(it) }
         Row(Modifier.padding(start = 18.dp)) {
             Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
             val body = when {
-                running && item.preparing && progress.isNullOrBlank() -> "The model is writing this call…"
-                running && !progress.isNullOrBlank() -> {
-                    val live = cleanTerminal(progress).trimEnd().lines()
-                    (if (live.size > LIVE_LINES) listOf("… ${live.size - LIVE_LINES} earlier lines") else emptyList<String>())
-                        .plus(live.takeLast(LIVE_LINES)).joinToString("\n")
+                running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
+                running && !live.progress.isNullOrBlank() -> {
+                    val tail = cleanTerminal(live.progress).trimEnd().lines()
+                    (if (tail.size > LIVE_LINES) listOf("… ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>())
+                        .plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
                 }
                 running -> "Running… no output yet"
-                lines.isEmpty() || lines.all { it.isBlank() } -> if (item.isError) "Failed" else "(no output)"
+                lines.isEmpty() || lines.all { it.isBlank() } -> if (live.isError) "Failed" else "(no output)"
                 expanded || !long -> fullText
                 lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
                 else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
@@ -1781,7 +1836,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
             SelectionContainer {
                 Text(
                     body,
-                    color = if (item.isError) Red.copy(alpha = 0.9f) else Gray,
+                    color = if (live.isError) Red.copy(alpha = 0.9f) else Gray,
                     fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
                 )
             }
