@@ -2774,24 +2774,24 @@ function lmBase() {
   try { const c = JSON.parse(fs.readFileSync(path.join(HOME_DIR, '.harness-remote', 'config.json'), 'utf8')); const u = typeof c.lmstudio === 'string' ? c.lmstudio : c.lmstudio && c.lmstudio.url; if (u) return String(u).replace(/\/+$/, '').replace(/\/v1$/, ''); } catch {}
   return 'http://127.0.0.1:1234';
 }
-// -> { base, model }: LM Studio's loaded chat model when there is one; otherwise the Basalt fallback
-// (OpenAI-compatible) but only when the model is already resident: the guard never cold-loads
-// anything just to review, so reviewing costs no GPU churn; not resident = review fails closed.
-async function reviewTarget(ms = 5000) {
-  if (process.env.BIONIC_GUARD_REVIEW_MODEL) {
-    return { base: process.env.BIONIC_GUARD_REVIEW_URL || lmBase(), model: process.env.BIONIC_GUARD_REVIEW_MODEL };
-  }
+// -> { base, model } | null: LM Studio's loaded chat model, or null when LM Studio is down or
+// nothing is loaded. A loaded-but-unusable entry (e.g. the 40M phonon extension pack, which
+// 400s on chat/completions) still returns here; reviewCommand falls back to Basalt on HTTP errors.
+async function lmReviewTarget(ms = 5000) {
   const base = lmBase();
   try {
     const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(ms) });
-    if (r.ok) {
-      const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
-      if (m) return { base, model: m.id };
-    }
-  } catch { /* LM Studio not answering: fall through to the Basalt endpoint */ }
+    if (!r.ok) return null;
+    const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
+    return m ? { base, model: m.id } : null;
+  } catch { return null; }
+}
+// -> { base, model }: the resident Basalt model only. The guard never cold-loads anything just
+// to review, so reviewing costs no GPU churn; not resident = review fails closed.
+async function basaltReviewTarget(ms = 5000) {
   const fb = (process.env.BIONIC_GUARD_REVIEW_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
   const r2 = await fetch(`${fb}/v1/models`, { signal: AbortSignal.timeout(ms) });
-  if (!r2.ok) throw new Error(`no reviewer model: LM Studio has none loaded and ${fb} answered HTTP ${r2.status}`);
+  if (!r2.ok) throw new Error(`no reviewer model: ${fb} answered HTTP ${r2.status}`);
   const list = ((await r2.json()).data || []);
   // Resident first: the preset Kyle has selected is the loaded one; a sibling preset merely
   // 'loading' (someone else's in-flight request) must not pull the review onto itself and swap
@@ -2801,6 +2801,13 @@ async function reviewTarget(ms = 5000) {
   const st = m2.status && m2.status.value;
   if (st && st !== 'loaded' && st !== 'loading') throw new Error(`reviewer unavailable: ${m2.id} is ${st}; the guard never loads a model just to review`);
   return { base: fb, model: m2.id };
+}
+// -> { base, model }: LM Studio's loaded chat model when there is one, else the Basalt fallback.
+async function reviewTarget(ms = 5000) {
+  if (process.env.BIONIC_GUARD_REVIEW_MODEL) {
+    return { base: process.env.BIONIC_GUARD_REVIEW_URL || lmBase(), model: process.env.BIONIC_GUARD_REVIEW_MODEL };
+  }
+  return (await lmReviewTarget(ms)) || basaltReviewTarget(ms);
 }
 // -> { verdict: 'allow' | 'deny' | 'error', reason }
 async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
@@ -2822,15 +2829,25 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
   const targets = ws.length ? ws.map((w) => `${w.label}${w.problem ? ` [NOT ALLOWLISTED: ${w.problem}]` : ' [allowlisted rrblack target]'}`).join('; ') : 'none found';
   const user = `Latest request: <<<${clip(request || '(unknown)', 600)}>>>\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nNetwork/GitHub writes (parsed by the guard): ${clip(targets, 600)}\nCommand: <<<${String(command).slice(0, 3000)}>>>`;
   try {
-    const target = await reviewTarget(Math.min(5000, left()));
-    const call = () => (fetchImpl || fetch)(`${target.base}/v1/chat/completions`, {
+    let active = await reviewTarget(Math.min(5000, left()));
+    const call = (t) => (fetchImpl || fetch)(`${t.base}/v1/chat/completions`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(left()),
-      body: JSON.stringify({ model: target.model, temperature: 0, max_tokens: 300, stream: false, reasoning_effort: 'none', messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+      body: JSON.stringify({ model: t.model, temperature: 0, max_tokens: 300, stream: false, reasoning_effort: 'none', messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
     });
     // LM Studio can briefly refuse while the chat model is busy: one retry if time is left (never after a timeout).
     let res;
-    try { res = await call(); } catch (e) { if (e.name === 'TimeoutError') throw e; }
-    if ((!res || !res.ok) && left() > 3000) { await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 1500)); res = await call(); }
+    try { res = await call(active); } catch (e) { if (e.name === 'TimeoutError') throw e; }
+    if ((!res || !res.ok) && left() > 3000) {
+      // A loaded-but-unusable LM Studio entry (e.g. the 40M phonon extension pack) 400s on
+      // chat/completions even though it shows as loaded. Fall back to the resident Basalt
+      // model instead of denying; keep the LM Studio target only if no resident Basalt model exists.
+      const fbBase = (process.env.BIONIC_GUARD_REVIEW_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
+      if (!process.env.BIONIC_GUARD_REVIEW_MODEL && !process.env.BIONIC_GUARD_REVIEW_URL && active.base !== fbBase) {
+        try { active = await basaltReviewTarget(Math.min(5000, left())); } catch { /* retry the LM Studio target below */ }
+      }
+      await new Promise((r) => setTimeout(r, fetchImpl ? 10 : 1500));
+      res = await call(active);
+    }
     if (!res) return { verdict: 'error', reason: 'reviewer unavailable: no response' };
     if (!res.ok) { let body = ''; try { body = (await res.text()).slice(0, 160); } catch {} return { verdict: 'error', reason: `reviewer HTTP ${res.status}${body ? ` ${body}` : ''}` }; }
     const j = await res.json();
@@ -2841,7 +2858,7 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
     if (!m.length) return { verdict: 'error', reason: 'reviewer gave no verdict' };
     const v = JSON.parse(m[0]);
     const verdict = v.verdict === 'allow' ? 'allow' : v.verdict === 'deny' ? 'deny' : 'error';
-    const reason = `${target.model}: ${String(v.reason || '').trim().slice(0, 300)}`;
+    const reason = `${active.model}: ${String(v.reason || '').trim().slice(0, 300)}`;
     if (verdict === 'allow') REVIEW_CACHE.set(key, Date.now() + 15 * 60000);
     return verdict === 'error' ? { verdict, reason: `reviewer verdict "${v.verdict}"` } : { verdict, reason };
   } catch (e) {
