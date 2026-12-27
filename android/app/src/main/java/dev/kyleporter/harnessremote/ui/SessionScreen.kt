@@ -601,12 +601,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val itemsCache = remember(id) { ItemsCache() }
     val buildLock = remember(id) { Mutex() }
     val diskFile = remember(id) { transcriptFile(context, id) }
-    // Never paint a cached seed: a seed is a snapshot from an earlier build, and if any
-    // message arrived since it was written, the first paint showed the old messages and then
-    // swapped to the real history (Kyle's 18:30 recording). The first paint is always built
-    // from events (the full list, below) as soon as they land; before events land the chat
-    // shows a loading row, not stale content (1.6.103).
-    var shown by remember(id) { mutableStateOf(emptyList<Item>()) }
+    // Paint the disk seed instantly: it is a seq-prefix of history (built from events,
+    // which only append), so the subscribe build that lands behind it extends the list
+    // below the fold instead of swapping content, and the born-at-bottom state starts on
+    // the seed's last item. Without it every open waited a second on subscribe + build
+    // (Kyle, 1.6.120). The sync build below still covers a cold open with no seed file.
+    var shown by remember(id) { mutableStateOf(loadTranscriptSync(diskFile) ?: emptyList()) }
     val shownNow by rememberUpdatedState(shown)
     // Save the parsed list when leaving the chat so the next cold open can seed from disk.
     DisposableEffect(id) {
@@ -822,7 +822,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // off; reaching the bottom, the jump button, sending or reverting turns it back on. Focusing the
     // composer or opening the keyboard no longer re-arms it: typing while scrolled up keeps the view
     // where Kyle put it (Kyle, 2026-12-26).
-    var follow by rememberSaveable(id) { mutableStateOf(true) }
+    // Plain remember, not Saveable: reopening a chat must always start following the
+    // latest message. Restoring follow=false from a previous visit scrolled-up made the
+    // entry re-pin loop break at once and left the chat mid-history (Kyle, 1.6.120).
+    var follow by remember(id) { mutableStateOf(true) }
     // Expanding or collapsing a thinking/tool block changes the list height without new content
     // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
     // timestamp pauses every pin loop while the change settles.
@@ -873,17 +876,25 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(id, items) {
         if (initialJump || items.isEmpty()) return@LaunchedEffect
         initialJump = true
+        follow = true
         // Two steps: top-aligning the last item first forces it to be measured and laid out,
         // then bottom-aligning it only needs local backfill (one viewport of preceding items),
         // instead of a single bottom-align that clamps against estimated heights for every
         // unmeasured item above. The re-pin loop covers any residual estimate error.
         listState.scrollToItem(items.lastIndex, scrollOffset = 0)
         scrollToBottom()
-        for (n in 1..6) {
-            delay(120)
+        // Re-pin until the list actually reports no forward scroll: 6x120ms left big chats
+        // short of the bottom (Kyle, 1.6.120). The pin reads shownNow, not the captured
+        // items, and scrollToItem at the true max is a no-op, so extra pins are harmless.
+        for (n in 1..12) {
+            delay(100)
             val now = shownNow
-            if (now.isEmpty() || !follow) break
-            scrollToBottom()
+            if (now.isEmpty() || !listState.canScrollForward) break
+            val last = now.size + unsent.size + (if (showWorking) 1 else 0) - 1
+            if (last >= 0) {
+                programmaticScroll.value = true
+                try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
+            }
         }
     }
     LaunchedEffect(items, follow) {
