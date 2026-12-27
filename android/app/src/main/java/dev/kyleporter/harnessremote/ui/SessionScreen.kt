@@ -906,7 +906,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
         }
     }
-    LaunchedEffect(items, follow) {
+    LaunchedEffect(items, follow, unsent) {
         // While the last item is a streaming assistant/thinking block, its reveal loop owns
         // the pin: this batch pin racing it on stale cached heights was the dip (1.6.109).
         val last = items.lastOrNull()
@@ -918,6 +918,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
             // max and leave the row dipping below the fold for a frame (see pinToBottom).
             scrollToBottom()
+            // One pin can land short against estimated heights for unmeasured items above
+            // (the send case: the bubble lands, the pin clamps, and the Writing line is left
+            // covered until the user scrolls). Re-pin briefly while forward scroll remains;
+            // at the true max this is a no-op. Reads shownNow, not the captured items.
+            for (n in 1..4) {
+                delay(100)
+                if (!follow || listState.canScrollForward.not()) break
+                val now = shownNow
+                if (now.isEmpty()) break
+                val lastIdx = now.size + unsent.size + (if (showWorking) 1 else 0) - 1
+                if (lastIdx >= 0) {
+                    programmaticScroll.value = true
+                    try { listState.scrollToItem(lastIdx, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
+                }
+            }
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -1623,11 +1638,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             // text and no frame draws low (1.6.108). The 1.6.130 measured-delta
             // drain was reverted: scrollBy runs after layout and clamps to the
             // previous layout's max, losing every delta, so the view froze
-            // until settle. Step cap 28 chars (~0.6 line) keeps one frame's
-            // growth inside the one-line streamSlack, so even a one-pass lag
-            // cannot dip the action row through it (the first-seconds bursts
-            // were the only case exceeding it). Copy and fork use the real text.
-            var shown by remember(item.key) { mutableStateOf(item.text) }
+            // until settle. Step cap 40 (~1 line): the 1.6.131 cap of 28 fell
+            // behind the model's output whenever frames dipped under 60 fps
+            // and text trickled. A live item starts shown EMPTY (1.6.133):
+            // initializing it to item.text snapped the whole first chunk in
+            // at first composition (pixel-measured 222 px drop of the Writing
+            // line in one frame on the 1.6.132 capture); the first chunk now
+            // drains through the same reveal loop. Copy and fork use the real text.
+            var shown by remember(item.key) { mutableStateOf(if (assistantLive) "" else item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
             var lastHeight by remember(item.key) { mutableStateOf(0) }
@@ -1636,7 +1654,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
                     val next = if (!textNow.startsWith(shown)) textNow
-                        else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 28).coerceAtMost(textNow.length))
+                        else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
                     if (next != shown) {
                         if (pinOnReveal()) {
                             val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
@@ -1717,8 +1735,9 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // loop pins before every write while live (1.6.131, same shape as the reply:
     // pre-write requestScrollToItem, consumed in the measure pass that lays out
     // the grown text; the 1.6.130 delta drain clamped to the previous max and
-    // froze the view). The body hugs its content.
-    var shown by remember(item.key) { mutableStateOf(item.text) }
+    // froze the view). The body hugs its content. A live block starts shown
+    // EMPTY (1.6.133) so the first chunk reveals instead of snapping in.
+    var shown by remember(item.key) { mutableStateOf(if (live) "" else item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
     var lastHeight by remember(item.key) { mutableStateOf(0) }
@@ -1727,7 +1746,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
             val next = if (!textNow.startsWith(shown)) textNow
-                else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 28).coerceAtMost(textNow.length))
+                else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
             if (next != shown) {
                 if (pinOnReveal()) {
                     val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
