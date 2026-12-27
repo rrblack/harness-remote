@@ -1171,18 +1171,27 @@ fun MarkdownText(
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
     }
-    // While streaming, render every completed block (blank-line terminated) as markdown so
-    // headings and bold show as they arrive, and keep only the trailing partial block as
-    // plain text: it is still growing, and its constructs (an unclosed **, a half-typed
-    // heading) must not flip style under the reader. Completed blocks never restyle.
+    // While streaming, render the whole text through parseBlocks, trailing partial
+    // block included (1.6.129): the old blank-line split flipped the trailing block
+    // from plain Text to markdown (heading/bullet/quote heights) the moment a blank
+    // line arrived, and that height change was a jitter source. The parser already
+    // degrades what is incomplete: unterminated code fences stay paragraph text, and
+    // inlineMarkdown leaves unclosed **, backticks and [ literal, so a partial
+    // construct measures the same as plain text until it completes. Only genuine
+    // block boundaries (fence close, table delimiter) still change style, once.
+    // A trailing image/video block stays as source text while live: its URL is still
+    // streaming in, and rendering it would fire fetches against half-typed URLs.
     if (live) {
-        val cut = text.lastIndexOf("\n\n")
-        val done = if (cut >= 0) text.substring(0, cut) else ""
-        val tail = if (cut >= 0) text.substring(cut + 2) else text
-        val doneBlocks = remember(done) { if (done.isEmpty()) emptyList() else parseBlocks(done) }
+        val blocks = remember(text) { parseBlocks(text) }
+        val last = blocks.lastOrNull()
+        val head = if (last is Block.Image || last is Block.Video) blocks.dropLast(1) else blocks
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            doneBlocks.forEach { renderBlock(it) }
-            if (tail.isNotBlank()) Text(tail, color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+            head.forEach { renderBlock(it) }
+            when (last) {
+                is Block.Image -> Text("![${last.alt}](${last.url})", color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+                is Block.Video -> Text("![${last.alt}](${last.url})", color = color, fontSize = fontSize, lineHeight = fontSize * 1.4f)
+                else -> Unit
+            }
         }
         return
     }
