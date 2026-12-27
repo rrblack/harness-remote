@@ -385,31 +385,37 @@ private val thinkClose = Regex("</(think|thinking|reasoning)>", RegexOption.IGNO
 
 // Models whose server does not separate reasoning send it inline as <think>…</think>. Often the chat
 // template already opened the tag, so only </think> shows up and everything before it is reasoning.
+// Assistant and thinking parts number independently and the tag-free case is the assistant's
+// part 0 ("$key.a0"): when the closing tag finally arrives mid-stream, the assistant item keeps
+// its key, so its composable state (the revealed text) is not thrown away and re-revealed from
+// empty. With one shared counter the first part was "$key" before the tag and "$key.a1"
+// after it, which re-keyed the reply and made it re-type itself (1.6.134 fix).
 private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
     val firstOpen = thinkOpen.find(text)
     val firstClose = thinkClose.find(text)
-    if (firstOpen == null && firstClose == null) return listOf(Item.Assistant(key, text, ts))
+    if (firstOpen == null && firstClose == null) return listOf(Item.Assistant("$key.a0", text, ts))
     val out = ArrayList<Item>()
     var rest = text
-    var n = 0
+    var na = 0
+    var nk = 0
     if (firstClose != null && (firstOpen == null || firstClose.range.first < firstOpen.range.first)) {
-        rest.substring(0, firstClose.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${n++}", it, ts, null, done = true) }
+        rest.substring(0, firstClose.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${nk++}", it, ts, null, done = true) }
         rest = rest.substring(firstClose.range.last + 1)
     }
     while (rest.isNotEmpty()) {
         val open = thinkOpen.find(rest)
         if (open == null) {
-            rest.trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${n++}", it, ts) }
+            rest.trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${na++}", it, ts) }
             break
         }
-        rest.substring(0, open.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${n++}", it, ts) }
+        rest.substring(0, open.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Assistant("$key.a${na++}", it, ts) }
         rest = rest.substring(open.range.last + 1)
         val close = thinkClose.find(rest)
         if (close == null) {
-            out += Item.Thinking("$key.k${n++}", rest.trim(), ts, null, done = false)
+            out += Item.Thinking("$key.k${nk++}", rest.trim(), ts, null, done = false)
             break
         }
-        rest.substring(0, close.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${n++}", it, ts, null, done = true) }
+        rest.substring(0, close.range.first).trim().takeIf { it.isNotEmpty() }?.let { out += Item.Thinking("$key.k${nk++}", it, ts, null, done = true) }
         rest = rest.substring(close.range.last + 1)
     }
     return out
@@ -660,16 +666,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // Prefetch a few items ahead of the viewport so their first layout (markdown parse,
     // text line-breaking, image fetch) is paid before they arrive; without it a fast
     // fling hitches on every long item it meets.
-    // Born at the bottom: once the first items exist, the state starts on the last item with a
-    // bottom-align offset, so the FIRST layout already shows the latest message. A scrollToItem
-    // issued after the first layout clamps against estimated heights for the unmeasured items
-    // above the viewport and lands mid-chat ("Found it-", ~73% down a 4000-item list), then
-    // walks down as items measure. Recreating the state on the empty -> non-empty transition is
-    // the only way to set the initial position before layout; items stays non-empty after that.
-    val listState = remember(id, items.isNotEmpty()) {
+    // Reversed chat list (1.6.134): the LazyColumn below runs reverseLayout, so list index 0 is
+    // the BOTTOM (the status-line slot) and position (0, 0) IS the latest message. The state
+    // starts there, so the very first layout lands on the latest message with no jump, and
+    // because the list's start anchor is the bottom edge, the streaming reply and every new
+    // item grow UPWARD by construction: no scroll request per frame, no one-frame dip on wraps.
+    // The old forward list had to pin on every reveal write, and the pre-write pin was only
+    // consumed by the NEXT layout pass, so each line wrap drew one unpinned frame (proven from
+    // Kyle's 120 fps recording, 1.6.133).
+    val listState = remember(id) {
         androidx.compose.foundation.lazy.LazyListState(
-            firstVisibleItemIndex = if (items.isEmpty()) 0 else items.lastIndex,
-            firstVisibleItemScrollOffset = if (items.isEmpty()) 0 else Int.MAX_VALUE,
             prefetchStrategy = androidx.compose.foundation.lazy.LazyListPrefetchStrategy(nestedPrefetchItemCount = 6)
         )
     }
@@ -835,109 +841,58 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // dropped (1.6.111). Set around every programmatic scroll below; nested dispatch
     // happens inside the suspending call, so the flag covers it.
     val programmaticScroll = remember { mutableStateOf(false) }
-    // Scroll to the true bottom of the LIST, not items.lastIndex: the Writing-line item sits
-    // below the last chat item, so pinning to items.lastIndex aligns that item's bottom with
-    // the viewport bottom and pushes the Writing line off-screen (1.6.116). The count below
-    // covers every list item, including unsent bubbles and the status line.
+    // Bottom of the REVERSED list (see the LazyColumn below): index 0 is the status-line slot
+    // at the list's start (the bottom edge), so scrollToItem(0, 0) IS the true bottom. Exact
+    // and height-estimate free, unlike the old scrollToItem(last, Int.MAX_VALUE) pin loops.
     val scrollToBottom: suspend () -> Unit = {
-        // Deterministic last index from the item lists, not layoutInfo (stale at tap time):
-        // a short pin left canScrollForward true, so follow/innerAuto never re-armed and the
-        // jump never kept up for the rest of the stream (1.6.119).
-        val last = items.size + unsent.size + (if (showWorking) 1 else 0) - 1
-        if (last >= 0) {
-            programmaticScroll.value = true
-            try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
-        }
+        programmaticScroll.value = true
+        try { listState.scrollToItem(0, 0) } finally { programmaticScroll.value = false }
     }
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (!programmaticScroll.value && source == NestedScrollSource.UserInput) {
+                    // available.y is the raw finger delta: > 0 is a downward drag, which in the
+                    // reversed list pulls older messages into view (and still scrolls down/into
+                    // history in the forward lists used by the other screens); < 0 drags toward
+                    // the newest end.
                     if (available.y > 0f) follow = false
-                    // Near-bottom re-arm (1.6.121): exact-bottom re-arm left follow off
-                    // forever when the user stopped a line short. The true last item being
-                    // on screen means caught up; the batch/first-measure pins settle it.
+                    // Near-bottom re-arm (1.6.121): dragging toward the bottom while the bottom
+                    // slot (index 0) is still on screen re-arms following; the follow-keyed pin
+                    // below settles the last lines.
                     else if (available.y < 0f) {
                         val info = listState.layoutInfo
-                        if (info.visibleItemsInfo.any { it.index == info.totalItemsCount - 1 }) follow = true
+                        if (info.visibleItemsInfo.any { it.index == 0 }) follow = true
                     }
                 }
                 return Offset.Zero
             }
         }
     }
+    // Reversed list: at the bottom canScrollBackward is false (index 0 is the list's start).
     LaunchedEffect(listState) {
-        snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
+        snapshotFlow { listState.canScrollBackward }.collect { if (!it) follow = true }
     }
-    // General pin for growth that is not the streaming reveal (new items, tool results, notes):
-    // fires when a fresh batch lands, after composition, so the scroll rides the layout that
-    // measures the new content. The streaming reveal pins itself from inside its own loop (see
-    // ItemView), because separate loops always ran one layout behind the growth: the timestamp
-    // row under the growing reply crept down frame by frame, and the last text line cut into it.
-    // NOTE: a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a layoutInfo
-    // collector re-measures the list on every emission and spins. Do not reintroduce it.
-    // Open on the latest message. The first scroll clamps against estimated heights for the
-    // unmeasured items above the viewport, so it can land mid-chat and only the follow pin
-    // corrects it a second later. Re-pin a bounded number of times while layout measures more
-    // items; scrollToItem at the true max is a no-op, so extra pins are harmless. Not a
-    // layoutInfo collector (1.6.79 froze). Reads shownNow, not the captured items: the full
-    // build prepending older items changes lastIndex, and the loop must track it.
+    // Open on the latest message. The reversed state is born at (0, 0) = the bottom, so the
+    // first layout already shows the latest message; this exact pin also covers a state that
+    // was created while the list was briefly empty.
     LaunchedEffect(id, items) {
         if (initialJump || items.isEmpty()) return@LaunchedEffect
         initialJump = true
         follow = true
-        // Two steps: top-aligning the last item first forces it to be measured and laid out,
-        // then bottom-aligning it only needs local backfill (one viewport of preceding items),
-        // instead of a single bottom-align that clamps against estimated heights for every
-        // unmeasured item above. The re-pin loop covers any residual estimate error.
-        listState.scrollToItem(items.lastIndex, scrollOffset = 0)
         scrollToBottom()
-        // Re-pin until the list actually reports no forward scroll: 6x120ms left big chats
-        // short of the bottom (Kyle, 1.6.120). The pin reads shownNow, not the captured
-        // items, and scrollToItem at the true max is a no-op, so extra pins are harmless.
-        for (n in 1..12) {
-            delay(100)
-            val now = shownNow
-            if (now.isEmpty() || !listState.canScrollForward) break
-            val last = now.size + unsent.size + (if (showWorking) 1 else 0) - 1
-            if (last >= 0) {
-                programmaticScroll.value = true
-                try { listState.scrollToItem(last, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
-            }
-        }
     }
+    // While following, the reversed list stays on its start anchor (index 0, the bottom slot) by
+    // itself: new items and the growing reply are laid out ABOVE it with no scroll request, so
+    // there is no pin left to run one layout late (that lag was the dip in Kyle's 1.6.133
+    // recording: every line wrap drew one unpinned frame). This pin only catches the cases where
+    // the anchor is not the bottom: following re-armed mid-history (jump button, dragging back
+    // near the bottom), or content landing after a suppressPin pause (block expand/collapse).
+    // It is a no-op when already at (0, 0).
     LaunchedEffect(items, follow, unsent) {
-        // While the last item is a streaming assistant/thinking block, its reveal loop owns
-        // the pin: this batch pin racing it on stale cached heights was the dip (1.6.109).
-        val last = items.lastOrNull()
-        if (session?.busy == true && (last is Item.Assistant || last is Item.Thinking)) return@LaunchedEffect
-        // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
-        // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
-        // max is a no-op, so the gate only ever cost a pin.
-        if (follow && items.isNotEmpty() && System.currentTimeMillis() >= suppressPin.value) {
-            // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
-            // max and leave the row dipping below the fold for a frame (see pinToBottom).
-            scrollToBottom()
-            // One pin can land short against estimated heights for unmeasured items above
-            // (the send case: the bubble lands, the pin clamps, and the Writing line is left
-            // covered until the user scrolls). Re-pin briefly while forward scroll remains;
-            // at the true max this is a no-op. Reads shownNow, not the captured items.
-            for (n in 1..4) {
-                delay(100)
-                if (!follow || listState.canScrollForward.not()) break
-                val now = shownNow
-                if (now.isEmpty()) break
-                val lastIdx = now.size + unsent.size + (if (showWorking) 1 else 0) - 1
-                if (lastIdx >= 0) {
-                    programmaticScroll.value = true
-                    try { listState.scrollToItem(lastIdx, Int.MAX_VALUE) } finally { programmaticScroll.value = false }
-                }
-            }
-        }
+        if (!follow || items.isEmpty() || System.currentTimeMillis() < suppressPin.value) return@LaunchedEffect
+        if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) scrollToBottom()
     }
-    // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
-    // the current follow/suppressPin state instead of the values captured when it launched.
-    val pinOnReveal by rememberUpdatedState { follow && System.currentTimeMillis() >= suppressPin.value }
 
     fun act(block: suspend () -> Unit) {
         scope.launch {
@@ -1093,29 +1048,64 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         },
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
-            var viewportHeightPx by remember(id) { mutableStateOf(0) }
-            Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeightPx = it.height }) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+            // REVERSED (1.6.134): index 0 is the BOTTOM of the chat and higher indices stack
+            // upward. The list's start anchor is the bottom edge, so while the view sits at
+            // (0, 0) the streaming reply and every new item grow UPWARD with no scroll request
+            // and no pin: a line wrap can no longer draw one unpinned frame (the dip in Kyle's
+            // 1.6.133 recording came from the pre-write pin only being consumed by the NEXT
+            // layout pass). While the user has scrolled up, the anchor is a history item, so
+            // growth below the viewport does not move the view either.
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(followConnection),
                 state = listState,
-                // Bottom slack (1.6.95): every pin scrolls to the list's global max, which
-                // puts the last item flush against the viewport bottom. The pin always lands
-                // one layout pass behind a wrap (requestScrollToItem is consumed at the start
-                // of the next measure, after the item already grew), so without slack the whole
-                // block drew one line low for a frame and the "Writing..." line was sliced by
-                // the composer edge. The slack itself lives in the status line's own bottom
-                // padding (streamSlack below) so the list's bottom margin stays flush.
+                reverseLayout = true,
+                // contentPadding is still screen-relative: with reverseLayout the 8 dp top
+                // padding lands at the top of the oldest history (afterContentPadding) and
+                // the bottom edge stays flush, as before.
                 contentPadding = PaddingValues(start = 12.dp, top = 8.dp, end = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                // Alignment.Bottom only matters while the chat is shorter than the viewport:
+                // in a reversed list that is what keeps a short chat on the bottom edge (above
+                // the composer) instead of the top. Without it the first reply that grows past
+                // the viewport height would switch from top-aligned to bottom-anchored in one
+                // frame and the whole chat would jump down the screen.
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
             ) {
-                // History has not landed yet: a loading row, not stale seed content.
-                if (shown.isEmpty() && events.isEmpty()) {
-                    item { Text("Loading…", Modifier.fillMaxWidth().padding(vertical = 24.dp), color = Gray, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                // Index 0 = the status-line slot at the bottom. ALWAYS present, even when idle
+                // (zero height): because index 0's key never changes, the scroll anchor stays
+                // on this slot, so the Writing line appearing or disappearing, a new bubble, or
+                // a flush extending the reply can never re-map the position by key off the
+                // bottom. It scrolls with the chat (Kyle's spec): scrolling up takes it off
+                // screen instead of pinning it above the composer. The bottom padding is one
+                // line of slack (1.6.99) that keeps the line clear of the composer edge.
+                item(key = "working") {
+                    if (showWorking) WorkingLine(
+                        modifier = Modifier.padding(bottom = streamSlack),
+                        waiting = session?.state == "waiting",
+                        waitingOnCard = pendingAsk != null,
+                        live = liveActivity,
+                        fallback = activity,
+                        turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
+                        clockOffset = client.clockOffset,
+                        apiHarness = harness?.apiModels != null,
+                    )
                 }
-                items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
+                // History has not landed yet: a loading row, not stale seed content (empty
+                // chat, so it sits right above the status slot at the bottom).
+                if (shown.isEmpty() && events.isEmpty()) {
+                    item(key = "loading") { Text("Loading…", Modifier.fillMaxWidth().padding(vertical = 24.dp), color = Gray, fontSize = 13.sp, textAlign = TextAlign.Center) }
+                }
+                // Newest first above the status slot: unsent bubbles (newest send nearest the
+                // bottom), then the transcript reversed.
+                items(unsent.asReversed(), key = { "o" + it.cid }) { msg ->
+                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
+                        client.cancelOutgoing(msg.cid)
+                        if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
+                    }
+                }
+                items(items.asReversed(), key = { it.key }) { item ->
                     ItemView(
                         item,
-                        index = index,
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
@@ -1138,10 +1128,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             act { client.bionicQueueRemove(id, u.seq) }
                         },
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
-                        listState = listState,
-                        pinOnReveal = pinOnReveal,
-                        programmaticScroll = programmaticScroll,
-                        viewportHeightPx = viewportHeightPx,
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1156,28 +1142,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         },
                     )
                 }
-                items(unsent, key = { "o" + it.cid }) { msg ->
-                    UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
-                        client.cancelOutgoing(msg.cid)
-                        if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
-                    }
-                }
-                // The status line scrolls with the chat (Kyle's spec): it is an ordinary list
-                // item, so scrolling up takes it off screen instead of pinning it above the composer.
-                if (showWorking) {
-                    item(key = "working") {
-                        WorkingLine(
-                            modifier = Modifier.padding(bottom = streamSlack),
-                            waiting = session?.state == "waiting",
-                            waitingOnCard = pendingAsk != null,
-                            live = liveActivity,
-                            fallback = activity,
-                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
-                            clockOffset = client.clockOffset,
-                            apiHarness = harness?.apiModels != null,
-                        )
-                    }
-                }
             }
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
             // row that pushes the message box around.
@@ -1185,9 +1149,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
             if (!follow) {
                 SmallFloatingActionButton(
-                    // Scroll explicitly: the batch pin skips live streaming items (the delta
-                    // drain owns following then), so setting follow alone would not move.
-                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..6) { delay(100); if (follow) scrollToBottom() } } } },
+                    // One exact pin: the reversed list's bottom is (0, 0), and the follow-keyed
+                    // pin also fires on follow = true; scrollToItem here moves immediately.
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) scrollToBottom() } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1578,7 +1542,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0, index: Int = 0) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1631,47 +1595,26 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
         }
         is Item.Assistant -> {
-            // Hugging height + pre-write pin (1.6.131): no window, no inner
-            // scroll, no spacer. The reveal loop issues requestScrollToItem
-            // BEFORE every write of shown (step and snap alike), so the pending
-            // scroll is consumed in the measure pass that lays out the grown
-            // text and no frame draws low (1.6.108). The 1.6.130 measured-delta
-            // drain was reverted: scrollBy runs after layout and clamps to the
-            // previous layout's max, losing every delta, so the view froze
-            // until settle. Step cap 40 (~1 line): the 1.6.131 cap of 28 fell
-            // behind the model's output whenever frames dipped under 60 fps
-            // and text trickled. A live item starts shown EMPTY (1.6.133):
-            // initializing it to item.text snapped the whole first chunk in
-            // at first composition (pixel-measured 222 px drop of the Writing
-            // line in one frame on the 1.6.132 capture); the first chunk now
-            // drains through the same reveal loop. Copy and fork use the real text.
+            // Hugging height, no window, no inner scroll, no spacer, and NO pin (1.6.134):
+            // the chat list is reversed, so this item sits above the bottom anchor and its
+            // growth extends upward by construction. The reveal loop only paces the text
+            // (a smooth reveal, and the first chunk drains from empty instead of snapping
+            // in, 1.6.133); it never asks the list to scroll. Step cap 40 (~1 line): the
+            // 1.6.131 cap of 28 fell behind the model's output whenever frames dipped
+            // under 60 fps and text trickled. Copy and fork use the real text.
             var shown by remember(item.key) { mutableStateOf(if (assistantLive) "" else item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            var lastHeight by remember(item.key) { mutableStateOf(0) }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
                     if (shown == textNow) { if (!liveNow) break else continue }
                     val next = if (!textNow.startsWith(shown)) textNow
                         else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-                    if (next != shown) {
-                        if (pinOnReveal()) {
-                            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-                        }
-                        shown = next
-                    }
+                    if (next != shown) shown = next
                 }
             }
-            Row(Modifier.fillMaxWidth().onSizeChanged { size ->
-                // First measure of a new live item mid-chat: pin to the true list bottom once.
-                if (lastHeight == 0 && pinOnReveal()) {
-                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                    if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-                }
-                lastHeight = size.height
-            }) {
+            Row(Modifier.fillMaxWidth()) {
                 Dot(OffWhite, Modifier.padding(top = 8.dp))
                 Column {
                     SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive || shown != textNow) }
@@ -1688,8 +1631,8 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll, viewportHeightPx = viewportHeightPx)
-        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, listState = listState, pinOnReveal = pinOnReveal)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
         is Item.Output -> if (item.err) WarningBlock(item) else SelectionContainer {
@@ -1725,47 +1668,32 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // The two-line preview stays after the thought finishes (Kyle, 1.6.118: same disappearance
     // complaint as the assistant text). Timing it out shrank the list mid-turn and made the
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view for both the expanded body and the collapsed preview. The reveal
-    // loop pins before every write while live (1.6.131, same shape as the reply:
-    // pre-write requestScrollToItem, consumed in the measure pass that lays out
-    // the grown text; the 1.6.130 delta drain clamped to the previous max and
-    // froze the view). The body hugs its content. A live block starts shown
-    // EMPTY (1.6.133) so the first chunk reveals instead of snapping in.
+    // loop only paces the text (no pin: the reversed list grows upward from the bottom
+    // anchor, 1.6.134). The body hugs its content. A live block starts shown EMPTY
+    // (1.6.133) so the first chunk reveals instead of snapping in.
     var shown by remember(item.key) { mutableStateOf(if (live) "" else item.text) }
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
-    var lastHeight by remember(item.key) { mutableStateOf(0) }
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
             if (shown == textNow) { if (!liveNow) break else continue }
             val next = if (!textNow.startsWith(shown)) textNow
                 else textNow.substring(0, (shown.length + (textNow.length - shown.length) / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
-            if (next != shown) {
-                if (pinOnReveal()) {
-                    val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-                    if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-                }
-                shown = next
-            }
+            if (next != shown) shown = next
         }
     }
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
-    // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
+    // Opening a block pauses following (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
-    Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (lastHeight == 0 && live && pinOnReveal()) {
-            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-        }
-        lastHeight = size.height
-    }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
@@ -1804,16 +1732,13 @@ private const val TOOL_PREVIEW_CHARS = 500
 private const val LIVE_LINES = 8
 
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val running = item.result == null
-    // While running, this block grows from progress ticks (last 8 lines) and a
-    // streaming summary, but progress does not change `items`, so the batch pin
-    // never refires and the Working line slid below the fold until the result
-    // landed (1.6.130). onSizeChanged re-pins to the true list bottom on every
-    // height change while running; a delta scrollBy was tried first and lost
-    // every delta to clamping against the previous layout's max.
-    var lastHeight by remember(item.key) { mutableStateOf(0) }
+    // While running, this block grows from progress ticks (last 8 lines) and a streaming
+    // summary without `items` changing. In the reversed chat list (1.6.134) that growth
+    // extends upward from the bottom anchor by itself, so no pin is needed at all (the
+    // 1.6.131 measure-time pin landed a frame late and is gone).
     val dot = when {
         running && item.preparing -> Gray
         running -> Amber
@@ -1825,13 +1750,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (lastHeight != 0 && size.height != lastHeight && running && pinOnReveal()) {
-            val last = listState?.layoutInfo?.totalItemsCount?.minus(1) ?: -1
-            if (last >= 0) listState?.requestScrollToItem(last, Int.MAX_VALUE)
-        }
-        lastHeight = size.height
-    }.padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
+    Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
         Row {
             Dot(dot, Modifier.padding(top = 6.dp))
             Text(
