@@ -1118,7 +1118,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
             if (!follow) {
                 SmallFloatingActionButton(
-                    onClick = { follow = true },
+                    // Scroll explicitly: the batch pin skips live streaming items (the delta
+                    // drain owns following then), so setting follow alone would not move.
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1573,18 +1575,28 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // The reveal loop is the ONLY pin owner while this reply grows. The general
-            // batch pin (LaunchedEffect(items, follow)) skips live assistant/thinking items
-            // and the onSizeChanged net below only catches non-loop height changes: two or
-            // three scroll writers racing on stale cached heights is what made the
-            // timestamp row dip one frame and snap back, no matter which one pinned first.
-            // The loop steps even after live flips off (no settle snap: the whole remaining
-            // text landing in one frame is the same dip, bigger). The bottom slack on the
-            // Row below absorbs whatever one-frame lag LazyList's cached-height scroll
-            // still leaves: the action row sits two lines above the viewport bottom while
-            // catching up, so a lagging scroll cannot draw it low.
+            // Pin by measured delta, not by absolute target. requestScrollToItem(index,
+            // Int.MAX_VALUE) resolves against the item heights cached from the PREVIOUS
+            // layout, so every pin lands short by the growth since then; while a scroll is
+            // in flight it queues competing coroutines that land even staler. That stale
+            // absolute pin is the dip, and no ordering of it (before/after the write)
+            // can fix it. Instead the reveal loop only writes text; onSizeChanged below
+            // measures the exact growth and the drain scrolls by that many pixels, which
+            // is exact by construction. The loop steps even after live flips off (no
+            // settle snap). The two-line slack keeps the action row two lines above the
+            // viewport bottom while catching up, so the one layout scrollBy takes to
+            // apply is invisible.
             val liveSlack = with(LocalDensity.current) { (42f * LocalConfiguration.current.fontScale + 4f).toDp() }
-            var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
+            var lastHeight by remember(item.key) { mutableStateOf(0) }
+            val pendingDelta = remember(item.key) { mutableStateOf(0) }
+            LaunchedEffect(item.key) {
+                snapshotFlow { pendingDelta.value }.collect { d ->
+                    if (d != 0) {
+                        pendingDelta.value = 0
+                        if (pinOnReveal()) listState?.scrollBy(d.toFloat())
+                    }
+                }
+            }
             LaunchedEffect(item.key) {
                 while (true) {
                     withFrameNanos { }
@@ -1592,7 +1604,6 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     // here froze the reply at whatever the first batch revealed (1.6.109).
                     if (shown == textNow) { if (!liveNow) break else continue }
                     if (!textNow.startsWith(shown)) {
-                        if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                         shown = textNow
                         continue
                     }
@@ -1600,19 +1611,14 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     // Cap at ~one line per frame (40 chars < a full line at any width): a
                     // bigger step grows the item by several lines in one frame.
                     val step = (gap / 6).coerceIn(3, 40)
-                    // Pin BEFORE the write, so the pending scroll is queued ahead of the
-                    // layout that lays out the grown text.
-                    if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                     shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                 }
             }
             Row(Modifier.fillMaxWidth().padding(bottom = if (assistantLive || shown != textNow) liveSlack else 0.dp).onSizeChanged { size ->
-                // Reset the guard on a shrink (markdown reflow to fewer lines): without it the
-                // next growth below the old max never re-pins and the block drifts low.
-                if (size.height < lastPinnedHeight) lastPinnedHeight = size.height
-                if (size.height > lastPinnedHeight) {
-                    lastPinnedHeight = size.height
-                    if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+                if (size.height < lastHeight) lastHeight = size.height
+                else if (size.height > lastHeight) {
+                    if (lastHeight != 0 && (assistantLive || shown != textNow)) pendingDelta.value += size.height - lastHeight
+                    lastHeight = size.height
                 }
             }) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
@@ -1706,24 +1712,31 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // toward the real text by <= one line per frame and pins at measure time on every growth.
     val liveNow by rememberUpdatedState(live)
     val textNow by rememberUpdatedState(item.text)
-    // Same shape as the assistant reply: this loop alone pins while the block grows, it
-    // steps (never snaps) after live flips off, and the bottom slack below absorbs any
-    // one-frame scroll lag so the header row cannot dip under the reader.
+    // Same shape as the assistant reply: the loop only writes text; height growth is
+    // pinned by measured delta (onSizeChanged below), never by an absolute scroll
+    // target resolved against stale cached heights.
     val liveSlack = with(LocalDensity.current) { (42f * LocalConfiguration.current.fontScale + 4f).toDp() }
-    var lastPinnedHeight by remember(item.key) { mutableStateOf(0) }
+    var lastHeight by remember(item.key) { mutableStateOf(0) }
+    val pendingDelta = remember(item.key) { mutableStateOf(0) }
+    LaunchedEffect(item.key) {
+        snapshotFlow { pendingDelta.value }.collect { d ->
+            if (d != 0) {
+                pendingDelta.value = 0
+                if (pinOnReveal()) listState?.scrollBy(d.toFloat())
+            }
+        }
+    }
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
             // Caught up but still live: keep waiting for the next batch (1.6.109 froze here).
             if (shown == textNow) { if (!liveNow) break else continue }
             if (!textNow.startsWith(shown)) {
-                if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
                 shown = textNow
                 continue
             }
             val gap = textNow.length - shown.length
             val step = (gap / 6).coerceIn(3, 40)
-            if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
             shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
         }
     }
@@ -1731,10 +1744,10 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (size.height < lastPinnedHeight) lastPinnedHeight = size.height
-        if (size.height > lastPinnedHeight) {
-            lastPinnedHeight = size.height
-            if (pinOnReveal()) listState?.requestScrollToItem(index, scrollOffset = Int.MAX_VALUE)
+        if (size.height < lastHeight) lastHeight = size.height
+        else if (size.height > lastHeight) {
+            if (lastHeight != 0 && (live || shown != item.text)) pendingDelta.value += size.height - lastHeight
+            lastHeight = size.height
         }
     }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(top = 2.dp, bottom = if (expanded && (live || shown != item.text)) liveSlack else 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
