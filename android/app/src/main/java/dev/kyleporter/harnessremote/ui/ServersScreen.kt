@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -237,7 +236,11 @@ private fun AddServerDialog(hub: Hub, onDone: () -> Unit) {
         containerColor = Surface,
         title = { Text("Add computer") },
         text = {
-            Column(Modifier.imePadding()) {
+            // No inner imePadding: the dialog window resizes when the keyboard opens and the
+            // dialog centers itself in the remaining space. The inner padding double-adjusted
+            // against that resize, so tapping between fields (keyboard type change, IME
+            // briefly restarts) made the whole dialog jump as if reopening.
+            Column {
                 OutlinedTextField(
                     value = address, onValueChange = { address = it },
                     label = { Text("Address") }, placeholder = { Text("100.101.102.103:8787") },

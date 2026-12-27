@@ -781,20 +781,34 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(listState) {
         snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
     }
-    // One pin, driven by layout truth. The old loops called scrollBy from a frame clock or from
-    // canScrollForward transitions, i.e. BEFORE the just-grown text was measured, so each call
-    // clamped to the stale maximum and the pin chased the growth in small steps: the timestamp
-    // row under the growing reply crept down frame by frame instead of snapping to the bottom.
-    // snapshotFlow on layoutInfo emits after each layout pass that changes the visible items
-    // (including a grown last item), so the scroll lands on the measured maximum in one step.
-    // canScrollForward only gates the call, so a scroll that already reached the bottom emits
-    // nothing new and the loop does not spin.
+    // Follow pinning tied to layout truth, not coroutine churn: snapshotFlow emits exactly when the
+    // list's scrollable extent changes (streamed content pushes below the viewport), so each real
+    // growth gets one clamped pin, coalesced per frame. The old growth-keyed LaunchedEffect restarted
+    // on every text delta (~12.5 Hz while a model thinks) and raced layout passes; variable-step
+    // instant pins at that cadence read as jitter in the streaming text.
+    // NOTE (1.6.80): a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a
+    // layoutInfo collector re-measures the list on every emission and spins. Do not reintroduce it.
     LaunchedEffect(listState, follow) {
         if (!follow) return@LaunchedEffect
-        snapshotFlow { listState.layoutInfo }.collect {
-            if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) {
-                listState.scrollBy(Float.MAX_VALUE)
-            }
+        snapshotFlow { listState.canScrollForward }.collect { canScrollForward ->
+            // Pin in steps until the list truly cannot scroll further: one big scrollBy lands mid-list when
+            // the extent is still growing (lazy items compose below the viewport), and the collector only
+            // wakes on transitions, so a chat opened on a long history used to sit mid-message.
+            if (canScrollForward && System.currentTimeMillis() >= suppressPin.value) while (listState.canScrollForward) { listState.scrollBy(100_000f); withFrameNanos { } }
+        }
+    }
+    // Same pin, but driven by the frame clock while a turn is streaming: snapshotFlow wakes the
+    // collector on the frame AFTER layout grew the list, so every ~80 ms bridge batch showed one late
+    // frame of un-pinned content (the visible bounce). This loop pins within the frame the growth lands.
+    LaunchedEffect(listState, follow, session?.busy == true) {
+        if (!follow || session?.busy != true) return@LaunchedEffect
+        // Short grace before pinning: when a turn ends the live thinking block collapses to its
+        // one-line header and the list shrinks under the viewport; pinning instantly would yank
+        // the view. 250 ms lets the shrink settle, then the pin resumes.
+        delay(250)
+        while (true) {
+            withFrameNanos { }
+            if (listState.canScrollForward && System.currentTimeMillis() >= suppressPin.value) listState.scrollBy(100_000f)
         }
     }
 
