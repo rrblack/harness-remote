@@ -21,6 +21,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import dev.kyleporter.harnessremote.net.paidLabel
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.FocusRequester
@@ -819,10 +820,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // arriving; the follow pin must not chase that or the whole chat shifts for a moment. This
     // timestamp pauses every pin loop while the change settles.
     val suppressPin = remember { mutableStateOf(0L) }
+    // scrollBy dispatches nested scroll as UserInput even when called programmatically, so
+    // without this guard the first delta pin flipped follow off and every later pin was
+    // dropped (1.6.111). Set around every programmatic scroll below; nested dispatch
+    // happens inside the suspending call, so the flag covers it.
+    val programmaticScroll = remember { mutableStateOf(false) }
     val followConnection = remember {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y > 0f) follow = false
+                if (!programmaticScroll.value && source == NestedScrollSource.UserInput && available.y > 0f) follow = false
                 return Offset.Zero
             }
         }
@@ -870,7 +876,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         if (follow && items.isNotEmpty() && System.currentTimeMillis() >= suppressPin.value) {
             // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
             // max and leave the row dipping below the fold for a frame (see pinToBottom).
-            listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
+            programmaticScroll.value = true
+            try { listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } finally { programmaticScroll.value = false }
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -1075,6 +1082,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
                         listState = listState,
                         pinOnReveal = pinOnReveal,
+                        programmaticScroll = programmaticScroll,
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1120,7 +1128,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 SmallFloatingActionButton(
                     // Scroll explicitly: the batch pin skips live streaming items (the delta
                     // drain owns following then), so setting follow alone would not move.
-                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } },
+                    onClick = { follow = true; scope.launch { if (items.isNotEmpty()) { programmaticScroll.value = true; try { listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE) } finally { programmaticScroll.value = false } } } },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
@@ -1509,7 +1517,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, index: Int = 0) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, index: Int = 0) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1593,7 +1601,10 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 snapshotFlow { pendingDelta.value }.collect { d ->
                     if (d != 0) {
                         pendingDelta.value = 0
-                        if (pinOnReveal()) listState?.scrollBy(d.toFloat())
+                        if (pinOnReveal()) {
+                            programmaticScroll?.value = true
+                            try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                        }
                     }
                 }
             }
@@ -1644,7 +1655,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, listState = listState, index = index, pinOnReveal = pinOnReveal, programmaticScroll = programmaticScroll)
         is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer)
         is Item.Review -> ReviewLine(item)
@@ -1681,7 +1692,7 @@ private fun ReviewLine(item: Item.Review) {
 
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     // When a live block finishes, its two-line preview vanishes at once and the list shrinks
     // under the viewport mid-turn (the visible bounce of fast dialogue). Hold the preview for
@@ -1726,7 +1737,10 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
         snapshotFlow { pendingDelta.value }.collect { d ->
             if (d != 0) {
                 pendingDelta.value = 0
-                if (pinOnReveal()) listState?.scrollBy(d.toFloat())
+                if (pinOnReveal()) {
+                    programmaticScroll?.value = true
+                    try { listState?.scrollBy(d.toFloat()) } finally { programmaticScroll?.value = false }
+                }
             }
         }
     }
