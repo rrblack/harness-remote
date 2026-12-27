@@ -425,6 +425,16 @@ private object SessionTranscriptCache {
     }
     fun get(id: String): List<Item>? = map[id]
     fun put(id: String, items: List<Item>) { map[id] = items }
+    fun clear() { map.clear() }
+}
+
+// Switching computers (local <-> Tailscale) must not paint from the previous connection's
+// transcript: the seeds are keyed by session id only, so a seed written on one entry would show
+// on the other until (and unless) a subscribe lands. The new connection replays full history
+// on subscribe, so dropping the seeds is free and guarantees the chat paints from the bridge.
+internal fun clearTranscriptSeeds(context: Context) {
+    SessionTranscriptCache.clear()
+    runCatching { java.io.File(context.filesDir, "transcripts").listFiles { f -> f.name.endsWith(".json") }?.forEach { it.delete() } }
 }
 
 // Cold-open disk seed (1.6.64): the in-memory LRU above dies with the process, so the first chat
@@ -750,9 +760,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
+    // Subscribe and keep retrying until the history lands: the one-shot version left the chat
+    // painting from the transcript seed forever if the first subscribe raced a dropped socket
+    // or a busy bridge, which read exactly like the other computer's chats not syncing.
     LaunchedEffect(id, conn) {
-        if (conn == ConnState.Connected) runCatching { client.subscribe(id) }.onFailure {
-            if (it.message == "No such session") hub.route.value = Route.Sessions else error = it.message
+        if (conn != ConnState.Connected) return@LaunchedEffect
+        while (true) {
+            try { client.subscribe(id); break }
+            catch (e: Exception) {
+                if (e.message == "No such session") { hub.route.value = Route.Sessions; break }
+                error = e.message
+                delay(1000)
+                if (conn != ConnState.Connected) break
+            }
         }
     }
     LaunchedEffect(id, input) {

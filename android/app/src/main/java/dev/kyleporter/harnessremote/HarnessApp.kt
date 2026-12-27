@@ -15,6 +15,7 @@ import dev.kyleporter.harnessremote.net.Photo
 import dev.kyleporter.harnessremote.net.Server
 import dev.kyleporter.harnessremote.service.ConnectionService
 import dev.kyleporter.harnessremote.service.Notifier
+import dev.kyleporter.harnessremote.ui.clearTranscriptSeeds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -153,6 +154,9 @@ class Hub(private val app: Application) {
     }
 
     fun connect(server: Server, navigate: Boolean = true) {
+        // A different computer entry (local <-> Tailscale) is a new connection to the same bridge:
+        // drop the previous connection's transcript seeds so no chat paints stale content.
+        if (client.value?.server?.id != server.id) clearTranscriptSeeds(app)
         client.value?.close()
         val c = BridgeClient(server, http, app)
         c.onSessions = { old, new -> notifier.onSessions(server, old, new, foreground) }
