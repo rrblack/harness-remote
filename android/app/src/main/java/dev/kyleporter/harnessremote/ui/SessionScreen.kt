@@ -794,12 +794,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
         // max is a no-op, so the gate only ever cost a pin.
         if (follow && System.currentTimeMillis() >= suppressPin.value) {
-            listState.scrollBy(100_000f)
-            // Retry once against the fresh layout, same reason as pinToBottom in ItemView: a
-            // single scrollBy can clamp to the previous layout's max.
-            if (follow && System.currentTimeMillis() >= suppressPin.value && listState.canScrollForward) {
-                listState.scrollBy(100_000f)
-            }
+            // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
+            // max and leave the row dipping below the fold for a frame (see pinToBottom).
+            listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -959,9 +956,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(items, key = { it.key }) { item ->
+                items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
                     ItemView(
                         item,
+                        index = index,
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
@@ -1417,7 +1415,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, listState: LazyListState? = null, pinOnReveal: () -> Boolean = { false }, index: Int = 0) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1482,16 +1480,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             var shown by remember(item.key) { mutableStateOf(item.text) }
             val liveNow by rememberUpdatedState(assistantLive)
             val textNow by rememberUpdatedState(item.text)
-            // Pin to the bottom, retrying once against the fresh layout. A single scrollBy can
-            // clamp to the previous layout's max when an advance grows the item by several lines:
-            // the row dips below the column's bottom edge for a frame (clipped, half-height)
-            // before the next iteration catches up. After the first scrollBy returns, layoutInfo
-            // is fresh, so a still-true canScrollForward means the item is now measured taller
-            // and one more scroll lands it. scrollBy at the max is a no-op.
+            // Pin to the bottom with scrollToItem, not scrollBy: scrollBy requests are handled
+            // against the previous layout's max, so when an advance grows the item by several
+            // lines the row dips below the column's bottom edge and clips half-height for a
+            // frame before any retry can correct it. scrollToItem sets the target as state, so
+            // the layout that measures the grown text also applies the offset (clamped to the
+            // item's end) in the same pass. Int.MAX_VALUE scrollOffset pins the item's end.
             suspend fun pinToBottom() {
                 if (!pinOnReveal()) return
-                listState?.scrollBy(100_000f)
-                if (pinOnReveal() && listState?.canScrollForward == true) listState?.scrollBy(100_000f)
+                listState?.scrollToItem(index, scrollOffset = Int.MAX_VALUE)
             }
             LaunchedEffect(item.key) {
                 while (true) {
