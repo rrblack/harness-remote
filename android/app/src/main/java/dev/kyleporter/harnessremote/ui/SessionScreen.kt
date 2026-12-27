@@ -790,7 +790,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // NOTE: a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a layoutInfo
     // collector re-measures the list on every emission and spins. Do not reintroduce it.
     LaunchedEffect(items, follow) {
-        if (follow && System.currentTimeMillis() >= suppressPin.value && listState.canScrollForward) {
+        // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
+        // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
+        // max is a no-op, so the gate only ever cost a pin.
+        if (follow && System.currentTimeMillis() >= suppressPin.value) {
             listState.scrollBy(100_000f)
         }
     }
@@ -1480,18 +1483,26 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                     if (!liveNow) {
                         if (shown != textNow) {
                             shown = textNow
-                            // Pin in the same layout pass as the snap, not a frame later.
-                            if (pinOnReveal() && listState?.canScrollForward == true) listState.scrollBy(100_000f)
+                            // Pin in the same layout pass as the snap, not a frame later. No
+                            // canScrollForward gate: after a pin lands at the bottom it is
+                            // stale-false from the previous layout, and gating on it skips
+                            // every other pin, leaving the action row one step behind until
+                            // the frame after. scrollBy at the max is a no-op.
+                            if (pinOnReveal()) listState?.scrollBy(100_000f)
                         } else break
                     } else if (shown != textNow) {
-                        if (!textNow.startsWith(shown)) { shown = textNow; continue }
+                        if (!textNow.startsWith(shown)) {
+                            shown = textNow
+                            if (pinOnReveal()) listState?.scrollBy(100_000f)
+                            continue
+                        }
                         val gap = textNow.length - shown.length
                         val step = (gap / 6).coerceIn(3, 240)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                         // Pin immediately, before the frame waits: scrollBy suspends until the
                         // layout that measures this advance applies it, so the timestamp row
                         // never drifts behind the growing text.
-                        if (pinOnReveal() && listState?.canScrollForward == true) listState.scrollBy(100_000f)
+                        if (pinOnReveal()) listState?.scrollBy(100_000f)
                     }
                 }
             }
