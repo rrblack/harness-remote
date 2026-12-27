@@ -936,7 +936,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // the driver rolls Bionic's own copy back in parallel, queued ahead of any resend that follows.
     fun revertUserMessage(user: Item.User) {
         setInput(user.text, cursorToEnd = true)
-        follow = true
+        // No follow = true here: forcing it yanked the view to the bottom (a wall of the
+        // last reply) before the truncation landed, then jumped again as it shrank.
+        // Stay where the user was; if they were already following, the batch pin tracks.
         scope.launch {
             delay(60)
             runCatching { composerFocus.requestFocus() }
@@ -1296,7 +1298,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             setInput("")
                             photos.clear()
                             files.clear()
-                            follow = true
+                            // No follow = true: sending while scrolled up must not yank
+                            // the view to the bottom (Kyle, 1.6.125). Already following?
+                            // The batch pin tracks the new bubble on its own.
                             act {
                                 try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                             }
@@ -1312,7 +1316,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         setInput("")
                         photos.clear()
                         files.clear()
-                        follow = true
+                        // No follow = true: see the interrupt send above.
                         act {
                             try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                         }
