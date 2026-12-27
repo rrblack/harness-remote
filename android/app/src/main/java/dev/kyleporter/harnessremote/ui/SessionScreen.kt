@@ -1772,17 +1772,9 @@ private fun ReviewLine(item: Item.Review) {
 @Composable
 private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, listState: LazyListState? = null, index: Int = 0, pinOnReveal: () -> Boolean = { false }, programmaticScroll: MutableState<Boolean>? = null, viewportHeightPx: Int = 0) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
-    // Hold the two-line preview briefly after a live block finishes, so the list does not
-    // shrink under the viewport mid-turn (the visible bounce of fast dialogue). Only a
-    // true->false transition starts the hold: initializing previewKept on first compose
-    // flashed the preview on every chat open, and the old `streamed` gate hid it until the
-    // second batch and reset whenever the block re-entered composition (1.6.117).
-    var previewKept by remember(item.key) { mutableStateOf(false) }
-    var wasLive by remember(item.key) { mutableStateOf(false) }
-    LaunchedEffect(live) {
-        if (live) { wasLive = true; return@LaunchedEffect }
-        if (wasLive) { previewKept = true; delay(1100); previewKept = false }
-    }
+    // The two-line preview stays after the thought finishes (Kyle, 1.6.118: same disappearance
+    // complaint as the assistant text). Timing it out shrank the list mid-turn and made the
+    // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
     val seconds = item.endTs?.let { ((it - item.startTs) / 1000).coerceAtLeast(1) }
     // One revealed view of the text for both the expanded body and the collapsed preview: while a
     // block streams, re-laying out its whole (growing) text on every 80 ms batch is the visible
@@ -1910,7 +1902,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
                     Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
                 }
             }
-        } else if (shown.isNotBlank() && (live || previewKept)) {
+        } else if (shown.isNotBlank()) {
             // Fixed 2-line height (minLines) so streaming never changes this block's height. The
             // spinner and the status line carry the live feel; the preview carries the content.
             Text(
