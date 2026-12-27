@@ -1094,6 +1094,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
             var viewportHeightPx by remember(id) { mutableStateOf(0) }
+            // Full chat-area height, never shrinks: as the streaming tail grows the Box
+            // above it shrinks, and a cap derived from the shrunken Box shrinks with it
+            // (tail equilibrium at ~38% of the screen, Kyle 1.6.123). The tail cap must
+            // be derived from the largest height the chat area ever had.
+            var fullViewportHeightPx by remember(id) { mutableStateOf(0) }
+            if (viewportHeightPx > fullViewportHeightPx) fullViewportHeightPx = viewportHeightPx
             Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeightPx = it.height }) {
             LazyColumn(
                 Modifier.fillMaxSize().nestedScroll(followConnection),
@@ -1186,15 +1192,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             // row that pushes the message box around.
             // While the side panel is open its own host shows them, above its scrim.
             if (!sidePanel) SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(horizontal = 8.dp))
-            if (!follow || (streamingTail != null && !tailAutoFollow)) {
+            if (!follow || (streamingTail != null && (!tailAutoFollow || tailScroll.canScrollForward))) {
                 SmallFloatingActionButton(
                     // One tap re-arms both layers: the history list and, while streaming,
                     // the tail's own scroll. Setting follow alone would not move either.
+                    // Shown on canScrollForward too, so a missed flag flip still offers it.
                     onClick = {
                         follow = true; tailAutoFollow = true
                         scope.launch {
                             if (items.isNotEmpty()) { scrollToBottom(); for (n in 1..6) { delay(100); if (follow) scrollToBottom() } }
-                            if (streamingTail != null) tailScroll.scrollTo(tailScroll.maxValue)
+                            if (streamingTail != null) { tailScroll.scrollTo(tailScroll.maxValue); delay(100); tailScroll.scrollTo(tailScroll.maxValue) }
                         }
                     },
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
@@ -1227,7 +1234,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     },
                     onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
                     onForkReply = { forkTarget = it },
-                    viewportHeightPx = viewportHeightPx,
+                    viewportHeightPx = fullViewportHeightPx,
                     tailScroll = tailScroll,
                     tailAutoFollow = { tailAutoFollow },
                     setTailAutoFollow = { tailAutoFollow = it },
@@ -1770,7 +1777,7 @@ private fun StreamingTail(
     val textNow by rememberUpdatedState(item.text)
     val tailMax = if (viewportHeightPx > 0) with(LocalDensity.current) { (viewportHeightPx.toDp() * 0.62f).coerceAtLeast(120.dp) } else 520.dp
     val density = LocalDensity.current
-    val nearBottomPx = with(density) { 24.dp.toPx() }
+    val nearBottomPx = with(density) { 48.dp.toPx() }
     LaunchedEffect(item.key) {
         while (true) {
             withFrameNanos { }
@@ -1793,6 +1800,11 @@ private fun StreamingTail(
         snapshotFlow { tailScroll.value }.collect {
             if (tailScroll.maxValue - tailScroll.value <= nearBottomPx) setTailAutoFollow(true)
         }
+    }
+    // Exact-bottom re-arm independent of drag source (flings and programmatic scrolls
+    // do not always hit onPreScroll): reaching the bottom by any path resumes following.
+    LaunchedEffect(item.key) {
+        snapshotFlow { tailScroll.canScrollForward }.collect { if (!it) setTailAutoFollow(true) }
     }
     val tailConnection = remember(density) {
         object : NestedScrollConnection {
