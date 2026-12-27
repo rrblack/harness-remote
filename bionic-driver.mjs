@@ -771,8 +771,7 @@ async function doAttach() {
   try {
     if (!project) project = resolveProject(CWD);
     const r = await attachAgent();
-    let replayedHistory = false;
-    if (MODE === 'attach' && !bionic.replayed) { await replayHistory(); replayedHistory = true; }
+    if (MODE === 'attach' && !bionic.replayed) await replayHistory();
     else if (MODE === 'create-in' && !bionic.sessionId) await openSession();
     if (bionic.sessionId) {
       // A create-in driver only learned its session id in openSession() above, so the top-level
@@ -788,10 +787,6 @@ async function doAttach() {
         if (since) seen.lastTs = since;
       }
       await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
-      // Catch-up-only attach (BIONIC_NO_REPLAY): replayHistory never ran, so no history_loaded has gone
-      // out yet. Send it now that the catch-up has landed: a subscribe that revived this driver waits for
-      // it before answering, so the phone paints a complete history instead of a stale bottom.
-      if (MODE === 'attach' && !replayedHistory) out({ type: 'history_loaded' });
       knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
       if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
     }

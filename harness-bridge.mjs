@@ -1282,11 +1282,7 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
-      case 'history_loaded': {
-        s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); // a restarted driver must not replay again
-        if (s.catchUpResolve) { const r = s.catchUpResolve; s.catchUpResolve = null; s.catchUpWait = null; r(); }
-        return;
-      }
+      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); return; // a restarted driver must not replay again
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
         if (!name) return;
@@ -1480,14 +1476,17 @@ for (const s of loadJson(sessionsPath, [])) {
 const procs = new Map();
 
 let saveTimer = null;
+function writeSessions() {
+    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }));
+  try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
+}
 function scheduleSave() {
   if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }));
-    try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
-  }, 1000);
+  saveTimer = setTimeout(() => { saveTimer = null; writeSessions(); }, 200);
 }
+// Immediate write: a driver that dies right after a flush must not lose the last event to the
+// debounce (subscribe then answers from a stale list, painting a Thought with no reply after it).
+function saveNow() { if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; } writeSessions(); }
 
 // The newest message as a whole. Replies arrive as many small streamed pieces, so the pieces of
 // the last reply (or output block) are joined back together; reasoning in <think> tags is dropped.
@@ -1860,6 +1859,7 @@ function startProcess(s, harness, prompt) {
     }
     if (!p.quiet) pushEvent(s, { kind: 'exit', code: failure ? -1 : code ?? null, text });
     setState(s, interactive ? 'exited' : 'idle');
+    saveNow(); // the flush above must survive this exit: subscribe answers from the persisted list
     if (p.restartWith != null && sessions.has(s.id)) {
       const next = p.restartWith;
       setImmediate(() => { if (!procs.get(s.id) && startProcess(s, harness, next)) s.turns++; });
@@ -2026,15 +2026,7 @@ function reviveBionic(s) {
   if (!b || (s.bionicMode === 'create-in' && b.project !== s.bionicProject)) return false;
   let h;
   try { h = bionicHarness(); } catch { return false; } // not configured or not available: the next message says why
-  // The subscribe reply is built from s.events, but the driver just spawned has not caught up yet: the last
-  // turn's text can be one flush behind the persisted list (think saved, reply not). Arm a wait the
-  // history_loaded handler resolves, so subscribe answers only once the catch-up has landed and the phone
-  // paints a complete bottom instead of a stale "Thought" with no reply after it.
-  let resolve;
-  s.catchUpWait = new Promise((r) => { resolve = r; });
-  s.catchUpResolve = resolve;
-  if (!startProcess(s, h, null)) { s.catchUpWait = null; s.catchUpResolve = null; return false; }
-  return true;
+  startProcess(s, h, null);
 }
 // ---------------------------------------------------------------- bionic run-state watcher
 
@@ -3262,12 +3254,7 @@ async function handle(c, raw) {
       case 'subscribe': {
         const s = need(msg.id);
         c.subs.add(s.id);
-        if (reviveBionic(s) && s.catchUpWait) {
-          // Wait for the revived driver's catch-up so the history below is complete. A driver that never
-          // reports (Bionic busy, chat gone) must not hang the open, so bound the wait: late catch-up
-          // events still broadcast and the phone rebuilds from them.
-          await Promise.race([s.catchUpWait, new Promise((r) => setTimeout(r, 4000))]);
-        }
+        reviveBionic(s);
         const after = Number(msg.after) || 0;
         return reply({ t: 'history', id: s.id, session: summary(s), events: s.events.filter((e) => e.seq > after), activity: s.activity || null });
       }
