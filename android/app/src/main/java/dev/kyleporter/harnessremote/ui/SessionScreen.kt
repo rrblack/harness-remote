@@ -1615,11 +1615,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
             Row(Modifier.fillMaxWidth().padding(bottom = if (assistantLive || shown != textNow) liveSlack else 0.dp).onSizeChanged { size ->
-                if (size.height < lastHeight) lastHeight = size.height
-                else if (size.height > lastHeight) {
-                    if (lastHeight != 0 && (assistantLive || shown != textNow)) pendingDelta.value += size.height - lastHeight
-                    lastHeight = size.height
+                // Signed delta: a completed paragraph also SHRINKS the item (the plain tail's
+                // 21dp blank line becomes 6dp block spacing), and an unpinned shrink leaves
+                // the viewport anchored to where the bottom was, so the row jumps up then
+                // down on the next growth. Scrolling by the signed change keeps the bottom
+                // anchored through flips as well as growth.
+                if (lastHeight != 0 && size.height != lastHeight && (assistantLive || shown != textNow)) {
+                    pendingDelta.value += size.height - lastHeight
                 }
+                lastHeight = size.height
             }) {
             Dot(OffWhite, Modifier.padding(top = 8.dp))
             Column {
@@ -1744,11 +1748,10 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // Opening a block pauses the follow pin (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
     Column(Modifier.fillMaxWidth().onSizeChanged { size ->
-        if (size.height < lastHeight) lastHeight = size.height
-        else if (size.height > lastHeight) {
-            if (lastHeight != 0 && (live || shown != item.text)) pendingDelta.value += size.height - lastHeight
-            lastHeight = size.height
+        if (lastHeight != 0 && size.height != lastHeight && (live || shown != item.text)) {
+            pendingDelta.value += size.height - lastHeight
         }
+        lastHeight = size.height
     }.clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(top = 2.dp, bottom = if (expanded && (live || shown != item.text)) liveSlack else 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
