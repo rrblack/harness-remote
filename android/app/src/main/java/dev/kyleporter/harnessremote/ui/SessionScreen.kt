@@ -782,13 +782,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(listState) {
         snapshotFlow { listState.canScrollForward }.collect { if (!it) follow = true }
     }
-    // The streaming reply renders in its own area below the list (LiveReplyArea), not as a
-    // LazyColumn item: pinning a growing item inside a lazy list always lands one layout
-    // behind (scroll requests clamp against the previous layout's max), so the action row
-    // dips below the fold frame by frame. A plain ScrollState measures the content and
-    // applies the scroll in the same layout pass.
-    val liveAssistant = if (session?.busy == true) items.lastOrNull() as? Item.Assistant else null
-    val listItems = if (liveAssistant != null) items.dropLast(1) else items
     // General pin for growth that is not the streaming reveal (new items, tool results, notes):
     // fires when a fresh batch lands, after composition, so the scroll rides the layout that
     // measures the new content. The streaming reveal pins itself from inside its own loop (see
@@ -796,14 +789,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // row under the growing reply crept down frame by frame, and the last text line cut into it.
     // NOTE: a layoutInfo-driven pin tried in 1.6.79 froze the app: scrollBy from a layoutInfo
     // collector re-measures the list on every emission and spins. Do not reintroduce it.
-    LaunchedEffect(listItems, follow) {
+    LaunchedEffect(items, follow) {
         // No canScrollForward gate: it reads the previous layout, so a pin that just landed at the
         // bottom leaves it stale-false and the next batch skips pinning entirely. scrollBy at the
         // max is a no-op, so the gate only ever cost a pin.
-        if (follow && listItems.isNotEmpty() && System.currentTimeMillis() >= suppressPin.value) {
+        if (follow && System.currentTimeMillis() >= suppressPin.value) {
             // scrollToItem, not scrollBy: scrollBy requests clamp to the previous layout's
-            // max and leave the row dipping below the fold for a frame.
-            listState.scrollToItem(listItems.lastIndex, scrollOffset = Int.MAX_VALUE)
+            // max and leave the row dipping below the fold for a frame (see pinToBottom).
+            listState.scrollToItem(items.lastIndex, scrollOffset = Int.MAX_VALUE)
         }
     }
     // The reveal loop in ItemView asks this before pinning on each advance, so it always reads
@@ -955,18 +948,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             )
         },
     ) { pad ->
-        val openImage: (String, java.io.File?) -> Unit = { url, file ->
-            if (file != null && file.extension.equals("gif", ignoreCase = true)) {
-                zoomGif = file // the photo viewer would show a frozen first frame; animate it
-            } else if (file != null) {
-                scope.launch {
-                    val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
-                    if (thumb != null) zoomImage = ZoomImage(thumb, file)
-                }
-            } else if (url.startsWith("data:image/", ignoreCase = true)) {
-                zoomImage = ZoomImage(url.substringAfter(',', ""), null)
-            }
-        }
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
@@ -975,14 +956,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(listItems.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
+                items(items.mapIndexed { i, it -> i to it }, key = { it.second.key }) { (index, item) ->
                     ItemView(
                         item,
                         index = index,
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
-                        assistantLive = false, // streaming replies live in LiveReplyArea, not the list
+                        assistantLive = busy && item === items.lastOrNull(),
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
@@ -1003,7 +984,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
                         listState = listState,
                         pinOnReveal = pinOnReveal,
-                        onOpenImage = openImage,
+                        onOpenImage = { url, file ->
+                            if (file != null && file.extension.equals("gif", ignoreCase = true)) {
+                                zoomGif = file // the photo viewer would show a frozen first frame; animate it
+                            } else if (file != null) {
+                                scope.launch {
+                                    val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
+                                    if (thumb != null) zoomImage = ZoomImage(thumb, file)
+                                }
+                            } else if (url.startsWith("data:image/", ignoreCase = true)) {
+                                zoomImage = ZoomImage(url.substringAfter(',', ""), null)
+                            }
+                        },
                     )
                 }
                 items(unsent, key = { "o" + it.cid }) { msg ->
@@ -1025,20 +1017,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     contentColor = OffWhite,
                 ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
             }
-            }
-            if (liveAssistant != null) {
-                LiveReplyArea(
-                    liveAssistant,
-                    onLink = { openLink(it) },
-                    imageClient = client,
-                    imageSessionId = id,
-                    imageCacheDir = context.cacheDir,
-                    onOpenImage = openImage,
-                    onOpenVideo = { _, file -> zoomVideo = file },
-                    onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
-                    onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
-                    onForkReply = { forkTarget = it },
-                )
             }
             // The status line lives OUTSIDE the scrolling list, in a fixed slot above the
             // composer. As a LazyColumn item it sat half below the viewport whenever the pin
@@ -1433,81 +1411,6 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
             color = Amber, fontSize = 10.sp,
             modifier = Modifier.clickable(enabled = !connected || upload != null, onClick = onCancel),
         )
-    }
-}
-
-// The reply that is still streaming, rendered below the LazyColumn instead of as a list item.
-// Pinning a growing item inside a lazy list always lands one layout behind: scroll requests
-// clamp against the previous layout's max, so the action row dips below the fold and clips for
-// a frame before the pin catches up (every scrollBy/scrollToItem attempt left this dip). A plain
-// ScrollState measures the content and applies a scroll delta in the same layout pass, so the
-// row never leaves the area. The reveal cadence matches the old in-list loop: a slice of the
-// remaining gap per frame, plain text while live, full markdown once it settles (when this area
-// disappears and the item joins the list).
-@Composable
-private fun LiveReplyArea(
-    item: Item.Assistant,
-    onLink: ((String) -> Unit)? = null,
-    imageClient: BridgeClient? = null,
-    imageSessionId: String = "",
-    imageCacheDir: java.io.File? = null,
-    onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> },
-    onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> },
-    onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> },
-    onCopyMessage: (String) -> Unit = {},
-    onForkReply: (Item.Assistant) -> Unit = {},
-) {
-    var shown by remember(item.key) { mutableStateOf(item.text) }
-    val textNow by rememberUpdatedState(item.text)
-    val scrollState = rememberScrollState()
-    var liveFollow by rememberSaveable(item.key) { mutableStateOf(true) }
-    val liveFollowConnection = remember {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source == NestedScrollSource.UserInput && available.y > 0f) liveFollow = false
-                return Offset.Zero
-            }
-        }
-    }
-    LaunchedEffect(scrollState) {
-        snapshotFlow { scrollState.value >= scrollState.maxValue }.collect { if (it) liveFollow = true }
-    }
-    LaunchedEffect(item.key) {
-        while (true) {
-            withFrameNanos { }
-            if (shown != textNow) {
-                if (!textNow.startsWith(shown)) {
-                    shown = textNow
-                } else {
-                    val gap = textNow.length - shown.length
-                    shown = textNow.substring(0, (shown.length + (gap / 6).coerceIn(3, 240)).coerceAtMost(textNow.length))
-                }
-                // Delta pin: resolved against the content measured in this layout pass, so the
-                // row stays at the area's bottom instead of dipping below the fold.
-                if (liveFollow) scrollState.scrollBy(Int.MAX_VALUE.toFloat())
-            }
-        }
-    }
-    Column(
-        Modifier.fillMaxWidth().heightIn(max = 520.dp).padding(horizontal = 12.dp)
-            .nestedScroll(liveFollowConnection).verticalScroll(scrollState),
-    ) {
-        Row(Modifier.fillMaxWidth()) {
-            Dot(OffWhite, Modifier.padding(top = 8.dp))
-            Column {
-                SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = true) }
-                Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    val stamp = fmtTs(item.ts)
-                    if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
-                    IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
-                    }
-                    IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
-                    }
-                }
-            }
-        }
     }
 }
 
