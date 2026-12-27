@@ -1025,6 +1025,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         if (input.isBlank()) input = msg.text
                     }
                 }
+                // The status line scrolls with the chat (Kyle's spec): it is an ordinary list
+                // item, so scrolling up takes it off screen instead of pinning it above the composer.
+                if (showWorking) {
+                    item(key = "working") {
+                        WorkingLine(
+                            waiting = session?.state == "waiting",
+                            waitingOnCard = pendingAsk != null,
+                            live = liveActivity,
+                            fallback = activity,
+                            turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
+                            clockOffset = client.clockOffset,
+                            apiHarness = harness?.apiModels != null,
+                        )
+                    }
+                }
             }
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
             // row that pushes the message box around.
@@ -1039,23 +1054,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
             }
             }
-            // The status line lives OUTSIDE the scrolling list, in a fixed slot above the
-            // composer. As a LazyColumn item it sat half below the viewport whenever the pin
-            // lagged one frame behind the growing reply, so the line clipped and vanished
-            // frame by frame while generating.
-            if (showWorking) {
-                WorkingLine(
-                    waiting = session?.state == "waiting",
-                    waitingOnCard = pendingAsk != null,
-                    live = liveActivity,
-                    fallback = activity,
-                    turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
-                    clockOffset = client.clockOffset,
-                    apiHarness = harness?.apiModels != null,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                )
-            }
-
             if (!structured && (session?.state == "waiting" || (interactive && session?.busy == true))) {
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
