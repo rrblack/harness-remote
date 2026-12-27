@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.65';
+const VERSION = '1.5.66';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1282,7 +1282,11 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
-      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); return; // a restarted driver must not replay again
+      case 'history_loaded': {
+        s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); // a restarted driver must not replay again
+        if (s.catchUpResolve) { const r = s.catchUpResolve; s.catchUpResolve = null; s.catchUpWait = null; r(); }
+        return;
+      }
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
         if (!name) return;
@@ -2014,15 +2018,23 @@ function setBionicSessionInMap(sessionId, project, bionicId) {
 // on "idle" while the conversation went on in Bionic. Opening the chat on the phone (subscribe, also sent
 // again on every reconnect) restarts its driver, which catches up on what it missed and follows it live.
 function reviveBionic(s) {
-  if (s.harness !== 'bionic' || procs.get(s.id) || !sessions.has(s.id)) return;
-  if (s.bionicMode !== 'attach' && s.bionicMode !== 'create-in') return; // folder-mode chats start on the next message
+  if (s.harness !== 'bionic' || procs.get(s.id) || !sessions.has(s.id)) return false;
+  if (s.bionicMode !== 'attach' && s.bionicMode !== 'create-in') return false; // folder-mode chats start on the next message
   const b = resolveBionicSession(s);
   // No Bionic chat yet, or one the driver would not take (it continues only a mapped chat of this project and
   // creates a new one otherwise): just looking must never create a chat.
-  if (!b || (s.bionicMode === 'create-in' && b.project !== s.bionicProject)) return;
+  if (!b || (s.bionicMode === 'create-in' && b.project !== s.bionicProject)) return false;
   let h;
-  try { h = bionicHarness(); } catch { return; } // not configured or not available: the next message says why
-  startProcess(s, h, null);
+  try { h = bionicHarness(); } catch { return false; } // not configured or not available: the next message says why
+  // The subscribe reply is built from s.events, but the driver just spawned has not caught up yet: the last
+  // turn's text can be one flush behind the persisted list (think saved, reply not). Arm a wait the
+  // history_loaded handler resolves, so subscribe answers only once the catch-up has landed and the phone
+  // paints a complete bottom instead of a stale "Thought" with no reply after it.
+  let resolve;
+  s.catchUpWait = new Promise((r) => { resolve = r; });
+  s.catchUpResolve = resolve;
+  if (!startProcess(s, h, null)) { s.catchUpWait = null; s.catchUpResolve = null; return false; }
+  return true;
 }
 // ---------------------------------------------------------------- bionic run-state watcher
 
@@ -3250,7 +3262,12 @@ async function handle(c, raw) {
       case 'subscribe': {
         const s = need(msg.id);
         c.subs.add(s.id);
-        reviveBionic(s);
+        if (reviveBionic(s) && s.catchUpWait) {
+          // Wait for the revived driver's catch-up so the history below is complete. A driver that never
+          // reports (Bionic busy, chat gone) must not hang the open, so bound the wait: late catch-up
+          // events still broadcast and the phone rebuilds from them.
+          await Promise.race([s.catchUpWait, new Promise((r) => setTimeout(r, 4000))]);
+        }
         const after = Number(msg.after) || 0;
         return reply({ t: 'history', id: s.id, session: summary(s), events: s.events.filter((e) => e.seq > after), activity: s.activity || null });
       }

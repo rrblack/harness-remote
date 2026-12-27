@@ -617,7 +617,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var tailTried by remember(id) { mutableStateOf(false) }
     if (!tailTried && shown.isEmpty() && events.isNotEmpty()) {
         tailTried = true
-        val tail = if (events.size > TAIL_EVENTS) events.subList(events.size - TAIL_EVENTS, events.size) else events
+        // Back the window up to the start of the run it opens inside: a cut through a
+        // think/text/out/err run truncated that item's text and stamped a fake
+        // "Thought for 1s" duration from the partial run's first delta, then the full
+        // build swapped it in (Kyle's open-chat report). With the whole run present the
+        // tail build's bottom items are identical to the full build's; only older items
+        // above appear when the full build lands.
+        var tailStart = if (events.size > TAIL_EVENTS) events.size - TAIL_EVENTS else 0
+        val bufferKinds = setOf("text", "think", "out", "err")
+        while (tailStart > 0 && events[tailStart].kind in bufferKinds && events[tailStart - 1].kind == events[tailStart].kind) tailStart--
+        val tail = if (tailStart == 0) events else events.subList(tailStart, events.size)
         shown = buildItems(tail, interactive)
     }
     LaunchedEffect(events, interactive, id) {
