@@ -57,6 +57,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -1125,6 +1127,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         following = follow,
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
+                        // Tap-to-expand on a thinking/tool/ask/stderr block: the reversed list grows a
+                        // taller block UPWARD off the tapped heading. Scroll by the heading's own
+                        // displacement so it stays under the finger and the body opens downward
+                        // (1.6.137). dispatchRawDelta bypasses nested scroll, so `follow` is cleared
+                        // here; reaching the bottom again re-arms it through canScrollBackward.
+                        onBlockShift = { dy ->
+                            val consumed = listState.dispatchRawDelta(-dy)
+                            if (consumed != 0f) follow = false
+                        },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
@@ -1555,7 +1566,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, following: Boolean = true) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1654,15 +1665,15 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
         }
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following)
-        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, following = following)
-        is Item.Ask -> AskSummary(item, answerable, sentAnswer)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift)
+        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
+        is Item.Ask -> AskSummary(item, answerable, sentAnswer, onBlockShift = onBlockShift)
         is Item.Review -> ReviewLine(item)
         is Item.Output -> {
             // Terminal output streams in place (interactive harnesses): hold its text while
             // the user is scrolled up reading, same as the chat reply (1.6.136).
             val outText = holdWhileReading(item.key, following, item.text)
-            if (item.err) WarningBlock(item.copy(text = outText)) else SelectionContainer {
+            if (item.err) WarningBlock(item.copy(text = outText), onBlockShift = onBlockShift) else SelectionContainer {
                 Text(
                     outText,
                     Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(8.dp)).padding(10.dp),
@@ -1707,9 +1718,65 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
     return if (following) live else held.value
 }
 
+/** Keeps a tap-to-expand block's heading under the finger (1.6.137).
+ *
+ *  The chat list is reversed (1.6.134): the list's layout anchor is its bottom edge, so a block that
+ *  grows taller grows UPWARD: its bottom edge stays put, its top line (the heading that was tapped)
+ *  shoots up the screen and the body opens above the finger (Kyle: "it shoots to the top and opens",
+ *  for thinking blocks and tool/shell blocks alike). [arm] is called in the tap handler right before
+ *  the expanded state flips; the next placement of the block whose height differs reports how far
+ *  its top edge moved (dy = newTop - oldTop, negative when it grew), and the list scrolls by -dy
+ *  (dispatchRawDelta on a reversed list moves content DOWN for a positive delta) so the heading
+ *  lands back under the finger and the body opens downward from it. Collapse reverses the same way.
+ *  The 800 ms window (rememberBlockAnchor) covers a toggle that changes nothing, so a later live
+ *  growth of the block can never be mistaken for the toggle's own height change. */
+private class BlockAnchor {
+    private var top = 0f
+    private var height = 0
+    private var armTop = 0f
+    private var armHeight = 0
+    var onShift: (Float) -> Unit = {}
+    var armed by mutableStateOf(false)
+
+    fun arm() {
+        armTop = top
+        armHeight = height
+        armed = true
+    }
+
+    fun placed(y: Float, h: Int) {
+        top = y
+        val changed = h != height
+        height = h
+        if (armed && changed) {
+            armed = false
+            val dy = y - armTop
+            if (dy != 0f) onShift(dy)
+        }
+    }
+}
+
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true) {
+private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
+    val latest = rememberUpdatedState(onShift)
+    val anchor = remember { BlockAnchor() }
+    SideEffect { anchor.onShift = { dy -> latest.value(dy) } }
+    LaunchedEffect(anchor.armed) {
+        if (anchor.armed) {
+            delay(800)
+            anchor.armed = false
+        }
+    }
+    return anchor
+}
+
+private fun Modifier.blockAnchor(anchor: BlockAnchor): Modifier =
+    onGloballyPositioned { anchor.placed(it.positionInRoot().y, it.size.height) }
+
+@Composable
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val anchor = rememberBlockAnchor(onBlockShift)
     // The two-line preview stays after the thought finishes (Kyle, 1.6.118: same disappearance
     // complaint as the assistant text). Timing it out shrank the list mid-turn and made the
     // thinking text vanish as the answer came in; a permanent preview costs two fixed lines.
@@ -1735,7 +1802,7 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     // Opening a block pauses following (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
-    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
@@ -1758,9 +1825,12 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
                 Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (shown.isNotBlank()) {
-            // Fixed 2-line height (minLines) so streaming never changes this block's height.
+            // The START of the thought, in two fixed lines (minLines) so streaming never changes
+            // this block's height. It used to be the last two hard lines (takeLast(2)) of the raw
+            // text: a thought written as one long paragraph then showed its tail, cut mid-sentence
+            // ("the middle half of the thought", Kyle, 2026-12-28).
             Text(
-                shown.trimEnd().lines().takeLast(2).joinToString("\n"),
+                shown.trimStart(),
                 Modifier.padding(start = 18.dp),
                 color = Gray.copy(alpha = 0.8f), fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp,
                 minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -1784,8 +1854,9 @@ private data class ToolLive(
 )
 
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val anchor = rememberBlockAnchor(onBlockShift)
     // While running, this block grows from progress ticks (last 8 lines) and a streaming
     // summary without `items` changing. In the reversed chat list (1.6.134) that growth
     // extends upward from the bottom anchor by itself, so no pin is needed at all (the
@@ -1805,7 +1876,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { expanded = !expanded; onHeightChange() }) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
         Row {
             Dot(dot, Modifier.padding(top = 6.dp))
             Text(
@@ -1852,8 +1923,9 @@ private fun askDetail(item: Item.Ask) =
 // In the transcript a question is one line; the buttons live in the docked ApprovalPanel. Like ToolBlock and
 // ThinkingBlock, a tap opens the whole card (full heading, command and reason) and another tap folds it back.
 @Composable
-private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?) {
+private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?, onBlockShift: (Float) -> Unit = {}) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val anchor = rememberBlockAnchor(onBlockShift)
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     val answer = item.answer ?: sentAnswer
     val heading = askHeading(item)
@@ -1861,7 +1933,7 @@ private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?)
     val pending = answer == null && answerable
     val declined = answer != null && (answer.startsWith("No") || answer == "Cancelled" || answer.startsWith("Deny") || answer.startsWith("Block"))
     val summary = detail.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.endsWith(":") } ?: heading
-    Column(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 2.dp)) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable { anchor.arm(); expanded = !expanded }.padding(vertical = 2.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
             Text(
                 when { pending -> "●"; answer == null -> "–"; declined -> "✗"; else -> "✓" },
@@ -1983,16 +2055,18 @@ private fun ApprovalPanel(
 private const val WARNING_PREVIEW_LINES = 2
 
 @Composable
-private fun WarningBlock(item: Item.Output) {
+private fun WarningBlock(item: Item.Output, onBlockShift: (Float) -> Unit = {}) {
     val lines = item.text.lines()
     val long = lines.size > WARNING_PREVIEW_LINES
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val anchor = rememberBlockAnchor(onBlockShift)
     Row(
         Modifier
             .fillMaxWidth()
+            .blockAnchor(anchor)
             .height(IntrinsicSize.Min)
             .background(Surface.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-            .clickable(enabled = long) { expanded = !expanded },
+            .clickable(enabled = long) { anchor.arm(); expanded = !expanded },
     ) {
         Box(Modifier.width(3.dp).fillMaxHeight().background(Amber.copy(alpha = 0.6f), RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)))
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {

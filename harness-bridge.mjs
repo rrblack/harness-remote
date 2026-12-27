@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.67';
+const VERSION = '1.5.68';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -3124,8 +3124,8 @@ async function handle(c, raw) {
       case 'bionic-delete-chat': {
         const t = bionicTarget(msg, need);
         // Guard: without the force flag (the phone's Delete chat sets it), a chat that still has entries
-        // is kept in Bionic; an unknown count (driver/Bionic unreachable) keeps it too. Its bridge
-        // sessions close either way, so no driver keeps watching a chat the phone left.
+        // is kept in Bionic; an unknown count (driver/Bionic unreachable) keeps it too. Only a
+        // purged chat closes its bridge sessions (see below).
         const forced = msg.force === true;
         let purged = forced;
         if (!forced) {
@@ -3137,8 +3137,14 @@ async function handle(c, raw) {
           const r = await bionicOneShot(['--delete-session', t.project, t.sessionId]);
           if (!r.ok) throw new Error(r.error);
         }
-        // The chat is gone in Bionic, or kept while its bridge sessions close; remove every bridge session
-        // attached to it, otherwise its driver would watch a dead chat (or recreate an empty one on restart).
+        // A purged chat takes its bridge sessions with it (every driver attached to it would otherwise
+        // watch a dead chat, or recreate an empty one on restart). A KEPT chat keeps them: the phone's
+        // dispose-time cleanup asks with no force when it leaves a chat whose replay has not landed
+        // yet, and closing the sessions there gave every reopen a brand-new session id with no
+        // transcript and no phone disk seed: a black transcript for the length of a full replay
+        // (12 session ids on chat f8aade64, 2026-12-27 22:19-22:47 UTC). A kept session is found
+        // again by chat id (createBionicSession) and its history returns at once on subscribe.
+        if (!purged) return reply({ t: 'ok', removed: [], purged: false });
         const onChat = [...sessions.values()].filter((x) => {
           if (x.harness !== 'bionic') return false;
           const b = resolveBionicSession(x);
@@ -3146,7 +3152,7 @@ async function handle(c, raw) {
         });
         if (t.s && !onChat.includes(t.s)) onChat.push(t.s);
         for (const x of onChat) deleteSession(x);
-        return reply({ t: 'ok', removed: onChat.map((x) => x.id), purged });
+        return reply({ t: 'ok', removed: onChat.map((x) => x.id), purged: true });
       }
       // Queue controls under a queued message on the phone: take it back into the editor, or send
       // it now. The driver owns the queue while attached; without a driver process the persisted
@@ -3354,7 +3360,11 @@ async function handle(c, raw) {
               try { await bionicOneShot(['--delete-session', b.project, b.sessionId]); }
               catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
             } else {
-              console.log(`delete: kept Bionic chat ${b.sessionId} (has entries, no force) while closing bridge session ${s.id}`);
+              // The chat is still in Bionic with content, so its bridge session stays too: closing it
+              // would cost the next open its id (and with it this transcript and the phone's disk
+              // seed) and replay the whole chat again behind a black screen (2026-12-27).
+              console.log(`delete: kept Bionic chat ${b.sessionId} (has entries, no force); bridge session ${s.id} stays`);
+              return reply({ t: 'ok', kept: true });
             }
           }
         }

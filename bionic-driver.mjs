@@ -3353,7 +3353,7 @@ async function abortRun() {
 
 const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
 const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
-const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false, states: new Map(), overriding: new Map(), refail: new Map() };
+const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false, states: new Map(), overriding: new Map(), refail: new Map(), skip: new Map(), gaveUp: new Map() };
 const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
 
 async function guardAttach() {
@@ -3368,6 +3368,8 @@ async function guardAttach() {
     guard.projects.clear(); // a fresh renderer agent has no subscriptions
     guard.states.clear();
     guard.refail.clear();
+    guard.skip.clear();
+    guard.gaveUp.clear();
     guard.active.clear();
     await guardRefresh();
     clearInterval(guard.timer);
@@ -3488,7 +3490,7 @@ async function deliverOneQueued(scope, sid, entry) {
     if (rejected == null || rejected === 'done') return true;
     if (/interrupt/i.test(rejected)) {
       // The stop was still finishing when the message arrived: the driver's own retry window.
-      if (retried) return false;
+      if (retried) { glog(`override: ${sid} append refused twice (the run was still stopping): ${rejected.slice(0, 160)}`); return false; }
       await sleep(1500);
       return attempt(parts, true);
     }
@@ -3506,44 +3508,94 @@ async function deliverOneQueued(scope, sid, entry) {
 
 const textOfParts = (parts) => (Array.isArray(parts) ? parts : []).filter((x) => x && x.type === 'text' && String(x.text || '').trim()).map((x) => String(x.text)).join(' ').trim();
 
+// The queue of a Bionic chat is a union (NGSessionQueuedInputSnapshot): a typed user message
+// (userMessage, with message.parts) or another kind with no message at all (ngModuleSlashCommand,
+// unknown). Only a user message can be re-delivered through appendUserMessageAndRunUntilWaiting.
+const queuedParts = (e) => (e && e.message && Array.isArray(e.message.parts) && e.message.parts.length ? e.message.parts : null);
+const queuedText = (e) => textOfParts(e && e.message && e.message.parts);
+
 async function overrideQueuedMessage(project, sid) {
   if (guard.overriding.has(sid)) return; // one pass at a time; the loop re-reads the queue
   guard.overriding.set(sid, true);
   const scope = gscope(project);
   try {
     for (let pass = 0; pass < 6; pass++) {
-      const snap = await agent('rpc', 'getSessionQueuedInputSnapshots', { ...scope, sessionId: sid });
-      const entries = (snap && snap.inputs) || [];
-      if (!entries.length) return;
+      let snap;
+      try { snap = await agent('rpc', 'getSessionQueuedInputSnapshots', { ...scope, sessionId: sid }); }
+      catch (e) { glog(`override: ${sid} queue read failed: ${e.message}`); return; }
+      const entries = ((snap && snap.inputs) || []).filter((e) => e && e.queuedUserTurnId);
+      // Forgets per-chat skip/give-up marks of entries that are no longer queued (ran in Bionic, or removed).
+      const skip = guard.skip.get(sid);
+      if (skip) { const ids = new Set(entries.map((e) => e.queuedUserTurnId)); for (const id of [...skip]) if (!ids.has(id)) skip.delete(id); }
+      const gaveUp = guard.gaveUp.get(sid);
+      if (gaveUp) { const texts = new Set(entries.map(queuedText)); for (const t of [...gaveUp]) if (!texts.has(t)) gaveUp.delete(t); }
+      if (!entries.length) { guard.refail.delete(sid); return; }
+      // The first entry the guard can deliver itself. An entry with no message parts (a queued slash
+      // command, an unknown kind) cannot be appended: it used to be taken as entries[0], the run was
+      // stopped for it, the append returned false and nothing was ever delivered: every queuedUserTurns
+      // signal stopped the chat again (7b8711df, 2026-12-27 21:58-22:23 UTC: nine "re-queue gave up"
+      // passes with an empty text, and Kyle's message on the phone was cut off by the stop: "Stopped on
+      // the PC (Bionic: Session interrupted)"). Leave such entries in Bionic's own queue and never stop
+      // the run for them.
+      let pick = null;
+      const noted = new Set();
+      for (const e of entries) {
+        if (!queuedParts(e)) {
+          if (!noted.has(e.queuedUserTurnId)) {
+            noted.add(e.queuedUserTurnId);
+            if (!(skip && skip.has(e.queuedUserTurnId))) glog(`override: ${sid} queued input ${e.queuedUserTurnId} is ${e.type || 'of an unknown type'} (no message parts); left to Bionic`);
+          }
+          continue;
+        }
+        if (skip && skip.has(e.queuedUserTurnId)) continue;
+        const text = queuedText(e);
+        if (text && gaveUp && gaveUp.has(text)) continue;
+        pick = e;
+        break;
+      }
+      if (!pick) return;
+      const pickText = queuedText(pick);
       const busy = isBusyState(sid);
       if (busy || pass === 0) {
         if (!await stopRunAndSettle(scope, sid, busy ? 2 : 1)) glog(`override: ${sid} did not settle after two stops; delivering anyway`);
       }
-      const first = entries[0];
       // Remove the queue entry before appending: Bionic flushes a queued steering message at a turn boundary,
       // and a fast re-delivered turn can complete before a remove issued after the append lands (observed
       // 2026-12-25 in the e2e test: the message ran twice). If the append then fails, the text goes back to
       // the queue and the queuedUserTurns signal starts a fresh pass, so nothing is lost.
       let removed = true;
-      try { await agent('rpc', 'removeQueuedUserTurn', { ...scope, sessionId: sid, queuedUserTurnId: first.queuedUserTurnId }); }
+      try { await agent('rpc', 'removeQueuedUserTurn', { ...scope, sessionId: sid, queuedUserTurnId: pick.queuedUserTurnId }); }
       catch (e) { removed = false; glog(`override: ${sid} could not remove the queue entry first: ${e.message}`); }
-      if (!await deliverOneQueued(scope, sid, first)) {
-        const text = textOfParts(first.message && first.message.parts);
-        const fails = (guard.refail.get(sid) || 0) + 1;
-        guard.refail.set(sid, fails);
-        if (removed && text && fails <= 3) {
+      if (!await deliverOneQueued(scope, sid, pick)) {
+        const prev = guard.refail.get(sid);
+        const fails = (prev && prev.text === pickText ? prev.n : 0) + 1;
+        guard.refail.set(sid, { text: pickText, n: fails });
+        if (removed && pickText && fails < 3) {
           try {
-            await agent('rpc', 'enqueueUserTurn', { ...scope, sessionId: sid, draft: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] }, isSteering: true });
+            await agent('rpc', 'enqueueUserTurn', { ...scope, sessionId: sid, draft: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: pickText }] }] }, isSteering: true });
             glog(`override: ${sid} append failed after the remove; the text is back in the queue (pass ${fails})`);
-          } catch (e2) { glog(`override: ${sid} append failed and the re-queue failed too: ${e2.message}`); }
+          } catch (e2) {
+            if (!guard.gaveUp.has(sid)) guard.gaveUp.set(sid, new Set());
+            guard.gaveUp.get(sid).add(pickText);
+            glog(`override: ${sid} append failed and the re-queue failed too: ${e2.message}`);
+          }
         } else {
-          glog(removed ? `override: ${sid} append failed; re-queue gave up (pass ${fails}): "${text.slice(0, 80)}"` : `override: ${sid} could not deliver the queued message; Bionic's own queue keeps it`);
+          // Stop fighting Bionic over this one: leave it to Bionic's own queue/scheduler and stop
+          // re-stopping the run for it on every queuedUserTurns emission.
+          if (removed && pickText) {
+            if (!guard.gaveUp.has(sid)) guard.gaveUp.set(sid, new Set());
+            guard.gaveUp.get(sid).add(pickText);
+            glog(`override: ${sid} append failed ${fails} times for "${pickText.slice(0, 80)}"; leaving it to Bionic`);
+          } else {
+            if (!guard.skip.has(sid)) guard.skip.set(sid, new Set());
+            guard.skip.get(sid).add(pick.queuedUserTurnId);
+            glog(removed ? `override: ${sid} could not deliver the empty-text queued message ${pick.queuedUserTurnId}; leaving it to Bionic` : `override: ${sid} could not remove nor deliver ${pick.queuedUserTurnId}; Bionic's own queue keeps it`);
+          }
         }
         return;
       }
       guard.refail.delete(sid);
-      const what = textOfParts(first.message && first.message.parts);
-      glog(`override: ${sid} interrupted the run and delivered now: "${what.slice(0, 90)}"${entries.length > 1 ? ` (+${entries.length - 1} more queued)` : ''}`);
+      glog(`override: ${sid} interrupted the run and delivered now: "${pickText.slice(0, 90)}"${entries.length > 1 ? ` (+${entries.length - 1} more queued)` : ''}`);
       if (entries.length <= 1) return;
       // More messages were sent while this one lands: the next pass stops that run too (Kyle's rule: always now).
     }
@@ -3599,6 +3651,7 @@ function guardEvent(o) {
     guardQuestion(o.p, o.gsid, o.v).catch((e) => glog(`question in ${o.gsid}: ${e.message}`));
   } else if (o.k === 'gQueue') {
     // A message was queued for a chat that is running: Kyle sent it, so it goes in now.
+    if (o.v != null) glog(`queue ${o.gsid}: ${JSON.stringify(o.v).slice(0, 300)}`);
     overrideQueuedMessage(o.p, o.gsid).catch((e) => glog(`instant override in ${o.gsid}: ${e.message}`));
   }
 }
