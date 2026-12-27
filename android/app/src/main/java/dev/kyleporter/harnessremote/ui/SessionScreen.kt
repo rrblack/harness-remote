@@ -1505,9 +1505,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                             continue
                         }
                         val gap = textNow.length - shown.length
-                        // At most ~1.5 lines per frame: the pin can lag one frame behind the
-                        // growth, and a bigger step is what pushed the action row below the fold.
-                        val step = (gap / 12).coerceIn(1, 72)
+                        val step = (gap / 6).coerceIn(3, 240)
                         shown = textNow.substring(0, (shown.length + step).coerceAtMost(textNow.length))
                         // No pin here: LaunchedEffect(shown) pins after composition, so the
                         // request lands against the freshly measured height, not the stale one.
@@ -1531,12 +1529,6 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                         Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
                     }
                 }
-                // Bottom slack inside the item: the pin scrolls the item's END to the viewport
-                // bottom, so without this the action row sat flush on the bottom edge and any
-                // one-frame pin lag clipped it half-height and made the last text line look like
-                // it cut into the row. With ~3 lines of slack, a lagging pin still leaves the
-                // whole row (and the last text line) on screen.
-                Spacer(Modifier.height(64.dp))
             }
             }
         }
