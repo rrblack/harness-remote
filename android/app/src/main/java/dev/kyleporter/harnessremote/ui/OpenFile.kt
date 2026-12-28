@@ -1,16 +1,20 @@
 package dev.kyleporter.harnessremote.ui
 
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import dev.kyleporter.harnessremote.net.humanSize
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** MainActivity extras: a saved text file to show in the in-app viewer (set by the download notification). */
 const val EXTRA_OPEN_FILE_URI = "open_file_uri"
 const val EXTRA_OPEN_FILE_NAME = "open_file_name"
+/** The computer-side path the saved file came from, so a dead URI can drop its stale Done state. */
+const val EXTRA_OPEN_FILE_PATH = "open_file_path"
 
 /** A file already saved on the phone (a content Uri from the Downloads save), for the local text viewer. */
 data class LocalFile(val uri: Uri, val name: String)
@@ -34,25 +38,43 @@ fun savedUriStillExists(context: Context, uri: Uri): Boolean = try {
 }
 
 fun openSavedFile(context: Context, uri: Uri, name: String, mime: String = mimeForName(name), onText: (LocalFile) -> Unit): Boolean {
+    // Probe first: firing an intent at a deleted Downloads entry throws SecurityException from startActivity
+    // (and a raw PendingIntent has no caller to catch it), so every entry point goes through here.
+    if (!savedUriStillExists(context, uri)) return false
     val ext = fileExtension(name)
-    return try {
-        when {
-            ext == "apk" -> context.startActivity(installApkIntent(uri))
-            ext in VIEWABLE_TEXT_EXTS -> onText(LocalFile(uri, name))
-            else -> context.startActivity(
-                Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }
-        true
-    } catch (e: ActivityNotFoundException) {
-        false
-    } catch (e: SecurityException) {
-        // The saved file was deleted (or its grant expired): the caller re-downloads instead of crashing.
-        false
-    } catch (e: java.io.FileNotFoundException) {
-        false
+    if (ext in VIEWABLE_TEXT_EXTS) {
+        onText(LocalFile(uri, name)) // read back through the ContentResolver, which the owner can always do
+        return true
     }
+    // Handing a MediaStore Downloads URI to another app is not guaranteed: the app's own read probe can pass
+    // (it owns the row) while the grant check for the other app throws SecurityException. Try the saved URI
+    // first, then fall back to a cache copy handed out as a FileProvider URI, which we can always grant.
+    return openExternal(context, uri, name) ||
+        cachedFileProviderUri(context, uri, name)?.let { openExternal(context, it, name) } == true
+}
+
+private fun openExternal(context: Context, uri: Uri, name: String): Boolean = try {
+    if (fileExtension(name) == "apk") context.startActivity(installApkIntent(uri))
+    else context.startActivity(
+        Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeForName(name))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+    )
+    true
+} catch (e: Exception) {
+    // No app for the type, a dead grant, a missing file: the caller reports it instead of crashing.
+    false
+}
+
+/** Copies a saved file into the app cache and returns a FileProvider URI for it, or null if it cannot be read. */
+private fun cachedFileProviderUri(context: Context, uri: Uri, name: String): Uri? = try {
+    val safe = name.replace(Regex("[\\\\/:*?\"<>|\u0000-\u001f]"), "_").trim().ifEmpty { "file" }
+    val dir = File(context.cacheDir, "open").apply { mkdirs() }
+    val dest = File(dir, "${safe.hashCode()}-$safe")
+    val input = context.contentResolver.openInputStream(uri) ?: return null
+    input.use { FileOutputStream(dest).use { out -> it.copyTo(out, 256 * 1024) } }
+    FileProvider.getUriForFile(context, "${context.packageName}.files", dest)
+} catch (e: Exception) {
+    null
 }
 
 /** A saved text file read back through the ContentResolver, as UTF-8; past [maxBytes] it is cut off with a note. */

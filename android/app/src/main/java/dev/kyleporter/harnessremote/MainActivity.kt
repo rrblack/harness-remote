@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -29,10 +30,15 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kyleporter.harnessremote.net.DownloadManager
 import dev.kyleporter.harnessremote.service.EXTRA_SESSION
 import dev.kyleporter.harnessremote.ui.BionicScreen
 import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_NAME
+import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_PATH
 import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_URI
+import dev.kyleporter.harnessremote.ui.noAppMessage
+import dev.kyleporter.harnessremote.ui.openSavedFile
+import dev.kyleporter.harnessremote.ui.savedUriStillExists
 import dev.kyleporter.harnessremote.ui.HarnessTheme
 import dev.kyleporter.harnessremote.ui.LocalFile
 import dev.kyleporter.harnessremote.ui.LocalFileViewerDialog
@@ -51,6 +57,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val hub = hub
+        // A fresh process has no downloads in flight; clear download notifications from a previous version
+        // before their raw-intent PendingIntents can be tapped (see DownloadManager).
+        DownloadManager.cancelStaleDownloadNotifications(this)
         if (savedInstanceState == null && hub.route.value == Route.Servers) hub.resume()
         savedInstanceState?.getString(EXTRA_OPEN_FILE_URI)?.let { u ->
             openFile = LocalFile(Uri.parse(u), savedInstanceState.getString(EXTRA_OPEN_FILE_NAME).orEmpty())
@@ -75,7 +84,17 @@ class MainActivity : ComponentActivity() {
                 var crashReport by remember { mutableStateOf<String?>(null) }
                 LaunchedEffect(Unit) {
                     val f = java.io.File(filesDir, "last-crash.txt")
-                    if (f.isFile) crashReport = runCatching { f.readText() }.getOrNull()
+                    if (f.isFile) {
+                        val trace = runCatching { f.readText() }.getOrNull()
+                        // A report written by an older build is not this build's problem: drop it instead of
+                        // showing the same stale trace after every upgrade.
+                        val current = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
+                        if (trace != null && current != null && !trace.startsWith("HarnessRemote $current")) {
+                            runCatching { f.delete() }
+                        } else {
+                            crashReport = trace
+                        }
+                    }
                 }
                 when {
                     c == null || route == Route.Servers -> ServersScreen(hub)
@@ -123,7 +142,17 @@ class MainActivity : ComponentActivity() {
         val fromHistory = intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         val file = intent?.getStringExtra(EXTRA_OPEN_FILE_URI)?.let { Uri.parse(it) }
             ?.takeIf { it.scheme == "content" && (it.authority == "media" || it.authority == "$packageName.files") }
-        if (openFiles && !fromHistory && file != null) openFile = LocalFile(file, intent.getStringExtra(EXTRA_OPEN_FILE_NAME) ?: "file")
+        if (openFiles && !fromHistory && file != null) {
+            // Probe first: a saved file deleted from Downloads leaves a dead grant behind, and opening it
+            // raw crashes. Drop the stale Done state (so the next row tap re-downloads) instead of opening.
+            val name = intent.getStringExtra(EXTRA_OPEN_FILE_NAME) ?: "file"
+            if (!savedUriStillExists(this, file)) {
+                intent.getStringExtra(EXTRA_OPEN_FILE_PATH)?.takeIf { it.isNotBlank() }?.let { DownloadManager.forget(this, it) }
+                Toast.makeText(this, "$name was deleted from Downloads", Toast.LENGTH_LONG).show()
+            } else if (!openSavedFile(this, file, name) { openFile = it }) {
+                Toast.makeText(this, noAppMessage(name), Toast.LENGTH_LONG).show()
+            }
+        }
         val id = intent?.getStringExtra(EXTRA_SESSION) ?: return
         if (hub.client.value != null) hub.route.value = Route.Session(id)
     }

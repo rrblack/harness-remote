@@ -17,10 +17,9 @@ import dev.kyleporter.harnessremote.service.CHANNEL_DOWNLOADS
 import dev.kyleporter.harnessremote.service.DownloadActionReceiver
 import dev.kyleporter.harnessremote.service.ensureChannels
 import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_NAME
+import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_PATH
 import dev.kyleporter.harnessremote.ui.EXTRA_OPEN_FILE_URI
-import dev.kyleporter.harnessremote.ui.VIEWABLE_TEXT_EXTS
 import dev.kyleporter.harnessremote.ui.fileExtension
-import dev.kyleporter.harnessremote.ui.installApkIntent
 import dev.kyleporter.harnessremote.ui.mimeForName
 import dev.kyleporter.harnessremote.ui.saveToDownloads
 import kotlinx.coroutines.CancellationException
@@ -311,7 +310,7 @@ object DownloadManager {
                 cancelNotification(app, id)
                 return
             }
-            notifyRun(app, id, path, run, DownloadPhase.Done, doneNotification(app, id, name, uri, isApk))
+            notifyRun(app, id, path, run, DownloadPhase.Done, doneNotification(app, id, name, path, uri, isApk))
         } catch (e: Exception) {
             // call.cancel() surfaces here as an IOException ("Canceled", "Socket closed"); the phase says why.
             val cur = mine(path, run)
@@ -490,33 +489,24 @@ object DownloadManager {
             .build()
 
     /**
-     * Opening a saved file from the notification: an APK goes to the installer; a text file (md, txt, json, csv)
-     * opens in the app's own viewer (MainActivity reads [EXTRA_OPEN_FILE_URI]); anything else goes to the app the
-     * user picks.
+     * Opening a saved file from the notification always goes through MainActivity, which probes the saved URI
+     * first: a file deleted from Downloads must drop its stale Done state instead of firing a raw intent at a
+     * dead grant (that crashed the app). MainActivity then routes it — an APK to the installer, a text file
+     * (md, txt, json, csv) to the in-app viewer, anything else to the app the user picks.
      */
-    private fun openIntent(app: Context, id: Int, name: String, uri: Uri, isApk: Boolean): PendingIntent {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        return when {
-            isApk -> PendingIntent.getActivity(app, id xor 0x1A57, installApkIntent(uri), flags)
-            fileExtension(name) in VIEWABLE_TEXT_EXTS -> PendingIntent.getActivity(
-                app, id xor 0x0BE4,
-                Intent(app, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .putExtra(EXTRA_OPEN_FILE_URI, uri.toString())
-                    .putExtra(EXTRA_OPEN_FILE_NAME, name),
-                flags,
-            )
-            else -> {
-                val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mimeForName(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                PendingIntent.getActivity(
-                    app, id xor 0x0BE4, Intent.createChooser(view, "Open $name").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), flags,
-                )
-            }
-        }
-    }
+    private fun openIntent(app: Context, id: Int, name: String, path: String, uri: Uri): PendingIntent =
+        PendingIntent.getActivity(
+            app, id xor 0x0BE4,
+            Intent(app, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_OPEN_FILE_URI, uri.toString())
+                .putExtra(EXTRA_OPEN_FILE_NAME, name)
+                .putExtra(EXTRA_OPEN_FILE_PATH, path),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
 
-    private fun doneNotification(app: Context, id: Int, name: String, uri: Uri, isApk: Boolean): android.app.Notification {
-        val open = openIntent(app, id, name, uri, isApk)
+    private fun doneNotification(app: Context, id: Int, name: String, path: String, uri: Uri, isApk: Boolean): android.app.Notification {
+        val open = openIntent(app, id, name, path, uri)
         return base(app, id, "Saved to Downloads: $name")
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
@@ -543,5 +533,15 @@ object DownloadManager {
 
     private fun cancelNotification(app: Context, id: Int) {
         runCatching { NotificationManagerCompat.from(app).cancel(NOTIFY_TAG, id) }
+    }
+
+    /** Drops every download notification left over from a previous process: an upgrade does not clear posted
+     *  notifications, and one posted by an older version still carries a raw intent at a saved URI that can
+     *  crash when tapped. Downloads run in this object's scope, so a fresh process has none in flight. */
+    fun cancelStaleDownloadNotifications(app: Context) {
+        runCatching {
+            val nm = app.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+            nm.activeNotifications?.filter { it.tag == NOTIFY_TAG }?.forEach { nm.cancel(it.tag, it.id) }
+        }
     }
 }

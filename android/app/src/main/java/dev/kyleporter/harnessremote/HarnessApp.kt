@@ -63,7 +63,9 @@ class HarnessApp : Application() {
             runCatching {
                 val sw = java.io.StringWriter()
                 err.printStackTrace(java.io.PrintWriter(sw))
-                java.io.File(filesDir, "last-crash.txt").writeText("Thread ${thread.name}\n$sw")
+                val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+                val when_ = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+                java.io.File(filesDir, "last-crash.txt").writeText("HarnessRemote $version · $when_\nThread ${thread.name}\n$sw")
             }
             android.util.Log.e("HarnessRemote", "Uncaught exception", err)
             previous?.uncaughtException(thread, err)
