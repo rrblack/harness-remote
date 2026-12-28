@@ -1724,8 +1724,12 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                         else textNow.substring(0, (shown.length + gap / 6).coerceIn(shown.length + 3, shown.length + 40).coerceAtMost(textNow.length))
                 }
             }
+            // A message of only image embeds (lifted view_images chips) has no leading dot:
+            // the eye rows are self-evident, and the dot read as a stray bullet. A same-width
+            // spacer keeps the chips aligned with ordinary message text.
+            val onlyEmbeds = shown.lines().filter { it.isNotBlank() }.let { it.isNotEmpty() && it.all { l -> l.trimStart().startsWith("![") } }
             Row(Modifier.fillMaxWidth()) {
-                Dot(OffWhite, Modifier.padding(top = 8.dp))
+                if (onlyEmbeds) Box(Modifier.width(18.dp)) else Dot(OffWhite, Modifier.padding(top = 8.dp))
                 Column {
                     SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive || shown != textNow) }
                     Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
