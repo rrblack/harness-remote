@@ -1991,7 +1991,9 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
         ) {
             Dot(dot, Modifier.padding(top = 2.dp))
             // No weight: the chevron sits right next to the label, not on the far right.
-            Text(toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            // Yellow (Amber) dot = still running: present tense ("Running Shell Command"),
+            // past tense only once the result lands.
+            Text(if (running) "Running ${toolRunningLabel(item.name)}" else toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, if (level == 0) "Expand" else "Collapse", tint = Gray, modifier = Modifier.size(18.dp).rotate(turn).padding(start = 2.dp))
         }
         // While running, the progress body shows regardless of level (it is live, not history);
