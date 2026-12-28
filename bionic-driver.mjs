@@ -3058,17 +3058,32 @@ const DECISION_LOG = path.join(HOME_DIR, '.harness-remote', 'bionic-guard.log');
 // the log line, which clips commands at 300 chars and would save a truncated approvals entry.
 const DENIALS_FILE = path.join(HOME_DIR, '.harness-remote', 'denials.json');
 const DRIVER_SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
-function logDecision(who, d, command, requestId = '', note = '') {
+function logDecision(who, d, command, requestId = '', note = '', ctx = null) {
   const short = command.length > 300 ? `${command.slice(0, 300)}...` : command;
-  const tag = `${requestId ? ` req=${requestId}` : ''}${note ? ` note=${JSON.stringify(note)}` : ''}`;
+  const tag = `${requestId ? ` req=${requestId}` : ''}${ctx && ctx.sessionId ? ` sid=${ctx.sessionId}` : ''}${note ? ` note=${JSON.stringify(note)}` : ''}`;
   try { fs.appendFileSync(DECISION_LOG, `${new Date().toISOString()} [${who}] ${d.action.toUpperCase()}${tag} (${d.reason}): ${short}\n`); } catch {}
   if (d.action === 'deny' && requestId) {
     try {
       const cur = JSON.parse(fs.readFileSync(DENIALS_FILE, 'utf8')) || {};
-      cur[requestId] = { at: new Date().toISOString(), command };
+      cur[requestId] = { at: new Date().toISOString(), command, sessionId: (ctx && ctx.sessionId) || '', project: (ctx && ctx.project) || '', reason: d.reason || '', source: who };
       fs.writeFileSync(DENIALS_FILE, JSON.stringify(cur), { mode: 0o600 });
+      if (ctx && ctx.sessionId) enrichDenialModel(requestId, ctx); // fire-and-forget: model is patched in when the lookup lands
     } catch {}
   }
+}
+// Best-effort model tag for a denial record: sessionsList exposes the chat's model, but the lookup is
+// async and the deny path must not wait on it, so the record is written first and enriched here.
+async function enrichDenialModel(requestId, ctx) {
+  if (!ctx || !ctx.sessionId || !ctx.sc) return;
+  try {
+    const list = await agent('sessionsList', ctx.sc, 10000);
+    const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === ctx.sessionId);
+    if (!s || !s.model) return;
+    const model = typeof s.model === 'string' ? s.model : (s.model.model || s.model.indexedModelIdentifier || '');
+    if (!model) return;
+    const cur = JSON.parse(fs.readFileSync(DENIALS_FILE, 'utf8')) || {};
+    if (cur[requestId] && !cur[requestId].model) { cur[requestId].model = model; fs.writeFileSync(DENIALS_FILE, JSON.stringify(cur), { mode: 0o600 }); }
+  } catch {}
 }
 // The guard's short note for one question, from the end of the log ('' if not there yet).
 function guardNoteFor(requestId) {
@@ -3147,14 +3162,14 @@ function shellQuestion(st, choices, title, message, local = false, noted = false
       return ask === a ? shellQuestion(st, choices, title, message, true, true) : null;
     }) };
   }
-  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId); return { auto: YES }; }
-  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence)); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd, ask.requestId)) }; }
+  if (quick.action === 'allow') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, '', { sessionId: bionic.sessionId, project, sc: scope() }); return { auto: YES }; }
+  if (quick.action === 'deny') { logDecision(`driver ${process.pid}`, quick, command, ask.requestId, decisionNote(quick, essence), { sessionId: bionic.sessionId, project, sc: scope() }); out({ type: 'note', text: decisionNote(quick, essence) }); return { auto: denyAnswer(st, denyText(quick, command, ask.cwd, ask.requestId)) }; }
   if (!noted) out({ type: 'note', text: `Reviewing: ${essence}` });
   const sid = bionic.sessionId, sc = scope(), cwd = ask.cwd, req = ask.requestId;
   return { pending: (async () => {
     const d = await decideCommand(command, { bionicSaysDestructive, cwd, request: await lastUserRequest(sc, sid) });
     const note = d.action === 'fallback' ? '' : decisionNote(d, essence);
-    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command, req, note);
+    logDecision(`driver ${process.pid}`, d.action === 'fallback' ? { ...d, action: 'prompt' } : d, command, req, note, { sessionId: bionic.sessionId, project, sc: scope() });
     if (note) out({ type: 'note', text: note });
     if (d.action === 'allow') return { auto: YES };
     if (d.action === 'deny') return { auto: denyAnswer(st, denyText(d, command, cwd, req)) };
@@ -3679,7 +3694,7 @@ async function guardQuestion(project, sid, v) {
     d = await decideCommand(command, { ...opts, request: await lastUserRequest(gscope(project), sid) });
   }
   if (d.action === 'fallback') d = { ...d, action: 'deny', reason: `${d.reason}; fallback: denied because nobody could review it` };
-  logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)));
+  logDecision('guard', d, command, v.requestId, d.action === 'allow' && quick.action === 'allow' ? '' : decisionNote(d, commandEssence(command, opts.cwd)), { sessionId: sid, project, sc: gscope(project) });
   const answer = d.action === 'allow' ? YES : denyAnswer(steps[0], denyText(d, command, opts.cwd, v.requestId));
   const at = Date.now();
   gPendingSubmit.set(sid, at);
