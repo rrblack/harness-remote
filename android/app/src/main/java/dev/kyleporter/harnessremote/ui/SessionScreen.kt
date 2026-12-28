@@ -136,6 +136,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -1204,8 +1206,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         // displacement so it stays under the finger and the body opens downward
                         // (1.6.137). dispatchRawDelta bypasses nested scroll, so `follow` is cleared
                         // here; reaching the bottom again re-arms it through canScrollBackward.
-                        onBlockShift = { dy ->
-                            val consumed = listState.dispatchRawDelta(-dy)
+                        onBlockShift = { delta ->
+                            // BlockAnchor dispatches the height growth itself (positive =
+                            // content down), drained after layout (1.6.149).
+                            val consumed = listState.dispatchRawDelta(delta)
                             if (consumed != 0f) follow = false
                         },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
@@ -1798,38 +1802,49 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
     return if (following) live else held.value
 }
 
-/** Keeps a tap-to-expand block's heading under the finger (1.6.137).
+/** Keeps a tap-to-expand block's heading under the finger (1.6.137, height-delta 1.6.149).
  *
  *  The chat list is reversed (1.6.134): the list's layout anchor is its bottom edge, so a block that
  *  grows taller grows UPWARD: its bottom edge stays put, its top line (the heading that was tapped)
  *  shoots up the screen and the body opens above the finger (Kyle: "it shoots to the top and opens",
  *  for thinking blocks and tool/shell blocks alike). [arm] is called in the tap handler right before
- *  the expanded state flips; the next placement of the block whose height differs reports how far
- *  its top edge moved (dy = newTop - oldTop, negative when it grew), and the list scrolls by -dy
- *  (dispatchRawDelta on a reversed list moves content DOWN for a positive delta) so the heading
- *  lands back under the finger and the body opens downward from it. Collapse reverses the same way.
- *  The 800 ms window (rememberBlockAnchor) covers a toggle that changes nothing, so a later live
- *  growth of the block can never be mistaken for the toggle's own height change. */
+ *  the expanded state flips; while armed, every placement reports the height change (dh) and the
+ *  list scrolls by +dh (dispatchRawDelta on a reversed list moves content DOWN for a positive
+ *  delta), so the heading lands back under the finger and the body opens downward from it.
+ *  Collapse reverses the same way.
+ *
+ *  Height, not top position: in a reversed list the bottom edge is fixed, so a height change of dh
+ *  moves the top by exactly -dh. Tracking positionInRoot().y ping-ponged (1.6.141): the
+ *  compensation scroll itself re-fired placed() with a reverse dy, scrolling the block back.
+ *  Shifts are also accumulated and drained in a LaunchedEffect AFTER layout, never from inside
+ *  onGloballyPositioned, so the scroll cannot re-enter Compose's layout/draw (suspected IME
+ *  crash, 1.6.148). The 800 ms window (rememberBlockAnchor) covers a toggle that changes
+ *  nothing, so a later live growth of the block can never be mistaken for the toggle's own
+ *  height change. */
 private class BlockAnchor {
-    private var top = 0f
     private var height = 0
     var onShift: (Float) -> Unit = {}
     var armed by mutableStateOf(false)
+    var pending by mutableFloatStateOf(0f)
+    var drainSeq by mutableIntStateOf(0)
 
     fun arm() {
         armed = true
     }
 
-    fun placed(y: Float, h: Int) {
-        // Incremental: while armed (an expand/collapse just toggled), every placement
-        // whose height changed reports the top's movement since the PREVIOUS placement,
-        // so an animated expansion is tracked frame by frame instead of one jump that
-        // the list then snaps back. The 800 ms window disarms it in rememberBlockAnchor.
-        val changed = h != height
-        val dy = y - top
-        top = y
+    fun placed(h: Int) {
+        val dh = h - height
         height = h
-        if (armed && changed && dy != 0f) onShift(dy)
+        if (armed && dh != 0) {
+            pending += dh.toFloat()
+            drainSeq++
+        }
+    }
+
+    fun takePending(): Float {
+        val p = pending
+        pending = 0f
+        return p
     }
 }
 
@@ -1837,18 +1852,26 @@ private class BlockAnchor {
 private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
     val latest = rememberUpdatedState(onShift)
     val anchor = remember { BlockAnchor() }
-    SideEffect { anchor.onShift = { dy -> latest.value(dy) } }
+    SideEffect { anchor.onShift = { delta -> latest.value(delta) } }
     LaunchedEffect(anchor.armed) {
         if (anchor.armed) {
             delay(800)
             anchor.armed = false
         }
     }
+    // Drain after layout (not from onGloballyPositioned): dispatching a raw scroll during
+    // the layout phase re-entered Compose's draw and crashed in the IME handler (1.6.148).
+    LaunchedEffect(anchor.drainSeq) {
+        if (anchor.drainSeq > 0) {
+            val d = anchor.takePending()
+            if (d != 0f) latest.value(d)
+        }
+    }
     return anchor
 }
 
 private fun Modifier.blockAnchor(anchor: BlockAnchor): Modifier =
-    onGloballyPositioned { anchor.placed(it.positionInRoot().y, it.size.height) }
+    onGloballyPositioned { anchor.placed(it.size.height) }
 
 @Composable
 private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
