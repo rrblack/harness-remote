@@ -136,6 +136,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -1201,14 +1202,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onHeightChange = { suppressPin.value = System.currentTimeMillis() + 700 },
                         onThinkingExpand = { open -> if (open) { follow = false; suppressPin.value = System.currentTimeMillis() + 800 } },
                         // Tap-to-expand on a thinking/tool/ask/stderr block: the reversed list grows a
-                        // taller block UPWARD off the tapped heading. Scroll by the height change
-                        // so the heading stays under the finger and the body opens downward
+                        // taller block UPWARD off the tapped heading. Scroll by the heading's own
+                        // displacement so it stays under the finger and the body opens downward
                         // (1.6.137). dispatchRawDelta bypasses nested scroll, so `follow` is cleared
                         // here; reaching the bottom again re-arms it through canScrollBackward.
                         onBlockShift = { delta ->
                             // BlockAnchor dispatches the height growth itself (positive =
-                            // content down), synchronously from onGloballyPositioned so the
-                            // compensation lands in the same frame as the height change (1.6.153).
+                            // content down), drained after layout (1.6.149).
                             val consumed = listState.dispatchRawDelta(delta)
                             if (consumed != 0f) follow = false
                         },
@@ -1816,26 +1816,17 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
  *  Height, not top position: in a reversed list the bottom edge is fixed, so a height change of dh
  *  moves the top by exactly -dh. Tracking positionInRoot().y ping-ponged (1.6.141): the
  *  compensation scroll itself re-fired placed() with a reverse dy, scrolling the block back.
- *  The 800 ms window (rememberBlockAnchor) covers a toggle that changes nothing, so a later live
- *  growth of the block can never be mistaken for the toggle's own height change.
- *
- *  SAME-FRAME compensation (1.6.153): [drain] runs synchronously inside onGloballyPositioned.
- *  That callback fires at the end of the layout pass that APPLIED the new height, just before
- *  draw; the raw scroll it dispatches (onScroll fast path, or forceRemeasure for a longer
- *  scroll) re-lays out the list with the compensating offset right there, so the frame that
- *  first shows the expanded/collapsed block is already compensated. 1.6.149 had moved the
- *  dispatch into a LaunchedEffect keyed on a state counter: the state write in the positioned
- *  callback only re-ran composition on the NEXT frame, so one 60 fps frame (2 native frames,
- *  measured 326 px on the Ask block) showed the uncompensated shift — Kyle's "opening/closing
- *  jitters the text". [drainSeq] still covers everything [drain] could not finish in place
- *  (a re-entrant placement, or a runaway loop capped at MAX_PASSES). */
+ *  Shifts are also accumulated and drained in a LaunchedEffect AFTER layout, never from inside
+ *  onGloballyPositioned, so the scroll cannot re-enter Compose's layout/draw (suspected IME
+ *  crash, 1.6.148). The 800 ms window (rememberBlockAnchor) covers a toggle that changes
+ *  nothing, so a later live growth of the block can never be mistaken for the toggle's own
+ *  height change. */
 private class BlockAnchor {
     private var height = 0
     var onShift: (Float) -> Unit = {}
     var armed by mutableStateOf(false)
-    private var pending = 0f
+    var pending by mutableFloatStateOf(0f)
     var drainSeq by mutableIntStateOf(0)
-    private var draining = false
 
     fun arm() {
         armed = true
@@ -1846,33 +1837,14 @@ private class BlockAnchor {
         height = h
         if (armed && dh != 0) {
             pending += dh.toFloat()
-            drain()
+            drainSeq++
         }
     }
 
-    /** Applies the accumulated shift now. Each dispatch re-measures the list, which re-places
-     *  this block with dh == 0 (height is already recorded) and ends the loop on the next
-     *  iteration. A placement that arrives while draining (from the nested re-measure) only
-     *  adds to [pending]; this loop picks it up. */
-    fun drain() {
-        if (draining || pending == 0f) return
-        draining = true
-        try {
-            var passes = 0
-            while (pending != 0f && passes++ < MAX_PASSES) {
-                val d = pending
-                pending = 0f
-                onShift(d)
-            }
-        } finally {
-            draining = false
-        }
-        // Left over (only possible if the loop hit its cap): let the next frame drain it.
-        if (pending != 0f) drainSeq++
-    }
-
-    private companion object {
-        const val MAX_PASSES = 8
+    fun takePending(): Float {
+        val p = pending
+        pending = 0f
+        return p
     }
 }
 
@@ -1887,9 +1859,13 @@ private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
             anchor.armed = false
         }
     }
-    // Fallback only: placed() already applied the shift synchronously; this drains any remainder.
+    // Drain after layout (not from onGloballyPositioned): dispatching a raw scroll during
+    // the layout phase re-entered Compose's draw and crashed in the IME handler (1.6.148).
     LaunchedEffect(anchor.drainSeq) {
-        if (anchor.drainSeq > 0) anchor.drain()
+        if (anchor.drainSeq > 0) {
+            val d = anchor.takePending()
+            if (d != 0f) latest.value(d)
+        }
     }
     return anchor
 }
@@ -1945,11 +1921,8 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
             )
         }
         if (expanded) {
-            // Same start padding and the same trimmed text as the collapsed preview, so the first
-            // line of the thought sits at the same y when the block opens (the 2 dp top padding
-            // and the raw untrimmed text here shifted it down on expand — Kyle, 2026-12-28).
             SelectionContainer {
-                Text(shown.trimStart(), Modifier.padding(start = 18.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
+                Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (shown.isNotBlank()) {
             // The START of the thought, in two fixed lines (minLines) so streaming never changes
