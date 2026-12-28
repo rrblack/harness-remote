@@ -64,6 +64,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -132,11 +133,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import android.view.ViewTreeObserver
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -144,6 +145,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -1208,7 +1210,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         // here; reaching the bottom again re-arms it through canScrollBackward.
                         onBlockShift = { delta ->
                             // BlockAnchor dispatches the height growth itself (positive =
-                            // content down), drained after layout (1.6.149).
+                            // content down), drained in the pre-draw listener and flushed
+                            // with sendApplyNotifications so the re-placement lands before
+                            // this frame is drawn (1.6.159).
                             val consumed = listState.dispatchRawDelta(delta)
                             if (consumed != 0f) follow = false
                         },
@@ -1816,35 +1820,60 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
  *  Height, not top position: in a reversed list the bottom edge is fixed, so a height change of dh
  *  moves the top by exactly -dh. Tracking positionInRoot().y ping-ponged (1.6.141): the
  *  compensation scroll itself re-fired placed() with a reverse dy, scrolling the block back.
- *  Shifts are also accumulated and drained in a LaunchedEffect AFTER layout, never from inside
- *  onGloballyPositioned, so the scroll cannot re-enter Compose's layout/draw (suspected IME
- *  crash, 1.6.148). The 800 ms window (rememberBlockAnchor) covers a toggle that changes
- *  nothing, so a later live growth of the block can never be mistaken for the toggle's own
- *  height change. */
+ *  Shifts are accumulated in onGloballyPositioned and drained from a pre-draw listener
+ *  (1.6.155): onGloballyPositioned fires at the end of the layout pass that APPLIED the new
+ *  height, and the pre-draw callback runs after that, just before the frame is drawn. Draining
+ *  from a LaunchedEffect (1.6.149) ran a frame late — one frame of uncompensated growth, the
+ *  wobble Kyle saw; draining inside onGloballyPositioned itself (1.6.153) re-entered Compose's
+ *  layout while the positioned dispatcher was walking the tree (NPE on a removed child).
+ *  Draining in pre-draw is only half of it: the LazyList scroll fast path does not move the
+ *  items itself, it invalidates its placement-scope snapshot state and the re-placement is
+ *  requested by a snapshot APPLY OBSERVER, which normally fires at the start of the NEXT frame
+ *  (global snapshot manager) — measured at 120 Hz: per-frame deviation == that frame's growth.
+ *  So drain() also flushes Snapshot.sendApplyNotifications() right after the scroll; the
+ *  relayout is then already pending when AndroidComposeView.dispatchDraw() runs
+ *  measureAndLayout() later in the SAME traversal, and root.draw() paints the compensated
+ *  frame. rememberBlockAnchor keeps a real View layout pass per frame while armed so the new
+ *  height is laid out (and placed() sees it) BEFORE pre-draw, not inside dispatchDraw after it.
+ *  The 800 ms window (rememberBlockAnchor) covers a toggle that changes nothing, so a later
+ *  live growth of the block can never be mistaken for the toggle's own height change. */
 private class BlockAnchor {
     private var height = 0
     var onShift: (Float) -> Unit = {}
     var armed by mutableStateOf(false)
-    var pending by mutableFloatStateOf(0f)
-    var drainSeq by mutableIntStateOf(0)
+    var armTick by mutableIntStateOf(0)
+    // Height change not compensated yet (main thread only, not snapshot state).
+    private var pending = 0f
 
     fun arm() {
+        pending = 0f
         armed = true
+        armTick++
     }
 
     fun placed(h: Int) {
         val dh = h - height
         height = h
-        if (armed && dh != 0) {
-            pending += dh.toFloat()
-            drainSeq++
-        }
+        if (armed && dh != 0) pending += dh.toFloat()
     }
 
-    fun takePending(): Float {
-        val p = pending
-        pending = 0f
-        return p
+    /** Applies (and clears) the accumulated height change. Called from the pre-draw listener,
+     *  which is outside Compose's positioned-dispatch iteration, so the raw scroll's remeasure
+     *  cannot mutate the tree under OnPositionedDispatcher.dispatchHierarchy. */
+    fun drain() {
+        val d = pending
+        if (d != 0f) {
+            pending = 0f
+            onShift(d)
+            // The LazyList scroll fast path only invalidates its placement-scope snapshot
+            // state; the relayout that re-places the items is requested by a snapshot
+            // apply observer, which normally runs on the NEXT frame (global snapshot
+            // manager). Flush the apply notifications here, inside pre-draw, so the
+            // relayout is pending when AndroidComposeView.dispatchDraw() calls
+            // measureAndLayout() a moment later — the re-placement then happens before
+            // root.draw() of THIS frame.
+            Snapshot.sendApplyNotifications()
+        }
     }
 }
 
@@ -1853,18 +1882,32 @@ private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
     val latest = rememberUpdatedState(onShift)
     val anchor = remember { BlockAnchor() }
     SideEffect { anchor.onShift = { delta -> latest.value(delta) } }
-    LaunchedEffect(anchor.armed) {
+    LaunchedEffect(anchor.armTick) {
         if (anchor.armed) {
             delay(800)
             anchor.armed = false
         }
     }
-    // Drain after layout (not from onGloballyPositioned): dispatching a raw scroll during
-    // the layout phase re-entered Compose's draw and crashed in the IME handler (1.6.148).
-    LaunchedEffect(anchor.drainSeq) {
-        if (anchor.drainSeq > 0) {
-            val d = anchor.takePending()
-            if (d != 0f) latest.value(d)
+    val view = LocalView.current
+    val observer = view.viewTreeObserver
+    DisposableEffect(observer) {
+        val listener = ViewTreeObserver.OnPreDrawListener {
+            anchor.drain()
+            true
+        }
+        observer.addOnPreDrawListener(listener)
+        onDispose { observer.removeOnPreDrawListener(listener) }
+    }
+    // Keep the toggle's frames on a real measure/layout traversal while armed. When Compose only
+    // calls View.invalidate(), the grown block is laid out inside AndroidComposeView.dispatchDraw
+    // — AFTER the pre-draw drain — so the compensation lands one frame late (measured 1.6.155 at
+    // 120 Hz: header offset == that frame's growth, every frame). Asking for a layout pass from
+    // the frame clock (runs before the traversal) puts measure/layout (-> positioned -> placed)
+    // before pre-draw, so drain() compensates in the same frame the growth is first drawn.
+    LaunchedEffect(anchor.armed, anchor.armTick) {
+        if (!anchor.armed) return@LaunchedEffect
+        while (anchor.armed) {
+            withFrameNanos { view.requestLayout() }
         }
     }
     return anchor
