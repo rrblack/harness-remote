@@ -2818,7 +2818,11 @@ async function lmReviewTarget(ms = 5000) {
   try {
     const r = await fetch(`${base}/api/v0/models`, { signal: AbortSignal.timeout(ms) });
     if (!r.ok) return null;
-    const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm'));
+    // Skip extension packs (e.g. the 40M phonon pack): LM Studio lists them as a 'loaded'
+    // llm, but chat/completions 400s "No models loaded" — picking one made every review
+    // fail (then only the Basalt fallback, if resident, rescued it). Prefer a real loaded
+    // chat model; none = null and the caller uses the resident Basalt model instead.
+    const m = ((await r.json()).data || []).find((x) => x.state === 'loaded' && (x.type === 'llm' || x.type === 'vlm') && x.publisher !== 'model-extension-pack');
     return m ? { base, model: m.id } : null;
   } catch { return null; }
 }
