@@ -1954,49 +1954,57 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // Tool results often arrive as ONE long JSON line, so clip by line count AND by
     // character count at level 1; level 2 shows everything.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = !running) { anchor.arm(); level = if (level >= 2) 0 else level + 1; onHeightChange() }) {
-        Row(verticalAlignment = Alignment.Top) {
-            Dot(dot, Modifier.padding(top = 6.dp))
-            Column {
-                Text(toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                if (level == 1 && detail.isNotEmpty()) {
-                    Text(detail, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-            }
+    val turn by animateFloatAsState(if (level == 0) 0f else 90f, label = "chevron")
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp)) {
+        // Header tap toggles the row open (level 1) / closed (level 0). The chevron shows
+        // it can expand; it rotates down once open.
+        Row(
+            Modifier.fillMaxWidth().clickable { anchor.arm(); level = if (level == 0) 1 else 0; onHeightChange() },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Dot(dot, Modifier.padding(top = 2.dp))
+            Text(toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, if (level == 0) "Expand" else "Collapse", tint = Gray, modifier = Modifier.size(18.dp).rotate(turn))
         }
         // While running, the progress body shows regardless of level (it is live, not history);
-        // once finished, everything under the label waits for a tap.
+        // once finished, everything under the label waits for a tap. Tapping the grey body
+        // toggles the deep view (level 1 <-> 2); it never opens or closes the row.
         if (running || level >= 1) {
-            if (level >= 1) live.review?.let { ReviewLine(it) }
-            if (level == 2 && live.summary.isNotBlank()) {
+            Column(Modifier.fillMaxWidth().clickable(enabled = !running && level >= 1) { anchor.arm(); level = if (level == 2) 1 else 2; onHeightChange() }) {
+                if (level == 1 && detail.isNotEmpty()) {
+                    Text(detail, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 18.dp))
+                }
+                if (level >= 1) live.review?.let { ReviewLine(it) }
+                if (level == 2 && live.summary.isNotBlank()) {
+                    Row(Modifier.padding(start = 18.dp)) {
+                        Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                        SelectionContainer {
+                            Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                        }
+                    }
+                }
                 Row(Modifier.padding(start = 18.dp)) {
                     Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                    val body = when {
+                        running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
+                        running && !live.progress.isNullOrBlank() -> {
+                            val tail = cleanTerminal(live.progress).trimEnd().lines()
+                            (if (tail.size > LIVE_LINES) listOf("… ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>())
+                                .plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
+                        }
+                        running -> "Running… no output yet"
+                        lines.isEmpty() || lines.all { it.isBlank() } -> if (live.isError) "Failed" else "(no output)"
+                        level >= 2 || !long -> fullText
+                        lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
+                        else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
+                    }
                     SelectionContainer {
-                        Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                        Text(
+                            body,
+                            color = if (live.isError) Red.copy(alpha = 0.9f) else Gray,
+                            fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
+                        )
                     }
-                }
-            }
-            Row(Modifier.padding(start = 18.dp)) {
-                Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
-                val body = when {
-                    running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
-                    running && !live.progress.isNullOrBlank() -> {
-                        val tail = cleanTerminal(live.progress).trimEnd().lines()
-                        (if (tail.size > LIVE_LINES) listOf("… ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>())
-                            .plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
-                    }
-                    running -> "Running… no output yet"
-                    lines.isEmpty() || lines.all { it.isBlank() } -> if (live.isError) "Failed" else "(no output)"
-                    level >= 2 || !long -> fullText
-                    lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
-                    else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
-                }
-                SelectionContainer {
-                    Text(
-                        body,
-                        color = if (live.isError) Red.copy(alpha = 0.9f) else Gray,
-                        fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
-                    )
                 }
             }
         }
