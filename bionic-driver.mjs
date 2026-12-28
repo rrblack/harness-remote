@@ -1053,6 +1053,11 @@ function liftViewedImages(toolName, text, emit) {
     let p = lines[i].slice('Viewed image '.length).trim();
     const cut = p.indexOf(' (resized from ');
     if (cut >= 0) p = p.slice(0, cut).trim();
+    // The tool also appends the dimensions after the path ("...r003.jpg (540x1212)."): not part of
+    // the filename. Leaving it in reported a nonexistent path to the bridge (GET /file 404s) and
+    // lifted a broken ![name](path) for the phone. Strip it before the trailing-period fallback.
+    const dim = /^(.+\.(?:png|jpe?g|webp|gif|bmp|svg))\s*\(\d+[\u00D7x]\d+\)\.?$/i.exec(p);
+    if (dim) p = dim[1];
     else if (/\.$/.test(p) && !/\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(p)) p = p.replace(/\.$/, '');
     if (!p || liftedViewed.has(p)) continue;
     liftedViewed.add(p);

@@ -126,6 +126,13 @@ private fun looksLikeRealMediaUrl(url: String): Boolean =
 // Placeholder attachment ids in prose (bionic-attached://id or //xxx.mp4 quoted in commit messages
 // and docs) pass the angle-bracket filter but are not pictures: /attached 404s on them and the chat
 // showed a dead "alt (could not be shown)" row. Real ids are hex-ish and at least six chars.
+// A model often annotates the dimensions INSIDE the destination: ![r003.jpg (540x1212)](C:/…/r003.jpg (540x1212))
+// — the ` (540x1212)` after the extension is not part of the filename, so the fetch 404s on a file
+// that does not exist. Strip it when it trails a media extension (a real file named `photo (1920x1080).jpg`
+// keeps its name: the suffix there precedes the extension, not follows it).
+private val dimensionSuffixRe = Regex("^(.+\\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mkv))\\s*\\(\\d+[\u00D7x]\\d+\\)$", RegexOption.IGNORE_CASE)
+private fun stripDimensionSuffix(url: String): String = dimensionSuffixRe.matchEntire(url)?.groupValues?.get(1) ?: url
+
 private val placeholderMediaIdRe = Regex("^(?:id|ids|xxx|foo|bar|baz|abc|def|example|examples|placeholder|token|uuid|guid|sha|hash|test|tmp|temp|sample|your[-_]?id)$", RegexOption.IGNORE_CASE)
 
 private fun looksLikePlaceholderMediaId(url: String): Boolean {
@@ -256,7 +263,7 @@ private fun parseBlocks(md: String): List<Block> {
                             if (seg.isNotEmpty()) { if (para.isNotEmpty()) para.append('\n'); para.append(seg) }
                         }
                         endPara()
-                        val embedUrl = m.groupValues[2]
+                        val embedUrl = stripDimensionSuffix(m.groupValues[2])
                         if (BridgeClient.isVideoUrl(embedUrl)) out += Block.Video(m.groupValues[1], embedUrl)
                         else out += Block.Image(m.groupValues[1], embedUrl)
                         pos = m.range.last + 1

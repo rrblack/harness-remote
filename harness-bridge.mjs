@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.68';
+const VERSION = '1.5.69';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -561,6 +561,13 @@ function wrapPty(cmd, args) {
 // ---------------------------------------------------------------- paths
 
 const realpath = (p) => (IS_WIN ? fs.realpathSync.native(p) : fs.realpathSync(p));
+// view_images reports "path (WxH)." — the dimensions are an annotation, not part of the
+// filename. Normalize before realpath-ing, or viewedPaths holds a nonexistent path and
+// GET /file 403s on the real one (and 404s on the annotated one).
+const stripDimensionSuffix = (p) => {
+  const m = /^(.+\.(?:png|jpe?g|webp|gif|bmp|svg))\s*\(\d+[\u00D7x]\d+\)\.?$/i.exec(String(p));
+  return m ? m[1] : p;
+};
 const samePath = (p) => (IS_WIN ? p.toLowerCase() : p);
 
 function allRoots() {
@@ -1273,10 +1280,11 @@ function piRecordHandler(s, p) {
         // can serve it to the phone for the lifted ![name](path) line. /file stays scope-limited for
         // everything else; only paths a driver reported for this session get through.
         if (typeof o.path === 'string' && o.path) {
-          const resolved = path.resolve(o.path);
+          const resolved = path.resolve(stripDimensionSuffix(o.path));
           let real = resolved;
           try { real = realpath(resolved); } catch {}
-          (s.viewedPaths ??= new Set()).add(real);
+          if (!(s.viewedPaths instanceof Set)) s.viewedPaths = new Set(); // a persisted [] must not survive as an Array
+          s.viewedPaths.add(real);
         }
         return;
       }
@@ -1483,13 +1491,46 @@ for (const s of loadJson(sessionsPath, [])) {
   }
   if (s.provider == null) s.provider = OLLAMA;
   if (!s.seq) s.seq = s.events.length ? s.events[s.events.length - 1].seq : 0;
+  // viewedPaths is in-memory only, so a driver restart with BIONIC_NO_REPLAY (history
+  // already on the bridge) left it empty and every lifted ![name](path) 403'd. Persisted
+  // below; legacy entries recorded before the dimension-suffix fix are normalized here.
+  if (Array.isArray(s.viewedPaths) && s.viewedPaths.length) {
+    const restored = new Set();
+    for (const p of s.viewedPaths) {
+      const resolved = path.resolve(stripDimensionSuffix(String(p)));
+      let real = resolved;
+      try { real = realpath(resolved); } catch {}
+      restored.add(real);
+    }
+    s.viewedPaths = restored;
+  }
+  // Backfill from the stored transcript: lifted ![name](path) lines (and agent-written embeds)
+  // name files the agent viewed before viewedPaths was persisted. Without this, every pre-fix
+  // image 403s until the agent views it again live. Only real files land in the set.
+  {
+    const localMedia = /[A-Za-z]:[\\/][^\s]*?\.(?:png|jpe?g|webp|gif|bmp|svg|mp4|mov|webm|mkv)/gi;
+    const found = new Set();
+    for (const e of s.events) {
+      if (typeof e.text !== 'string' || !e.text.includes('![')) continue;
+      for (const m of e.text.matchAll(localMedia)) found.add(m[0]);
+    }
+    if (found.size) {
+      if (!(s.viewedPaths instanceof Set)) s.viewedPaths = new Set();
+      for (const p of found) {
+        try { s.viewedPaths.add(realpath(path.resolve(stripDimensionSuffix(p)))); } catch {}
+      }
+    }
+  }
   sessions.set(s.id, s);
 }
 const procs = new Map();
 
 let saveTimer = null;
 function writeSessions() {
-    const data = [...sessions.values()].map(({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }) => ({ id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns }));
+    const data = [...sessions.values()].map((s) => {
+      const { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns } = s;
+      return { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, viewedPaths: [...(s.viewedPaths ?? [])] };
+    });
   try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
 }
 function scheduleSave() {
@@ -3678,7 +3719,7 @@ async function routeRequest(req, res) {
     const want = String(url.searchParams.get('path') || '').trim().replace(/^"(.*)"$/, '$1').replace(/^~(?=$|[\\/])/, os.homedir());
     if (!want) return json(res, 400, { error: 'Missing ?path=' });
     const sid = String(url.searchParams.get('session') || '');
-    const viewedPaths = sid ? sessions.get(sid)?.viewedPaths : undefined;
+    const viewedPaths = sid && sessions.get(sid)?.viewedPaths instanceof Set ? sessions.get(sid).viewedPaths : undefined;
     const resolved = path.resolve(want);
     let real = null;
     try { real = realpath(resolved); } catch {}
