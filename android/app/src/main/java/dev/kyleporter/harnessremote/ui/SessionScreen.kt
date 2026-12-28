@@ -1928,7 +1928,9 @@ private data class ToolLive(
 
 @Composable
 private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
-    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    // Three states (Kyle): 0 = fancy label only, 1 = label + detail + result preview,
+    // 2 = full args + full result. Tap cycles 0 -> 1 -> 2 -> 0.
+    var level by rememberSaveable(item.key) { mutableStateOf(0) }
     val anchor = rememberBlockAnchor(onBlockShift)
     // While running, this block grows from progress ticks (last 8 lines) and a streaming
     // summary without `items` changing. In the reversed chat list (1.6.134) that growth
@@ -1946,55 +1948,56 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     }
     val lines = live.result?.trimEnd()?.lines().orEmpty()
     val fullText = lines.joinToString("\n")
-    // Fancy label + one-line detail (the first summary line: a path, url, query, or first
-    // command line). The raw function name and the full args/result live only in the
-    // expanded view, below (Kyle: clean output, tap to see what actually happened).
+    // One-line detail (the first summary line: a path, url, query, or first command line).
+    // The raw function name, full args and full result live only in the tapped states.
     val detail = live.summary.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-    // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
-    // by line count AND by character count; tap to expand, tap again to collapse.
-    // A short result still expands when there are args worth showing.
+    // Tool results often arrive as ONE long JSON line, so clip by line count AND by
+    // character count at level 1; level 2 shows everything.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    val expandable = long || (!running && live.summary.isNotBlank())
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = expandable) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = !running) { anchor.arm(); level = if (level >= 2) 0 else level + 1; onHeightChange() }) {
         Row(verticalAlignment = Alignment.Top) {
             Dot(dot, Modifier.padding(top = 6.dp))
             Column {
                 Text(toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                if (detail.isNotEmpty() && !expanded) {
+                if (level == 1 && detail.isNotEmpty()) {
                     Text(detail, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
-        live.review?.let { ReviewLine(it) }
-        if (expanded && live.summary.isNotBlank()) {
+        // While running, the progress body shows regardless of level (it is live, not history);
+        // once finished, everything under the label waits for a tap.
+        if (running || level >= 1) {
+            if (level >= 1) live.review?.let { ReviewLine(it) }
+            if (level == 2 && live.summary.isNotBlank()) {
+                Row(Modifier.padding(start = 18.dp)) {
+                    Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                    SelectionContainer {
+                        Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                    }
+                }
+            }
             Row(Modifier.padding(start = 18.dp)) {
                 Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                val body = when {
+                    running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
+                    running && !live.progress.isNullOrBlank() -> {
+                        val tail = cleanTerminal(live.progress).trimEnd().lines()
+                        (if (tail.size > LIVE_LINES) listOf("… ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>())
+                            .plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
+                    }
+                    running -> "Running… no output yet"
+                    lines.isEmpty() || lines.all { it.isBlank() } -> if (live.isError) "Failed" else "(no output)"
+                    level >= 2 || !long -> fullText
+                    lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
+                    else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
+                }
                 SelectionContainer {
-                    Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                    Text(
+                        body,
+                        color = if (live.isError) Red.copy(alpha = 0.9f) else Gray,
+                        fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
+                    )
                 }
-            }
-        }
-        Row(Modifier.padding(start = 18.dp)) {
-            Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
-            val body = when {
-                running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
-                running && !live.progress.isNullOrBlank() -> {
-                    val tail = cleanTerminal(live.progress).trimEnd().lines()
-                    (if (tail.size > LIVE_LINES) listOf("… ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>())
-                        .plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
-                }
-                running -> "Running… no output yet"
-                lines.isEmpty() || lines.all { it.isBlank() } -> if (live.isError) "Failed" else "(no output)"
-                expanded || !long -> fullText
-                lines.size > TOOL_PREVIEW_LINES -> lines.take(TOOL_PREVIEW_LINES).joinToString("\n") + "\n… +${lines.size - TOOL_PREVIEW_LINES} lines (tap to expand)"
-                else -> fullText.take(TOOL_PREVIEW_CHARS) + "\n… (${fullText.length - TOOL_PREVIEW_CHARS} more characters, tap to expand)"
-            }
-            SelectionContainer {
-                Text(
-                    body,
-                    color = if (live.isError) Red.copy(alpha = 0.9f) else Gray,
-                    fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
-                )
             }
         }
     }
