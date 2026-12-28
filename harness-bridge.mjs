@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.69';
+const VERSION = '1.5.70';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1179,7 +1179,9 @@ function toolSummary(args) {
   const a = args || {};
   const pick = [a.command, a.path, a.file_path, a.pattern, a.url, a.query].find((v) => typeof v === 'string');
   const text = pick !== undefined ? pick : JSON.stringify(a);
-  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  // Level 1 in the app shows this whole string as "the command that ran" — 300 chars cut
+  // most real commands in half (1.6.150).
+  return text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
 }
 
 function contentText(result) {

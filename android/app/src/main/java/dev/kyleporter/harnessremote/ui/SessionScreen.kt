@@ -1955,8 +1955,9 @@ private data class ToolLive(
 
 @Composable
 private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
-    // Three states (Kyle): 0 = fancy label only, 1 = label + detail + result preview,
-    // 2 = full args + full result. Tap cycles 0 -> 1 -> 2 -> 0.
+    // Three states (Kyle): 0 = fancy label only, 1 = the full command/args that ran
+    // (the result preview was just "exit 0" — tells nothing), 2 = full args + full
+    // output. Tap cycles 0 -> 1 -> 2 -> 0.
     var level by rememberSaveable(item.key) { mutableStateOf(0) }
     val anchor = rememberBlockAnchor(onBlockShift)
     // While running, this block grows from progress ticks (last 8 lines) and a streaming
@@ -1975,9 +1976,8 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     }
     val lines = live.result?.trimEnd()?.lines().orEmpty()
     val fullText = lines.joinToString("\n")
-    // One-line detail (the first summary line: a path, url, query, or first command line).
-    // The raw function name, full args and full result live only in the tapped states.
-    val detail = live.summary.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    // Level 1 shows the FULL summary (the command that ran, a path, url, query, ...), not
+    // its first line; the full result lives only at level 2.
     // Tool results often arrive as ONE long JSON line, so clip by line count AND by
     // character count at level 1; level 2 shows everything.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
@@ -1999,8 +1999,13 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
         // toggles the deep view (level 1 <-> 2); it never opens or closes the row.
         if (running || level >= 1) {
             Column(Modifier.fillMaxWidth().clickable(enabled = !running && level >= 1) { anchor.arm(); level = if (level == 2) 1 else 2; onHeightChange() }) {
-                if (level == 1 && detail.isNotEmpty()) {
-                    Text(detail, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 18.dp))
+                if (level == 1 && live.summary.isNotBlank()) {
+                    Row(Modifier.padding(start = 18.dp)) {
+                        Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                        SelectionContainer {
+                            Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                        }
+                    }
                 }
                 if (level >= 1) live.review?.let { ReviewLine(it) }
                 if (level == 2 && live.summary.isNotBlank()) {
@@ -2011,7 +2016,9 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
                         }
                     }
                 }
-                Row(Modifier.padding(start = 18.dp)) {
+                // Finished at level 1 with a command to show: the command IS the preview;
+                // the output waits for level 2 (unless there is no command, then preview it).
+                if (running || level >= 2 || live.summary.isBlank()) Row(Modifier.padding(start = 18.dp)) {
                     Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
                     val body = when {
                         running && live.preparing && live.progress.isNullOrBlank() -> "The model is writing this call…"
