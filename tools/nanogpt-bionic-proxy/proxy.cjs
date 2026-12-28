@@ -188,7 +188,8 @@ async function handleChat(req, res, started) {
   body.stream = parsed.stream ?? true;
   body.temperature = clampNum(parsed.temperature, 1.0, 0, 2);
   body.top_p = clampNum(parsed.top_p, 1.0, 0, 1);
-  body.max_tokens = clampInt(parsed.max_tokens, MAX_OUTPUT, 1, MAX_OUTPUT);
+  body.max_tokens = clampInt(parsed.max_tokens ?? parsed.max_completion_tokens, MAX_OUTPUT, 1, MAX_OUTPUT);
+  delete body.max_completion_tokens;
   const effort = mapEffort(parsed.reasoning_effort ?? DEFAULT_EFFORT);
   if (effort) body.reasoning_effort = effort; else delete body.reasoning_effort;
   if (parsed.reasoning && typeof parsed.reasoning === "object") {

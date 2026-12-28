@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.70';
+const VERSION = '1.5.71';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -1431,6 +1431,13 @@ function piRecordHandler(s, p) {
         return; }
       case 'extension_error':
         pushEvent(s, { kind: 'err', text: `${p.harness && p.harness.id === 'bionic' ? 'Bionic' : 'Extension error'} (${o.event}): ${o.error}\n` });
+        // A model-call failure is terminal for the turn: Bionic may park the run in 'errored' without
+        // ever sending agent_settled, leaving the phone spinning forever. The driver's errored-state
+        // settle is the normal path; this ends the run locally if that state never arrives.
+        if (o.event === 'model' && !p.asks.size && (s.state === 'running' || s.state === 'waiting')) {
+          setActivity(null);
+          setState(s, 'idle');
+        }
         return;
       case 'response':
         // bionic-driver errors already say what happened and what to do; the others are prefixed with the harness name.

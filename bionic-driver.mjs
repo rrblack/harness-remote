@@ -1163,7 +1163,7 @@ function isOwn(t) {
 
 const run = {
   gen: 0,             // bumps per run, so late callbacks from an earlier run are ignored
-  active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false,
+  active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false,
   parts: new Map(),   // partIndex -> { type, uid, name } for the message being generated
   tools: new Map(),   // uniqueToolCallId -> { name, args, result, isError, durationMs, started, ended }
   abortTimer: null, idleTimer: null,
@@ -1174,7 +1174,7 @@ function startRun() {
   clearTimeout(run.idleTimer);
   clearTimeout(run.abortTimer);
   run.gen++;
-  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false });
+  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false });
   run.parts.clear();
   out({ type: 'agent_start' });
   out({ type: 'turn_start' });
@@ -1773,6 +1773,16 @@ function onRunState(rs) {
     bionic.restored = false;
   } else if (rs.status === 'idle' && run.active && (run.sawRunning || run.rpcDone)) {
     settle(run.interrupting);
+  } else if ((rs.status === 'errored' || rs.status === 'error') && run.active) {
+    // A failed model call (e.g. Basalt could not load the model, upstream 503) parks the run in
+    // 'errored', never 'idle': settle it or the phone spins on "waiting for the model" forever.
+    // ng.message.completed usually reports the reason first; if it did not, say so here.
+    if (!run.errorReported) {
+      const e = rs.error;
+      const why = (typeof e === 'string' ? e : (e && (e.message || e.code))) || rs.message || '';
+      fail('model', why || 'The model call failed (the model may not have loaded). Send the message again to retry.');
+    }
+    settle(run.interrupting);
   }
 }
 
@@ -1832,7 +1842,7 @@ function onUpdate(u) {
       }
       return;
     case 'ng.message.completed':
-      if (u.error) fail('model', `${u.error.message || u.error.code || 'the model call failed'}`);
+      if (u.error) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
       return;
     default:
   }
