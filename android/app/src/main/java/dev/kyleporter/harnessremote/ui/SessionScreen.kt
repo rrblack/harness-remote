@@ -1996,10 +1996,11 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
             Text(if (running) "Running ${toolRunningLabel(item.name)}" else toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, if (level == 0) "Expand" else "Collapse", tint = Gray, modifier = Modifier.size(18.dp).rotate(turn).padding(start = 2.dp))
         }
-        // While running, the progress body shows regardless of level (it is live, not history);
-        // once finished, everything under the label waits for a tap. Tapping the grey body
-        // toggles the deep view (level 1 <-> 2); it never opens or closes the row.
-        if (running || level >= 1) {
+        // Running rows are header-only ("Running Shell Command" + yellow dot) until tapped:
+        // the live progress flashed a wall of text before the user asked for it (1.6.152).
+        // Tapping the header opens level 1 (live progress while running, command when done);
+        // tapping the grey body toggles the deep view (level 1 <-> 2); it never closes the row.
+        if (level >= 1) {
             Column(Modifier.fillMaxWidth().clickable(enabled = !running && level >= 1) { anchor.arm(); level = if (level == 2) 1 else 2; onHeightChange() }) {
                 if (level == 1 && live.summary.isNotBlank()) {
                     Row(Modifier.padding(start = 18.dp)) {
