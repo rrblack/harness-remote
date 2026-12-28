@@ -2018,13 +2018,35 @@ function innerCommand(rawText) {
   return m[2].trim().replace(/^(['"])([\s\S]*)\1$/, '$2');
 }
 
+// Heredoc bodies (<<'PY' ... PY) are data for the interpreter, not shell commands.
+// Scanning them as shell parts misfired on embedded code: a body line starting with
+// "ri" read as PowerShell's Remove-Item and sent routine scratchpad edits to the
+// reviewer (which then denied them as "truncated"). Drop body lines for the
+// head scan; DESTRUCTIVE_RE still runs on the full text as the backstop.
+function stripHeredocs(cmd) {
+  const lines = String(cmd).split('\n');
+  const out = [];
+  let delim = null;
+  for (const line of lines) {
+    if (delim) {
+      if (line.trim() === delim) { out.push(line); delim = null; }
+      continue;
+    }
+    out.push(line);
+    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(line);
+    if (m) delim = m[2];
+  }
+  return out.join('\n');
+}
+
 // null (runs at once) | { level: 'destructive' | 'risky', why }.
 function commandRisk(command, depth = 0) {
   const cmd = String(command);
   if (DESTRUCTIVE_RE.some((re) => re.test(cmd))) return { level: 'destructive', why: 'can delete or overwrite data' };
-  const parts = shellParts(cmd), rawParts = shellParts(cmd, true);
+  const scanCmd = stripHeredocs(cmd);
+  const parts = shellParts(scanCmd), rawParts = shellParts(scanCmd, true);
   // Quotes are blanked before splitting; only \" (bash and PowerShell disagree on it) also scans the raw split.
-  const scan = /\\"/.test(cmd) ? [...parts, ...rawParts] : parts;
+  const scan = /\\"/.test(scanCmd) ? [...parts, ...rawParts] : parts;
   for (const p of scan) {
     const inner = WRAPPERS.has(p.head) ? normHead(p.toks.slice(1).find((t) => !t.startsWith('-') && !/=/.test(t))) : '';
     for (const h of [p.head, inner]) if (h && DESTRUCTIVE_HEADS.has(h)) return { level: 'destructive', why: `${h} deletes or wipes data` };
@@ -2216,7 +2238,7 @@ function zoneOf(abs) {
 
 // Delete commands -> { targets: [zoneOf], unresolved, rest } where rest is the command without its delete parts.
 function deleteTargets(command, cwd) {
-  let cmd = String(command).trim();
+  let cmd = stripHeredocs(String(command).trim()); // heredoc bodies are interpreter data, not delete parts
   const out = { targets: [], unresolved: false, rest: [] };
   let here = cwd || '';
   for (const p of quotedParts(cmd)) {
@@ -2836,10 +2858,8 @@ async function basaltReviewTarget(ms = 5000) {
   // Resident first: the preset Kyle has selected is the loaded one; a sibling preset merely
   // 'loading' (someone else's in-flight request) must not pull the review onto itself and swap
   // the GPU away from his model (2026-12-27 ping-pong).
-  const m2 = list.find((x) => x.status && x.status.value === 'loaded') || list.find((x) => x.status && x.status.value === 'loading') || list[0];
-  if (!m2 || !m2.id) throw new Error(`no reviewer model at ${fb}`);
-  const st = m2.status && m2.status.value;
-  if (st && st !== 'loaded' && st !== 'loading') throw new Error(`reviewer unavailable: ${m2.id} is ${st}; the guard never loads a model just to review`);
+  const m2 = list.find((x) => x.status && x.status.value === 'loaded') || list.find((x) => x.status && x.status.value === 'loading');
+  if (!m2 || !m2.id) throw new Error(`reviewer unavailable: no resident Basalt model is loaded; the guard never loads a model just to review`);
   return { base: fb, model: m2.id };
 }
 // -> { base, model }: LM Studio's loaded chat model when there is one, else the Basalt fallback.
@@ -2867,7 +2887,7 @@ async function reviewCommand({ command, cwd, concern, request, fetchImpl }) {
     'Reply ONLY JSON: {"verdict":"allow"|"deny","reason":"one short sentence"}';
   const ws = netWrites(command, cwd);
   const targets = ws.length ? ws.map((w) => `${w.label}${w.problem ? ` [NOT ALLOWLISTED: ${w.problem}]` : ' [allowlisted rrblack target]'}`).join('; ') : 'none found';
-  const user = `Latest request: <<<${clip(request || '(unknown)', 600)}>>>\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nNetwork/GitHub writes (parsed by the guard): ${clip(targets, 600)}\nCommand: <<<${String(command).slice(0, 3000)}>>>`;
+  const user = `Latest request: <<<${clip(request || '(unknown)', 600)}>>>\nFolder: ${cwd || '(unknown)'}\nFlagged: ${clip(concern, 300)}\nNetwork/GitHub writes (parsed by the guard): ${clip(targets, 600)}\nCommand: <<<${String(command).slice(0, 12000)}>>>`; // 3k made every long script look "truncated" and get denied sight-unseen
   try {
     let active = await reviewTarget(Math.min(5000, left()));
     const call = (t) => (fetchImpl || fetch)(`${t.base}/v1/chat/completions`, {
