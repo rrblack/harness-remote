@@ -414,13 +414,17 @@ const AGENT = String.raw`(function (ID, BINDING) {
     const m = v.itemsBySessionId;
     const items = m && typeof m.values === 'function' && !Array.isArray(m) ? [...m.values()] : Object.values(m || {});
     if (!items.length && (v.orderedSessionIds || []).length) throw new Error('sessionsList items could not be read (did the format change?)');
-    return items.filter((s) => s && !s.subSessionType && !s.isTransient && !s.readOnly).map((s) => ({
+    // Subagent chats (subSessionType, e.g. a Glimmer spawned by a Kimi "director") are real,
+    // persistent chats -- the phone app must list them too, or they are invisible outside the
+    // desktop app. Only transient/read-only entries stay hidden.
+    return items.filter((s) => s && !s.isTransient && !s.readOnly).map((s) => ({
       id: s.sessionId,
       name: s.userSessionName || s.sessionName || s.suggestedSessionName || 'Untitled chat',
       model: (s.modelSpecifier && s.modelSpecifier.indexedModelIdentifier) || (s.modelSpecifier && s.modelSpecifier.model) || '',
       modelType: (s.modelSpecifier && s.modelSpecifier.type) || 'indexed',
       effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
       updatedAt: Number(s.updatedTimestamp) || 0,
+      subSessionType: s.subSessionType || '',
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
