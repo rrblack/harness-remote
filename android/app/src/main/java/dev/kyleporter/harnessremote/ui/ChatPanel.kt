@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.DOWNLOAD_MAX_BYTES
 import dev.kyleporter.harnessremote.net.DownloadManager
 import dev.kyleporter.harnessremote.net.DownloadPhase
 import dev.kyleporter.harnessremote.net.DownloadState
@@ -196,6 +197,15 @@ fun ChatSidePanel(
     // should download again, not reopen the old copy. Unknown mtime/size (pre-1.6.8 saves) counts as current.
     fun isStale(f: FileEntry, st: DownloadState?): Boolean =
         st?.phase == DownloadPhase.Done && ((st.sourceMtime > 0 && f.mtime > st.sourceMtime) || (st.sourceSize >= 0 && f.size != st.sourceSize))
+    fun startDownload(f: FileEntry) {
+        if (f.over) {
+            scope.launch { snackbar.showSnackbar("${humanSize(f.size)} is over the ${humanSize(DOWNLOAD_MAX_BYTES)} download cap; open it on the PC") }
+            return
+        }
+        // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
+        storageGate { DownloadManager.start(context, client, f.name, f.path, f.mtime, f.size) }
+    }
+
     // Row taps: not downloaded (or failed) starts it, downloading or saving cancels it, paused resumes it, saved opens it.
     fun onRowTap(f: FileEntry) {
         val st = downloads[f.path]
@@ -203,17 +213,17 @@ fun ChatSidePanel(
             st?.phase == DownloadPhase.Downloading || st?.phase == DownloadPhase.Saving -> DownloadManager.cancel(context, f.path)
             st?.phase == DownloadPhase.Paused -> DownloadManager.resume(context, f.path)
             st?.phase == DownloadPhase.Done && !isStale(f, st) -> {
-                val uri = st.savedUri ?: return
-                if (!openSavedFile(context, uri, f.name) { viewLocal = it }) scope.launch { snackbar.showSnackbar(noAppMessage(f.name)) }
-            }
-            else -> {
-                if (f.over) {
-                    scope.launch { snackbar.showSnackbar("Over 256 MB; open it on the PC") }
-                    return
+                val uri = st.savedUri
+                if (uri == null || !savedUriStillExists(context, uri)) {
+                    // The saved copy was deleted from Downloads: drop the stale Done state and fetch it again.
+                    DownloadManager.forget(context, f.path)
+                    scope.launch { snackbar.showSnackbar("${f.name} was deleted from Downloads; downloading again") }
+                    startDownload(f)
+                } else if (!openSavedFile(context, uri, f.name) { viewLocal = it }) {
+                    scope.launch { snackbar.showSnackbar(noAppMessage(f.name)) }
                 }
-                // Android 8 and 9 need the storage permission to write to Downloads; on 10+ this runs at once.
-                storageGate { DownloadManager.start(context, client, f.name, f.path, f.mtime, f.size) }
             }
+            else -> startDownload(f)
         }
     }
 
@@ -352,7 +362,7 @@ private fun ArtifactRow(f: FileEntry, isNew: Boolean, state: DownloadState?, onC
                         Text(f.rel, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                         Text("  \u00b7  ", color = Gray, fontSize = 11.sp)
                     }
-                    Text(humanSize(f.size) + if (f.over) " \u00b7 over 256 MB" else "", color = Gray, fontSize = 11.sp, maxLines = 1)
+                    Text(humanSize(f.size) + if (f.over) " \u00b7 over ${humanSize(DOWNLOAD_MAX_BYTES)}" else "", color = Gray, fontSize = 11.sp, maxLines = 1)
                 }
             }
         }

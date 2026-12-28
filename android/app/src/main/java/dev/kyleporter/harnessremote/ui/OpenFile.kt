@@ -25,6 +25,14 @@ fun noAppMessage(name: String): String {
  * Opens a file saved to Downloads: an APK goes to the package installer, a text file (md, txt, json, csv) to
  * [onText] (the in-app viewer), anything else to the app Android picks for its type. False when no app can.
  */
+/** Whether a saved Downloads URI still resolves: the user may have deleted the file, leaving the
+ *  persisted Done state pointing at a dead grant (opening it then throws SecurityException). */
+fun savedUriStillExists(context: Context, uri: Uri): Boolean = try {
+    context.contentResolver.openInputStream(uri)?.use { true } ?: false
+} catch (e: Exception) {
+    false
+}
+
 fun openSavedFile(context: Context, uri: Uri, name: String, mime: String = mimeForName(name), onText: (LocalFile) -> Unit): Boolean {
     val ext = fileExtension(name)
     return try {
@@ -38,6 +46,11 @@ fun openSavedFile(context: Context, uri: Uri, name: String, mime: String = mimeF
         }
         true
     } catch (e: ActivityNotFoundException) {
+        false
+    } catch (e: SecurityException) {
+        // The saved file was deleted (or its grant expired): the caller re-downloads instead of crashing.
+        false
+    } catch (e: java.io.FileNotFoundException) {
         false
     }
 }

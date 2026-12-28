@@ -33,7 +33,10 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-/** One file in a session's folder (WS "files"), for the Artifacts panel. [over]: above the bridge's 256 MB download cap. */
+/** Phone-side copy of the bridge's FILE_DOWNLOAD_MAX; keep in step. */
+const val DOWNLOAD_MAX_BYTES = 10L * 1024 * 1024 * 1024
+
+/** One file in a session's folder (WS "files"), for the Artifacts panel. [over]: above the bridge's download cap. */
 data class FileEntry(val name: String, val path: String, val rel: String, val size: Long, val mtime: Long, val over: Boolean)
 
 /** A session's folder on the computer ([root]; a Bionic chat: its project workspace) and its files, newest first. */

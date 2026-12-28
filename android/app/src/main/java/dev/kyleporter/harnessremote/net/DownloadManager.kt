@@ -159,6 +159,13 @@ object DownloadManager {
         launchRun(app, client, name, path, isApk, run, resume = false, sourceMtime = sourceMtime, sourceSize = sourceSize)
     }
 
+    /** Drops a Done state whose saved file no longer exists on the phone (deleted from Downloads):
+     *  the row shows as not downloaded again and a tap re-fetches it. Live downloads are untouched. */
+    fun forget(context: Context, path: String) {
+        states.update { m -> if (m[path]?.phase == DownloadPhase.Done) m - path else m }
+        prefs(context.applicationContext).edit().remove(path).remove("$path#meta").apply()
+    }
+
     /** Stops [path]'s transfer but keeps the partial file; [resume] continues from where it stopped. */
     fun pause(context: Context, path: String) {
         val app = context.applicationContext
