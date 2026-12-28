@@ -35,17 +35,26 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -83,6 +92,7 @@ import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
 import dev.kyleporter.harnessremote.net.providerLabel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -130,7 +140,14 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
     var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
+    var refreshing by remember { mutableStateOf(false) } // pull-to-refresh / refresh button on the Chats tab
     val bionicCatalog by hub.bionicCatalog.collectAsState()
+    // Chats-tab filters (left drawer): the drawer filters/sorts the merged bridge + desktop list live.
+    var chatFilter by remember { mutableStateOf(ChatFilter()) }
+    val filterDrawerState = rememberDrawerState(DrawerValue.Closed)
+    // Compose the drawer content only after the first open: otherwise it is laid out on every
+    // screen entry and the header flashes for a frame before the slide offset hides it.
+    var drawerOpenedOnce by remember { mutableStateOf(false) }
 
     // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
     fun openDesktop(p: BionicProject, chat: BionicChat) {
@@ -159,10 +176,90 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         if (!bionic || conn != ConnState.Connected) return
         scope.launch { runCatching { parseBionicList(client.bionicList()) }.onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }) } }
     }
+    // Pull-to-refresh (and the top-bar button): re-pull the bridge session list and the Bionic
+    // catalog in parallel, so the wait is the slowest one (the catalog driver run), not the sum
+    // of three sequential round trips. Name sync stays non-forced here (the bridge reuses a sync
+    // from the last minute); the top-bar button forces it via refreshChats(forceNames = true).
+    // Awaits everything before clearing the spinner, so the pull visibly waits for the data.
+    fun refreshChats(forceNames: Boolean = false) {
+        if (refreshing) return
+        if (conn != ConnState.Connected) { client.reconnectNow(); return }
+        refreshing = true
+        scope.launch {
+            val listJob = async { runCatching { client.request("list") } }
+            val catalogJob = if (bionic) async {
+                runCatching {
+                    if (forceNames) client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", true) }
+                    else client.request("bionic-sync-names", timeoutMs = 45_000)
+                }
+                runCatching { parseBionicList(client.bionicList()) }
+                    .onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }) }
+            } else null
+            listJob.await()
+            catalogJob?.await()
+            refreshing = false
+        }
+    }
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
 
     BackHandler(enabled = selecting) { exitSelecting() }
 
+    // Merged bridge + desktop-only chats, built once so the filter drawer and the list share it.
+    val allRows = remember(sessions, bionicCatalog) {
+        val attached = sessions.filter { it.bionicSession.isNotBlank() }.map { it.bionicSession }.toSet()
+        val desktop = bionicCatalog?.projects.orEmpty().flatMap { p ->
+            bionicCatalog?.sessionsByProject?.get(p.id).orEmpty()
+                .filter { it.id !in attached }
+                .map { chat ->
+                    ChatRow.Desktop(
+                        key = "d:${p.id}:${chat.id}",
+                        title = chat.name.ifBlank { "Untitled chat" },
+                        subtitle = chatSubtitle(p, chat),
+                        updatedAt = chat.updatedAt,
+                        project = p, chat = chat,
+                    )
+                }
+        }
+        sessions.map { ChatRow.Bridge(key = it.id, s = it) } + desktop
+    }
+    val rows = remember(allRows, chatFilter) { allRows.applyChatFilter(chatFilter, System.currentTimeMillis()) }
+    val filterOptions = remember(allRows, harnessNames, bionicCatalog) {
+        val projectNames = bionicCatalog?.projects?.associate { it.id to it.name }.orEmpty()
+        // Built-in projects the driver hides from the catalog (Orchestration) still show up on
+        // bridge sessions: never display a raw UUID chip, fall back to the known name instead.
+        val builtinNames = mapOf(
+            "d49037d8-47f4-5808-9028-c707de117f8f" to "No Project",
+            "635e2fda-18a1-5f72-b988-792a1a749cac" to "Orchestration",
+            "default-project-identifier" to "Default",
+        )
+        val projectLabel: (String) -> String = { projectNames[it] ?: builtinNames[it] ?: "Project ${it.take(8)}" }
+        ChatFilterOptions(
+            models = allRows.map { it.rowModel() }.filter { it.isNotBlank() }.distinct().sorted(),
+            harnesses = allRows.map { it.rowHarness() }.distinct().sortedBy { harnessNames[it] ?: it }.map { it to (harnessNames[it] ?: it) },
+            projects = allRows.map { it.rowProjectId() }.filter { it.isNotBlank() }.distinct().sortedBy { projectLabel(it) }.map { it to projectLabel(it) },
+            states = allRows.map { it.rowStateKey() }.distinct()
+                .sortedWith(compareBy({ STATE_ORDER.indexOf(it).takeIf { i -> i >= 0 } ?: Int.MAX_VALUE }, { it })),
+        )
+    }
+
+    ModalNavigationDrawer(
+        drawerState = filterDrawerState,
+        drawerContent = {
+            if (drawerOpenedOnce) {
+                ChatFilterPanel(
+                    filter = chatFilter,
+                    onFilterChange = { chatFilter = it },
+                    options = filterOptions,
+                    shown = rows.size,
+                    total = allRows.size,
+                    onDone = { scope.launch { filterDrawerState.close() } },
+                )
+            }
+        },
+        // Material3 1.3 has no right-side anchor; the drawer slides in from the left.
+        gesturesEnabled = true,
+        modifier = Modifier.fillMaxSize(),
+    ) {
     Scaffold(
         containerColor = Black,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -185,13 +282,15 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                             Icon(Icons.Filled.Delete, "Delete selected chats", tint = Red)
                         }
                     } else {
-                        IconButton(onClick = {
-                            if (conn == ConnState.Connected) {
-                                scope.launch { runCatching { client.request("list") } }
-                                syncBionicNames(force = true)
-                                loadBionicCatalog()
-                            } else client.reconnectNow()
-                        }) { Icon(Icons.Filled.Refresh, "Refresh") }
+                        if (tab == 0) {
+                            val active = chatFilter.activeCount
+                            IconButton(onClick = { drawerOpenedOnce = true; scope.launch { filterDrawerState.open() } }) {
+                                BadgedBox(badge = { if (active > 0) Badge { Text(active.toString()) } }) {
+                                    Icon(Icons.Filled.Tune, "Filter chats")
+                                }
+                            }
+                        }
+                        IconButton(onClick = { refreshChats(forceNames = true) }) { Icon(Icons.Filled.Refresh, "Refresh") }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
@@ -216,26 +315,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 TextButton(onClick = { hub.disconnect() }) { Text("Back to computers") }
             }
         } else {
-            // Every chat on the phone and on the PC in one flat list, newest first. Desktop-only Bionic
+            // Every chat on the phone and on the PC in one flat list. Desktop-only Bionic
             // chats (never opened through the bridge) join in; tapping one attaches it and opens it.
-            val rows = remember(sessions, bionicCatalog) {
-                val attached = sessions.filter { it.bionicSession.isNotBlank() }.map { it.bionicSession }.toSet()
-                val desktop = bionicCatalog?.projects.orEmpty().flatMap { p ->
-                    bionicCatalog?.sessionsByProject?.get(p.id).orEmpty()
-                        .filter { it.id !in attached }
-                        .map { chat ->
-                            ChatRow.Desktop(
-                                key = "d:${p.id}:${chat.id}",
-                                title = chat.name.ifBlank { "Untitled chat" },
-                                subtitle = chatSubtitle(p, chat),
-                                updatedAt = chat.updatedAt,
-                                project = p, chat = chat,
-                            )
-                        }
-                }
-                (sessions.map { ChatRow.Bridge(key = it.id, s = it) } + desktop)
-                    .sortedByDescending { when (it) { is ChatRow.Bridge -> it.s.updatedAt; is ChatRow.Desktop -> it.updatedAt } }
-            }
+            // The drawer filters/sorts the merged list above.
             Column(Modifier.fillMaxSize().padding(pad)) {
                 TabRow(selectedTabIndex = tab, containerColor = Black, contentColor = OffWhite) {
                     Tab(selected = tab == 0, onClick = { hub.homeTab.value = 0 }, text = { Text("Chats") })
@@ -243,6 +325,12 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 }
                 if (tab == 1 && bionic) {
                     BionicScreen(hub, client, embedded = true)
+                } else if (rows.isEmpty() && chatFilter.isActive) {
+                    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+                        Text("No chats match these filters", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(16.dp))
+                        TextButton(onClick = { chatFilter = ChatFilter() }) { Text("Clear filters") }
+                    }
                 } else if (rows.isEmpty()) {
                     Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
                         Text("No sessions yet", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
@@ -257,6 +345,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         }
                     }
                 } else {
+                    PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshChats() }, modifier = Modifier.fillMaxSize()) {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
                         items(rows, key = { it.key }) { row ->
                             when (row) {
@@ -383,6 +472,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             }
         }
     }
+    } // end ModalNavigationDrawer
 
     // Desktop (Bionic-only) rows: rename and delete act on the chat in Bionic itself, then the catalog
     // refetches so the merged list reflects it. Mirrors the bridge-row menu.
@@ -498,8 +588,10 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
 }
 
+} // end SessionsScreen
+
 /** One row of the home list: a bridge session, or a Bionic chat that never ran through the bridge. */
-private sealed interface ChatRow {
+sealed interface ChatRow {
     val key: String
     data class Bridge(override val key: String, val s: SessionSummary) : ChatRow
     data class Desktop(override val key: String, val title: String, val subtitle: String, val updatedAt: Long, val project: BionicProject, val chat: BionicChat) : ChatRow

@@ -24,7 +24,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -148,7 +147,6 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                         Spacer(Modifier.width(4.dp))
                         Text("New project")
                     }
-                    IconButton(onClick = { refresh() }) { Icon(Icons.Filled.Refresh, "Refresh") }
                 }
                 if (busy != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Red)
             } else Column {
@@ -168,7 +166,6 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                             Spacer(Modifier.width(4.dp))
                             Text("New project")
                         }
-                        IconButton(onClick = { refresh() }) { Icon(Icons.Filled.Refresh, "Refresh") }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
                 )

@@ -2559,8 +2559,11 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     // A send while the chat runs queues: the driver holds it and sends it when the current turn
     // finishes (the phone labels it "queued"). Only the interrupt flag (the phone's lightning button)
     // stops the run; the driver's guard no longer overrides every queued turn into an interrupt.
-    pushEvent(s, userEvent(busy ? { queued: true } : {}));
-    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, ...imgs } : { type: 'prompt', message, ...imgs });
+    const ev = userEvent(busy ? { queued: true } : {});
+    pushEvent(s, ev);
+    // The driver stores the queued item under this event's seq: queue ops match by id, not text,
+    // because an image-only send shows "" here but "See the attached image." in the driver.
+    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, qid: ev.seq, ...imgs } : { type: 'prompt', message, ...imgs });
     if (!busy) setState(s, 'running');
     s.turns++;
     return;
@@ -2956,7 +2959,7 @@ function broadcastEventRemoved(s, seq) {
 
 // Queue-file edit for when the chat has no driver process: bionic-pending.json is keyed by the
 // driver's control file name (control-<bridge session id>.json), same key the driver writes.
-function pendingFileEdit(s, text) {
+function pendingFileEdit(s, text, qid = null) {
   const key = `control-${s.id}.json`;
   try {
     const f = path.join(dataDir, 'bionic-pending.json');
@@ -2965,7 +2968,8 @@ function pendingFileEdit(s, text) {
     if (!v || !Array.isArray(v.items)) return false;
     const n = (t) => String(t || '').trim().replace(/\s+/g, ' ');
     let i = -1;
-    for (let k = v.items.length - 1; k >= 0; k--) if (n(v.items[k].message) === n(text)) { i = k; break; }
+    if (qid != null) for (let k = v.items.length - 1; k >= 0; k--) if (v.items[k].qid === qid) { i = k; break; }
+    if (i < 0) for (let k = v.items.length - 1; k >= 0; k--) if (n(v.items[k].message) === n(text)) { i = k; break; }
     if (i < 0) return false;
     v.items.splice(i, 1);
     if (v.items.length) m[key] = v; else delete m[key];
@@ -3212,8 +3216,8 @@ async function handle(c, raw) {
         const text = String(old.text || '');
         const p = procs.get(s.id);
         if (force && !p) throw new Error('This chat has no driver attached right now; open it and force again');
-        if (p) rpcWrite(p, { type: 'queue-op', op: force ? 'force' : 'remove', text });
-        else pendingFileEdit(s, text);
+        if (p) rpcWrite(p, { type: 'queue-op', op: force ? 'force' : 'remove', text, qid: seq });
+        else pendingFileEdit(s, text, seq);
         s.events.splice(idx, 1);
         broadcastEventRemoved(s, seq);
         if (force) pushEvent(s, { kind: 'user', text, ts: Date.now(), interrupt: true, queued: false, steer: false, thumbs: old.thumbs || [], files: old.files || [], fileSizes: old.fileSizes || [], photos: old.photos || [] });

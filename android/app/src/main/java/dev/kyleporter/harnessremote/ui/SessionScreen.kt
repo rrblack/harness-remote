@@ -1968,15 +1968,17 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
                 Text(shown, Modifier.padding(start = 18.dp, top = 2.dp), color = Gray, fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp)
             }
         } else if (shown.isNotBlank()) {
-            // The START of the thought, in two fixed lines (minLines) so streaming never changes
-            // this block's height. It used to be the last two hard lines (takeLast(2)) of the raw
-            // text: a thought written as one long paragraph then showed its tail, cut mid-sentence
-            // ("the middle half of the thought", Kyle, 2026-12-28).
+            // The START of the thought, capped at two lines. No minLines: a one-line thought
+            // must take exactly the same height collapsed as expanded (forcing two lines
+            // left a blank line under short thoughts, Kyle 2026-12-28). It used to be the
+            // last two hard lines (takeLast(2)) of the raw text: a thought written as one
+            // long paragraph then showed its tail, cut mid-sentence ("the middle half of
+            // the thought", Kyle, 2026-12-28).
             Text(
                 shown.trimStart(),
-                Modifier.padding(start = 18.dp),
+                Modifier.padding(start = 18.dp, top = 2.dp),
                 color = Gray.copy(alpha = 0.8f), fontSize = 13.sp, fontStyle = FontStyle.Italic, lineHeight = 18.sp,
-                minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
         }
     }

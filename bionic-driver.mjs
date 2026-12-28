@@ -1591,12 +1591,17 @@ loadPending(); // attach mode knows the session id here (MARG[1]); create-in cal
 
 // Phone queue controls (bridge RPC bionic-queue-remove / bionic-queue-force): take a queued
 // message back into the editor, or send it now instead of waiting for the settle. Matched by
-// normalized text because the bridge only knows the transcript seq of the queued user event.
+// the bridge's event seq (qid); normalized text is only a fallback for pre-qid items.
 function onQueueOp(msg) {
   const op = String(msg.op || '');
-  const want = norm(String(msg.text || ''));
   let i = -1;
-  for (let k = pendingTurns.length - 1; k >= 0; k--) if (norm(pendingTurns[k].message || '') === want) { i = k; break; }
+  // Match by queue id first: the phone's event text and the driver's stored message can
+  // differ (image-only sends show "" on the phone but "See the attached image." here).
+  if (msg.qid != null) for (let k = pendingTurns.length - 1; k >= 0; k--) if (pendingTurns[k].qid === Number(msg.qid)) { i = k; break; }
+  if (i < 0) { // Fallback for items queued before qids existed.
+    const want = norm(String(msg.text || ''));
+    for (let k = pendingTurns.length - 1; k >= 0; k--) if (norm(pendingTurns[k].message || '') === want) { i = k; break; }
+  }
   if (i < 0) { out({ type: 'response', success: false, command: 'queue-op', error: 'that message is not in the queue' }); return; }
   const item = pendingTurns.splice(i, 1)[0];
   savePending();
@@ -3814,7 +3819,7 @@ async function sendPrompt(msg) {
     // (the phone's lightning button) stops the run, and that never reaches here: the bridge
     // aborts the run and delivers it through afterSettle.
     if (msg.queued) {
-      pendingTurns.push({ message: text, ...(images.length ? { images } : {}) });
+      pendingTurns.push({ message: text, ...(msg.qid != null ? { qid: msg.qid } : {}), ...(images.length ? { images } : {}) });
       savePending();
       debug(`queued while running (pending ${pendingTurns.length}): ${text.slice(0, 60)}`);
       return;
