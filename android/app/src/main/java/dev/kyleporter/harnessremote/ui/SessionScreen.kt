@@ -429,7 +429,78 @@ private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
     return out
 }
 
-private fun toolLabel(name: String) = name.replaceFirstChar { it.uppercase() }
+// Fancy human labels for tool rows (Kyle: never show the native function name). Past tense for
+// finished calls, present-tense noun phrase for the "Running …" status pill. Unknown names are
+// humanized (snake_case -> Title Case) so a new harness tool still reads cleanly.
+private fun toolKey(name: String) = name.lowercase().replace('-', '_').replace(' ', '_')
+private fun toolHumanized(name: String) =
+    toolKey(name).split('_').filter { it.isNotEmpty() }.joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }.ifBlank { "Tool" }
+private fun toolFancyLabel(name: String): String = when (toolKey(name)) {
+    "run_shell", "shell_command", "bash", "run_bash", "shell" -> "Ran Shell Command"
+    "run_python", "python" -> "Ran Python"
+    "read_file_lines", "read_file_chars", "read_file", "read", "cat" -> "Read a File"
+    "edit_file_tool", "replace_file", "edit", "multiedit", "multi_edit" -> "Edited a File"
+    "write_file", "write" -> "Wrote a File"
+    "search_file_line", "find_files", "grep", "glob", "search", "find" -> "Searched"
+    "list_dir", "ls", "list" -> "Listed a Folder"
+    "copy" -> "Copied a File"
+    "delete", "rm", "remove" -> "Deleted a File"
+    "move" -> "Moved a File"
+    "create_folder", "mkdir" -> "Created a Folder"
+    "call_mcp_tool" -> "Called an MCP Tool"
+    "get_mcp_info", "get_mcp_tools_info" -> "Looked Up an MCP Tool"
+    "bionic_tool" -> "Used a Bionic Tool"
+    "attach_file" -> "Attached a File"
+    "open_url_in_app_browser", "web_fetch", "webfetch" -> "Opened a Page"
+    "open_file_in_side_editor" -> "Opened a File"
+    "spawn_subagent", "task" -> "Started a Subagent"
+    "get_scratchpad_folder" -> "Got a Scratchpad Folder"
+    "request_readonly_access", "request_read_write_access" -> "Asked for File Access"
+    "get_current_datetime", "datetime" -> "Checked the Time"
+    "http_request" -> "Made an HTTP Request"
+    "web_search", "websearch" -> "Searched the Web"
+    "todowrite", "todo_write" -> "Updated the Plan"
+    "skill" -> "Used a Skill"
+    "notebookedit", "notebook_edit" -> "Edited a Notebook"
+    "view_images", "viewimages", "view_image" -> "Viewed Images"
+    "tool" -> "Ran a Tool"
+    else -> toolHumanized(name)
+}
+private fun toolRunningLabel(name: String): String = when (toolKey(name)) {
+    "run_shell", "shell_command", "bash", "run_bash", "shell" -> "Shell Command"
+    "run_python", "python" -> "Python"
+    "read_file_lines", "read_file_chars", "read_file", "read", "cat" -> "Reading a File"
+    "edit_file_tool", "replace_file", "edit", "multiedit", "multi_edit" -> "Editing a File"
+    "write_file", "write" -> "Writing a File"
+    "search_file_line", "find_files", "grep", "glob", "search", "find" -> "Searching"
+    "list_dir", "ls", "list" -> "Listing a Folder"
+    "copy" -> "Copying a File"
+    "delete", "rm", "remove" -> "Deleting a File"
+    "move" -> "Moving a File"
+    "create_folder", "mkdir" -> "Creating a Folder"
+    "call_mcp_tool" -> "MCP Tool"
+    "get_mcp_info", "get_mcp_tools_info" -> "MCP Lookup"
+    "bionic_tool" -> "Bionic Tool"
+    "attach_file" -> "Attaching a File"
+    "open_url_in_app_browser", "web_fetch", "webfetch" -> "Opening a Page"
+    "open_file_in_side_editor" -> "Opening a File"
+    "spawn_subagent", "task" -> "Subagent"
+    "get_scratchpad_folder" -> "Scratchpad"
+    "request_readonly_access", "request_read_write_access" -> "File Access"
+    "get_current_datetime", "datetime" -> "Time"
+    "http_request" -> "HTTP Request"
+    "web_search", "websearch" -> "Web Search"
+    "todowrite", "todo_write" -> "Plan"
+    "skill" -> "Skill"
+    "notebookedit", "notebook_edit" -> "Notebook"
+    "view_images", "viewimages", "view_image" -> "Viewed Image"
+    "tool" -> "Tool"
+    else -> toolHumanized(name)
+}
+// view_images results are lifted as Viewed Image chips; the tool row itself is noise. Hidden
+// only when it succeeded — a failed view still shows (as "Viewed Images") so the error isn't lost.
+private fun isHiddenViewImages(item: Item.Tool): Boolean =
+    !item.isError && toolKey(item.name) in setOf("view_images", "viewimages", "view_image")
 
 // Parsed transcripts of recently opened chats, so reopening one paints instantly instead of a black
 // flash while the history re-parses. Main-thread only (composition reads, a LaunchedEffect writes);
@@ -987,7 +1058,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
 
     val activity = when (val last = items.lastOrNull()) {
-        is Item.Tool -> if (last.result == null) "Running ${toolLabel(last.name)}" else null
+        is Item.Tool -> if (last.result == null) "Running ${toolRunningLabel(last.name)}" else null
         is Item.Thinking -> "Thinking"
         is Item.Assistant -> "Writing"
         else -> null
@@ -1671,7 +1742,7 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
             }
         }
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift)
-        is Item.Tool -> ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
+        is Item.Tool -> if (!isHiddenViewImages(item)) ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer, onBlockShift = onBlockShift)
         is Item.Review -> ReviewLine(item)
         is Item.Output -> {
@@ -1875,22 +1946,34 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     }
     val lines = live.result?.trimEnd()?.lines().orEmpty()
     val fullText = lines.joinToString("\n")
+    // Fancy label + one-line detail (the first summary line: a path, url, query, or first
+    // command line). The raw function name and the full args/result live only in the
+    // expanded view, below (Kyle: clean output, tap to see what actually happened).
+    val detail = live.summary.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
     // Collapsed by default. Tool results often arrive as ONE long JSON line, so clip
     // by line count AND by character count; tap to expand, tap again to collapse.
+    // A short result still expands when there are args worth showing.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = long) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
-        Row {
+    val expandable = long || (!running && live.summary.isNotBlank())
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp).clickable(enabled = expandable) { anchor.arm(); expanded = !expanded; onHeightChange() }) {
+        Row(verticalAlignment = Alignment.Top) {
             Dot(dot, Modifier.padding(top = 6.dp))
-            Text(
-                buildString {
-                    append(toolLabel(item.name))
-                    if (live.summary.isNotBlank()) append("(").append(live.summary).append(")")
-                },
-                color = OffWhite, fontFamily = Mono, fontSize = 13.sp, fontWeight = FontWeight.Medium,
-                maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis,
-            )
+            Column {
+                Text(toolFancyLabel(item.name), color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                if (detail.isNotEmpty() && !expanded) {
+                    Text(detail, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
         live.review?.let { ReviewLine(it) }
+        if (expanded && live.summary.isNotBlank()) {
+            Row(Modifier.padding(start = 18.dp)) {
+                Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
+                SelectionContainer {
+                    Text(live.summary, color = Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp)
+                }
+            }
+        }
         Row(Modifier.padding(start = 18.dp)) {
             Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
             val body = when {
