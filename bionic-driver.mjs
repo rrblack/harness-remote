@@ -1067,7 +1067,9 @@ function liftViewedImages(toolName, text, emit) {
     if (m) name = m[1].trim();
     if (!name) name = p.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
     out({ type: 'viewed_image', path: p });
-    emit(`![${name}](${p})`);
+    // The `viewed:` sentinel marks this as a view_images lift (not an agent-written embed),
+    // so the phone renders a compact "Viewed Image" chip instead of a full-width picture.
+    emit(`![viewed:${name}](${p})`);
   }
 }
 

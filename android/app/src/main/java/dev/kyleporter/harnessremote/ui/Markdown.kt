@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Visibility
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -59,6 +60,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.CornerRadius
@@ -102,6 +104,10 @@ private sealed interface Block {
     data class Image(val alt: String, val url: String) : Block
     /** A video in the chat (`![alt](url.mp4)`): rendered inline with a player, tap expands full-screen. */
     data class Video(val alt: String, val url: String) : Block
+    /** A file the agent viewed with view_images, lifted into the transcript by the driver: a compact
+     *  "Viewed Image" chip instead of a full-width inline picture (Kyle: the inline render took
+     *  over the screen). Tap fetches the file and opens the full-screen viewer. */
+    data class ViewedImage(val name: String, val url: String) : Block
     /** GFM pipe table: header cells + body rows (cells are padded to a common width at render time). */
     data class Table(val header: List<String>, val rows: List<List<String>>) : Block
 }
@@ -132,6 +138,15 @@ private fun looksLikeRealMediaUrl(url: String): Boolean =
 // keeps its name: the suffix there precedes the extension, not follows it).
 private val dimensionSuffixRe = Regex("^(.+\\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mkv))\\s*\\(\\d+[\u00D7x]\\d+\\)$", RegexOption.IGNORE_CASE)
 private fun stripDimensionSuffix(url: String): String = dimensionSuffixRe.matchEntire(url)?.groupValues?.get(1) ?: url
+
+// A lifted view_images embed (driver emits `![viewed:name](path)`; history lifted before the
+// sentinel existed used the plain `![name](path)`): a local-file embed whose alt is exactly the
+// file's basename. Agent-written embeds keep arbitrary alt text and stay inline pictures.
+private fun isViewedLift(alt: String, url: String): Boolean {
+    if (!Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) && !url.startsWith("file://", ignoreCase = true)) return false
+    val base = url.substringBefore('?').substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
+    return alt.trim().equals(base, ignoreCase = true)
+}
 
 private val placeholderMediaIdRe = Regex("^(?:id|ids|xxx|foo|bar|baz|abc|def|example|examples|placeholder|token|uuid|guid|sha|hash|test|tmp|temp|sample|your[-_]?id)$", RegexOption.IGNORE_CASE)
 
@@ -264,8 +279,13 @@ private fun parseBlocks(md: String): List<Block> {
                         }
                         endPara()
                         val embedUrl = stripDimensionSuffix(m.groupValues[2])
-                        if (BridgeClient.isVideoUrl(embedUrl)) out += Block.Video(m.groupValues[1], embedUrl)
-                        else out += Block.Image(m.groupValues[1], embedUrl)
+                        val alt = m.groupValues[1]
+                        when {
+                            alt.startsWith("viewed:") -> out += Block.ViewedImage(alt.removePrefix("viewed:"), embedUrl)
+                            isViewedLift(alt, embedUrl) -> out += Block.ViewedImage(alt, embedUrl)
+                            BridgeClient.isVideoUrl(embedUrl) -> out += Block.Video(alt, embedUrl)
+                            else -> out += Block.Image(alt, embedUrl)
+                        }
                         pos = m.range.last + 1
                     }
                     if (pos < line.length) {
@@ -382,6 +402,32 @@ private fun InlineMd(
 ) {
     val annotated = remember(text, onLink != null) { inlineMarkdown(text, onLink = onLink) }
     Text(annotated, color = color, fontSize = fontSize, modifier = modifier, fontWeight = fontWeight, fontStyle = fontStyle, lineHeight = lineHeight ?: TextUnit.Unspecified)
+}
+
+/**
+ * Compact row for a file the agent viewed with view_images: an eye and "Viewed Image" in
+ * italic, tap fetches the file over the bridge and opens the full-screen viewer. Nothing is
+ * fetched until tapped, so a long run of viewed frames costs one line each.
+ */
+@Composable
+private fun ViewedImageChip(name: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit) {
+    val scope = rememberCoroutineScope()
+    Row(
+        Modifier.fillMaxWidth().clickable {
+            if (client != null && cacheDir != null) {
+                scope.launch {
+                    val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
+                    if (f != null) onOpen(url, f)
+                }
+            }
+        }.padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(Icons.Filled.Visibility, "Viewed image", tint = Gray, modifier = Modifier.size(15.dp))
+        Text("Viewed Image", color = OffWhite, fontSize = 13.sp, fontStyle = FontStyle.Italic)
+        if (name.isNotBlank()) Text(name, color = Gray, fontSize = 12.sp)
+    }
 }
 
 /**
@@ -1198,6 +1244,7 @@ fun MarkdownText(
                     }
                 }
                 is Block.Image -> MarkdownImage(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage) { f, bytes, name -> onSaveMedia(f, bytes, name) }
+                is Block.ViewedImage -> ViewedImageChip(b.name, b.url, imageClient, imageSessionId, imageCacheDir, onOpenImage)
                 is Block.Video -> MarkdownVideo(b.alt, b.url, imageClient, imageSessionId, imageCacheDir, onOpenVideo) { f, name -> onSaveMedia(f, null, name) }
                 Block.Rule -> Box(Modifier.fillMaxWidth().height(1.dp).background(SurfaceHigh))
             }
