@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.71';
+const VERSION = '1.5.72';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -3518,7 +3518,7 @@ const FILES_SKIP_DIRS = new Set(['.git', '.gradle', '.kotlin', '.idea', 'node_mo
 const FILES_MAX = 500; // what the phone shows: the FILES_MAX NEWEST files, whatever folder they live in
 const FILES_WALK_MAX = 20000; // safety net while collecting, so a pathological tree cannot exhaust memory
 const FILES_DEPTH = 6;
-const FILE_DOWNLOAD_MAX = 256 * 1024 * 1024; // keep in step with the GET /file cap
+const FILE_DOWNLOAD_MAX = 10 * 1024 * 1024 * 1024; // keep in step with the GET /file cap (and DOWNLOAD_MAX_BYTES in the app)
 function listSessionFiles(s) {
   let root = null;
   if (s.harness === 'bionic' && s.bionicProject) {
@@ -3749,7 +3749,7 @@ async function routeRequest(req, res) {
     let st;
     try { st = fs.statSync(real); } catch { return json(res, 404, { error: 'No such file' }); }
     if (st.isDirectory()) return json(res, 400, { error: 'That is a folder, not a file' });
-    if (st.size > 256 * 1024 * 1024) return json(res, 413, { error: 'That file is over 256 MB; open it on the computer' });
+    if (st.size > FILE_DOWNLOAD_MAX) return json(res, 413, { error: `That file is over ${humanSize(FILE_DOWNLOAD_MAX)}; open it on the computer` });
     const ext = path.extname(real).toLowerCase();
     const MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.json': 'application/json', '.csv': 'text/csv; charset=utf-8', '.html': 'text/html; charset=utf-8', '.xml': 'application/xml', '.zip': 'application/zip', '.apk': 'application/vnd.android.package-archive' };
     // Videos are served as a keyframe-dense re-encode when one is cached or can be made
