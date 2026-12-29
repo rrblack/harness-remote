@@ -2327,6 +2327,10 @@ const GH_HOSTS = new Set(['github.com', 'api.github.com', 'uploads.github.com'])
 // keeps the GitHub rules unchanged. Variable/unreadable hosts are still denied (httpTarget returns null for those).
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const LOOPBACK_PORTS = new Set(['8080', '8188', '7860']); // 7860 = old Forge API (options/clip skip), Kyle-approved 2026-12-25
+// KyleNAS (Kyle-approved 2026-12-29): his TerraMaster at 192.168.1.2. Only the *arr / Seerr API
+// ports over the LAN may be written; every other host/port keeps the GitHub rules unchanged.
+const NAS_HOSTS = new Set(['192.168.1.2']);
+const NAS_PORTS = new Set(['9696', '7878', '8989', '6969', '5055']); // Prowlarr, Radarr, Sonarr, Whisparr, Jellyseerr
 const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
 const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
 const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -2391,6 +2395,7 @@ function httpTarget(url) {
 function targetProblem(t) {
   if (!t) return 'the target is not readable from the command (variable or unknown remote)';
   if (LOOPBACK_HOSTS.has(t.host) && LOOPBACK_PORTS.has(String(t.port || ''))) return ''; // Kyle's local services (basalt/ComfyUI)
+  if (NAS_HOSTS.has(t.host) && NAS_PORTS.has(String(t.port || ''))) return ''; // KyleNAS *arr/Seerr APIs (Kyle-approved 2026-12-29)
   if (t.insecure) return 'not https';
   if (!GH_HOSTS.has(t.host) || t.port) return `host ${t.host}${t.port ? `:${t.port}` : ''} is not GitHub`;
   if (!t.owner) return `${t.host} target is not a repo path`;

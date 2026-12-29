@@ -2522,7 +2522,7 @@ async function handleUpload(req, res, url) {
   return json(res, 200, { ok: true, finalized: true, file: { id, name, size: rec.received } });
 }
 
-function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = []) {
+function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = [], cid = '') {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
   const running = procs.get(s.id);
@@ -2549,7 +2549,9 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     }
   }
   const photoInfo = photoFiles.length ? { photos: photoFiles.map((p) => path.basename(p)) } : {};
-  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...photoInfo, ...fileInfo, ...extra });
+  // The cid lets the phone drop its dimmed "sending..." bubble the moment this event arrives, instead of
+  // waiting for the send ack: this event is broadcast before the ack, so without it both bubbles can paint.
+  const userEvent = (extra) => ({ kind: 'user', text: typed, ...(thumbs.length ? { thumbs } : {}), ...photoInfo, ...fileInfo, ...(cid ? { cid } : {}), ...extra });
   if (h.mode === 'rpc') {
     const p = running || startProcess(s, h, null);
     if (!p) return;
@@ -3346,7 +3348,7 @@ async function handle(c, raw) {
         const cid = typeof msg.cid === 'string' ? msg.cid.slice(0, 64) : '';
         // A phone that lost the connection mid-send retries with the same cid; don't run the message twice.
         if (cid && s.recentCids?.includes(cid)) return reply({ t: 'ok', duplicate: true });
-        sendToSession(s, text, images, thumbs, msg.interrupt === true, files);
+        sendToSession(s, text, images, thumbs, msg.interrupt === true, files, cid);
         if (cid) s.recentCids = [...(s.recentCids || []).slice(-49), cid];
         return reply({ t: 'ok' });
       }

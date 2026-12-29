@@ -150,6 +150,8 @@ data class BridgeEvent(
     val photos: List<String> = emptyList(),
     /** Bionic entry id of a user message, so a revert can target it exactly (empty when unknown). */
     val entryId: String = "",
+    /** Send id of a user message sent from this phone (empty for other sources / old bridges). */
+    val cid: String = "",
 )
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
@@ -351,6 +353,7 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     fileSizes = o.optJSONArray("fileSizes").let { a -> if (a == null) emptyList() else (0 until a.length()).map { a.optLong(it) } },
     photos = o.optJSONArray("photos").strings(),
     entryId = o.str("entryId"),
+    cid = o.str("cid"),
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)

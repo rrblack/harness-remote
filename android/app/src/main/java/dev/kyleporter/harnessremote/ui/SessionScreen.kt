@@ -718,6 +718,27 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
     LaunchedEffect(events, interactive, id) {
         if (events.isEmpty()) return@LaunchedEffect
+        // Fast path: a single appended user event (a send) folds synchronously on the main
+        // thread, so the confirmed bubble lands in the same frame turn as the outbox entry
+        // dropping. The async build below used to lag that removal by a Dispatchers.Default
+        // round-trip, leaving 2 frames with NO bubble (content jumps up, then back down) —
+        // the send flicker in Kyle's recording. One event's incremental build is microseconds.
+        if (buildLock.tryLock()) {
+            val prevEvents = itemsCache.prev
+            if (prevEvents != null && events.size == prevEvents.size + 1 &&
+                events.subList(0, prevEvents.size) == prevEvents && events.last().kind == "user"
+            ) {
+                val full = itemsCache.build(events, interactive)
+                buildLock.unlock()
+                if (full.isNotEmpty()) {
+                    shown = full
+                    SessionTranscriptCache.put(id, full)
+                    hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, full) }
+                }
+                return@LaunchedEffect
+            }
+            buildLock.unlock()
+        }
         val full = buildLock.withLock { withContext(Dispatchers.Default) { itemsCache.build(events, interactive) } }
         if (full.isEmpty()) return@LaunchedEffect
         shown = full
@@ -1382,10 +1403,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             photos.clear()
                             files.clear()
                             // Sending re-arms following: scroll back to the latest message
-                            // (replaces the 1.6.125 stay-put behavior). The items-keyed pin
-                            // re-pins once the new bubble lands.
+                            // (replaces the 1.6.125 stay-put behavior). The unsent-keyed pin
+                            // re-pins as soon as the outbox entry lands; a second scroll launch
+                            // here raced it and double-pinned on send.
                             follow = true
-                            scope.launch { if (items.isNotEmpty()) scrollToBottom() }
                             act {
                                 try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                             }
@@ -1401,9 +1422,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         setInput("")
                         photos.clear()
                         files.clear()
-                        // Sending re-arms following: scroll back to the latest message.
+                        // Sending re-arms following: scroll back to the latest message. The
+                        // unsent-keyed pin re-pins as soon as the outbox entry lands.
                         follow = true
-                        scope.launch { if (items.isNotEmpty()) scrollToBottom() }
                         act {
                             try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
                         }

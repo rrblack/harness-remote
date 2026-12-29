@@ -224,6 +224,13 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             "event" -> {
                 val id = o.str("id")
                 val ev = parseEvent(o.getJSONObject("ev"))
+                // A user event for a message this phone just sent arrives before the send ack, so drop
+                // its dimmed "sending..." bubble now: otherwise the confirmed bubble and the unsent
+                // one paint stacked for a frame, then one vanishes (the send flicker). flushOutbox's
+                // removal after the ack then finds nothing and is a no-op.
+                if (ev.kind == "user" && ev.cid.isNotEmpty()) {
+                    outbox.value = outbox.value.filterNot { it.cid == ev.cid && it.sessionId == id }
+                }
                 if (ev.kind == "toolres") progressFlows[id]?.let { it.value = it.value - ev.toolId }
                 val flow = eventFlows[id] ?: return
                 val cur = flow.value
@@ -502,9 +509,10 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             }
             val sentCid = next.cid
             uploadProgress.update { it - sentCid }
-            val wasQueued = outbox.value.any { it.cid == sentCid }
+            // The entry may already be gone: a user event carrying the cid removes it before the ack.
+            // Either way the send is settled (sent or refused), so give back the file permissions.
             outbox.value = outbox.value.filterNot { it.cid == sentCid }
-            if (wasQueued) releaseFiles(next)
+            releaseFiles(next)
         }
     }
 
