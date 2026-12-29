@@ -66,6 +66,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -223,6 +224,19 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         sessions.map { ChatRow.Bridge(key = it.id, s = it) } + desktop
     }
     val rows = remember(allRows, chatFilter) { allRows.applyChatFilter(chatFilter, System.currentTimeMillis()) }
+
+    // Preload every bridge chat already in the viewport: their history lands in the event flows
+    // before a tap, so opening one paints instantly instead of waiting on the history round trip
+    // (slowest on mobile data). Only bridge rows: desktop-only chats need a bionicOpen first.
+    val visibleBridgeIds by remember { derivedStateOf {
+        if (tab != 0) emptyList() else listState.layoutInfo.visibleItemsInfo
+            .mapNotNull { rows.getOrNull(it.index) as? ChatRow.Bridge }
+            .map { it.s.id }
+    } }
+    LaunchedEffect(visibleBridgeIds, conn) {
+        if (conn != ConnState.Connected) return@LaunchedEffect
+        visibleBridgeIds.forEach { client.prefetch(it) }
+    }
     val filterOptions = remember(allRows, harnessNames, bionicCatalog) {
         val projectNames = bionicCatalog?.projects?.associate { it.id to it.name }.orEmpty()
         // Built-in projects the driver hides from the catalog (Orchestration) still show up on

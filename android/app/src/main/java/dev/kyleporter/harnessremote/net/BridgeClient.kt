@@ -289,6 +289,20 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     fun activity(id: String): StateFlow<Activity?> = activityFlows.getOrPut(id) { MutableStateFlow(null) }
 
+    fun isSynced(id: String): Boolean = id in synced
+
+    private val prefetching = HashSet<String>()
+
+    /** Fetches a chat's history in the background (no-op while it is already synced or in flight),
+     *  so opening a row from the list paints from the event flow instead of waiting on history. */
+    fun prefetch(id: String) {
+        if (id in synced || !prefetching.add(id)) return
+        scope.launch {
+            try { subscribe(id) } catch (_: Exception) { /* the row's own subscribe retries on open */ }
+            finally { prefetching.remove(id) }
+        }
+    }
+
     suspend fun subscribe(id: String) {
         subscribed.add(id)
         val flow = eventFlows.getOrPut(id) { MutableStateFlow(emptyList()) }
