@@ -843,6 +843,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var mediaSave by remember { mutableStateOf<MediaSave?>(null) } // the long-press save menu on a chat media
     var pendingSave by remember { mutableStateOf<MediaSave?>(null) } // the save waiting on the system's location picker
     var showSettings by remember { mutableStateOf(false) }
+    var showSlashHelp by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     var forkTarget by remember { mutableStateOf<Item.Assistant?>(null) } // the fork icon opens this dialog first; the fork runs only on confirm
     val snackbar = remember { SnackbarHostState() }
@@ -1007,6 +1008,39 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         scope.launch {
             error = null
             try { block() } catch (e: Exception) { error = e.message }
+        }
+    }
+
+    // Tapping a slash command: app commands run at once through the bridge calls that already exist;
+    // harness commands go into the composer for the harness/model to interpret, like typing them on the PC.
+    val onSlashPick: (SlashCommand) -> Unit = { cmd ->
+        if (cmd.action == null) {
+            setInput("/${cmd.name}" + if (cmd.takesArgs) " " else "", cursorToEnd = true)
+            composerFocus.requestFocus()
+        } else {
+        setInput("")
+        when (cmd.action) {
+            SlashAction.STOP -> if (session?.busy == true) act { client.stop(id) } else scope.launch { snackbar.showSnackbar("Nothing is running") }
+            SlashAction.NEW -> hub.route.value = Route.NewSession
+            SlashAction.MODEL, SlashAction.EFFORT -> showSettings = true
+            SlashAction.FORK -> {
+                val s = sessions.find { it.id == id }
+                val project = s?.bionicProject.orEmpty()
+                val chat = s?.bionicSession.orEmpty()
+                if (project.isBlank() || chat.isBlank()) error = "This chat is not attached to Bionic yet"
+                else act { hub.route.value = Route.Session(client.bionicForkChat(project, chat, "", "").id) }
+            }
+            SlashAction.SIDE -> act { hub.route.value = Route.Session(client.bionicSideChat(id).id) }
+            SlashAction.RENAME -> renaming = true
+            SlashAction.DELETE -> confirmDelete = true
+            SlashAction.HELP -> showSlashHelp = true
+            SlashAction.STATUS -> scope.launch {
+                snackbar.showSnackbar(
+                    listOfNotNull(session?.model?.ifBlank { null }, session?.thinking?.ifBlank { null }?.let { "effort $it" }, "state ${session?.state ?: "idle"}").joinToString(" · ").ifBlank { "No session info yet" }
+                )
+            }
+            SlashAction.CLEAR -> { /* draft already cleared above */ }
+        }
         }
     }
 
@@ -1353,6 +1387,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
             }
 
+            // Slash-command autocomplete: a bare /token at the cursor end pulls up the harness's
+            // commands and narrows them as more is typed (SlashCommands.kt).
+            val slashQ = slashQuery(input, composerSel.selection.end)
+            if (slashQ != null) {
+                val matches = filterSlashCommands(slashCommandsFor(harness?.id), slashQ).take(8)
+                if (matches.isNotEmpty()) {
+                    SlashCommandMenu(matches, onSlashPick, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp))
+                }
+            }
             Row(
                 Modifier.fillMaxWidth().background(Surface).navigationBarsPadding().padding(8.dp),
                 verticalAlignment = Alignment.Bottom,
@@ -1432,6 +1475,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (canSend) Red else Gray) }
             }
         }
+    }
+
+    if (showSlashHelp) {
+        SlashHelpDialog(slashCommandsFor(harness?.id)) { showSlashHelp = false }
     }
 
     if (showSettings && session != null && harness != null) {
