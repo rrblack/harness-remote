@@ -1164,6 +1164,7 @@ function isOwn(t) {
 const run = {
   gen: 0,             // bumps per run, so late callbacks from an earlier run are ignored
   active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false,
+  sawModelCall: false, callProduced: false, // the last model call produced a delta or a tool call
   parts: new Map(),   // partIndex -> { type, uid, name } for the message being generated
   tools: new Map(),   // uniqueToolCallId -> { name, args, result, isError, durationMs, started, ended }
   abortTimer: null, idleTimer: null,
@@ -1174,7 +1175,7 @@ function startRun() {
   clearTimeout(run.idleTimer);
   clearTimeout(run.abortTimer);
   run.gen++;
-  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false });
+  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false, sawModelCall: false, callProduced: false });
   run.parts.clear();
   out({ type: 'agent_start' });
   out({ type: 'turn_start' });
@@ -1183,6 +1184,13 @@ function startRun() {
 // Exactly one agent_settled per run.
 function settle(aborted) {
   if (!run.active) return;
+  // A model call that started but produced nothing and reported no error (e.g. the upstream
+  // answered 402 and Bionic only showed it in its UI, settling back to idle with no transcript
+  // entry): say so, or the phone reports the turn as done with no error in sight.
+  if (run.sawModelCall && !run.callProduced && !run.errorReported && !aborted && !run.interrupting) {
+    run.errorReported = true;
+    fail('model', 'The model call returned no response (the upstream may have rejected it \u2014 e.g. a 402 or 503). Check the Bionic app for the exact error, then send again.');
+  }
   clearTimeout(run.abortTimer);
   clearTimeout(run.idleTimer);
   for (const [uid, t] of run.tools) {
@@ -1215,7 +1223,7 @@ function settle(aborted) {
 
 // [t] is the Bionic entry's createdTimestamp, carried so replayed history stamps messages with when
 // they were really sent; live streaming leaves it off and the bridge stamps its own clock.
-const delta = (type, text, t) => { if (text && run.active) { run.streamed = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text }, ...(t ? { ts: t } : {}) }); } };
+const delta = (type, text, t) => { if (text && run.active) { run.streamed = true; run.callProduced = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text }, ...(t ? { ts: t } : {}) }); } };
 
 function startTool(uid, name, args) {
   if (!run.active) return;
@@ -1793,10 +1801,13 @@ function onPacket(m) {
     case 'modelCallStarted':
       run.parts.clear();
       run.streamed = false;
+      run.sawModelCall = true;
+      run.callProduced = false;
       if (run.active) out({ type: 'turn_start' });
       return;
     case 'ngUpdate': return onUpdate(m.update || {});
     case 'toolCallStarted': {
+      run.callProduced = true;
       const t = run.tools.get(m.uniqueToolCallId);
       startTool(m.uniqueToolCallId, m.name, t && t.args);
       return;
@@ -1874,7 +1885,15 @@ function onEntry(e) {
       liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
       liftViewedImages(t.name, t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
     }
-  } else if (msg.role === 'assistant' && run.active && !run.streamed && !e.hidden) {
+  } else if (msg.role === 'assistant' && run.active && !e.hidden) {
+    // An errored model call (e.g. a 402 from the upstream) may land here as an assistant entry with
+    // no usable parts while the run returns to idle: forward the error or the phone never sees it.
+    const err = typeof msg.error === 'string' ? msg.error
+      : msg.error && (msg.error.message || msg.error.code)
+      || msg.errorMessage
+      || (msg.stopReason === 'error' ? 'the model call failed' : '');
+    if (err && !run.errorReported) { run.errorReported = true; fail('model', err); return; }
+    if (run.streamed) return;
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
     for (const p of msg.parts || []) {
       if (p.type === 'reasoning') delta('thinking_delta', p.text || (p.summary || []).join('\n'));

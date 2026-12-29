@@ -1592,6 +1592,9 @@ function summary(s) {
     preview: clipText(last.text, 160, true),
     summary: s.summary || '',
     reply: last.kind === 'text' || last.kind === 'out' ? last.text.slice(0, 1500) : '',
+    // The most recent of text/out/err decides whether the turn ended in an error, so the phone
+    // can notify "hit an error" instead of "is done" when a model call fails (e.g. a 402).
+    lastError: (() => { for (let i = s.events.length - 1; i >= 0; i--) { const e = s.events[i]; if (e.kind === 'err') return stripAnsi(e.text || '').trim().slice(0, 600); if (e.kind === 'text' || e.kind === 'out') return ''; } return ''; })(),
     ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
     bionicProject: b?.project || '', bionicSession: b?.sessionId || '',
   };

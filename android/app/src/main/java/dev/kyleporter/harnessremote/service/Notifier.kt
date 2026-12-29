@@ -56,6 +56,9 @@ class Notifier(private val context: Context) {
             if (prev.state == s.state || foreground) continue
             val (title, body) = when {
                 s.state == "waiting" -> waitingText(s)
+                // A turn that ended in a model error (e.g. a 402) is not "done": say so, with the error.
+                prev.busy && s.state == "idle" && s.lastError.isNotBlank() -> "${s.title} hit an error" to
+                    s.lastError.lines().first().removePrefix("⚠").trim().ifBlank { "The model call failed. Tap to see it." }
                 // Body is the agent's last text reply only. The preview fallback used to leak the
                 // last tool command (e.g. a shell grep) when the turn ended mid-tool with no reply.
                 prev.busy && s.state == "idle" -> "${s.title} is done" to

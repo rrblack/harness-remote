@@ -98,6 +98,8 @@ data class SessionSummary(
     /** One-line AI summary of what the chat is about ("" until the bridge generates one). */
     val summary: String = "",
     val reply: String = "",
+    /** The turn's last error (e.g. a 402 from the upstream), or "" when it ended normally. */
+    val lastError: String = "",
     val ask: String = "",
     /** Other bridge sessions on the same Bionic chat, left out of the list (the bridge shows one per chat). */
     val aliases: List<String> = emptyList(),
@@ -314,6 +316,7 @@ fun parseSession(o: JSONObject) = SessionSummary(
     preview = o.str("preview"),
     summary = o.str("summary"),
     reply = o.str("reply"),
+    lastError = o.str("lastError"),
     ask = o.str("ask"),
     aliases = o.optJSONArray("aliases")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optString(i).ifBlank { null } } }.orEmpty(),
     bionicProject = o.str("bionicProject"),
