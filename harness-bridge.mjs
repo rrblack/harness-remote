@@ -3520,8 +3520,7 @@ function fileScopeDirs() {
 // first, capped in count and depth so a big tree stays cheap. Same limits as GET /file: never a drive root
 // or the user folder (a Bionic chat whose project folder is missing falls back to home).
 const FILES_SKIP_DIRS = new Set(['.git', '.gradle', '.kotlin', '.idea', 'node_modules', '__pycache__', '.venv', 'venv']);
-const FILES_MAX = 500; // what the phone shows: the FILES_MAX NEWEST files, whatever folder they live in
-const FILES_WALK_MAX = 20000; // safety net while collecting, so a pathological tree cannot exhaust memory
+const FILES_WALK_MAX = 100000; // safety net while collecting, so a pathological tree cannot exhaust memory; no display cap: every file the walk finds is returned
 const FILES_DEPTH = 6;
 const FILE_DOWNLOAD_MAX = 10 * 1024 * 1024 * 1024; // keep in step with the GET /file cap (and DOWNLOAD_MAX_BYTES in the app)
 function listSessionFiles(s) {
@@ -3558,7 +3557,7 @@ function listSessionFiles(s) {
   };
   walk(root, 1);
   files.sort((a, b) => b.mtime - a.mtime);
-  return { root, files: files.slice(0, FILES_MAX) };
+  return { root, files };
 }
 
 // Bionic's file store: .internal/files/<first 2 chars of key>/<key>, the key looked up in the project's

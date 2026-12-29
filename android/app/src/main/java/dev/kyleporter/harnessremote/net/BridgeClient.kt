@@ -651,7 +651,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         }
     }
 
-    /** The files in session [id]'s folder on the computer (up to 500, newest first). */
+    /** The files in session [id]'s folder on the computer (all of them, newest first). */
     suspend fun sessionFiles(id: String): SessionFiles {
         val r = request("files", timeoutMs = 30_000) { put("id", id) }
         val a = r.optJSONArray("files")

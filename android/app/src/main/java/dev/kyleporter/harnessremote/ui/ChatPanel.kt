@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,12 +27,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -54,9 +61,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -156,6 +165,11 @@ fun ChatSidePanel(
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
     var loadedAt by remember(sessionId) { mutableStateOf(0L) } // wall clock of the last successful listing
     var viewLocal by remember { mutableStateOf<LocalFile?>(null) } // a saved text file open in the viewer
+    var query by remember(sessionId) { mutableStateOf("") } // artifacts search: filters by file name or path
+    val shownFiles = remember(files, query) {
+        val q = query.trim()
+        if (q.isEmpty()) files else files.filter { it.name.contains(q, ignoreCase = true) || it.path.contains(q, ignoreCase = true) }
+    }
     val downloads by DownloadManager.states.collectAsState()
     val storageGate = rememberStorageGate { lifeScope.launch { snackbar.showSnackbar("Storage permission is needed to save to Downloads") } }
     val slide = remember { Animatable(0f) }
@@ -243,7 +257,7 @@ fun ChatSidePanel(
                 .graphicsLayer { translationX = size.width * (1f - slide.value) }
                 .background(Surface)
                 .pointerInput(Unit) { detectTapGestures { } } // taps on the panel must not reach the scrim
-                .statusBarsPadding().navigationBarsPadding(),
+                .statusBarsPadding().navigationBarsPadding().imePadding(),
         ) {
             Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Chat options", color = OffWhite, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -256,6 +270,25 @@ fun ChatSidePanel(
                     Icon(Icons.Filled.Refresh, "Refresh files", tint = Gray, modifier = Modifier.size(20.dp))
                 }
             }
+            val focusManager = LocalFocusManager.current
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Search files…", color = Gray, fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Filled.Search, "Search files", tint = Gray, modifier = Modifier.size(20.dp)) },
+                trailingIcon = if (query.isNotEmpty()) {
+                    { IconButton(onClick = { query = "" }) { Icon(Icons.Filled.Clear, "Clear search", tint = Gray) } }
+                } else null,
+                singleLine = true,
+                maxLines = 1,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Red, unfocusedBorderColor = SurfaceHigh,
+                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                ),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            )
             if (root.isNotEmpty()) {
                 Text(
                     root, color = Gray, fontSize = 11.sp, fontFamily = Mono, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -265,7 +298,9 @@ fun ChatSidePanel(
             if (loadedAt > 0) {
                 val at = remember(loadedAt) { SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(loadedAt)) }
                 Text(
-                    if (loading) "Refreshing\u2026" else "${files.size} file${if (files.size == 1) "" else "s"}  \u00b7  updated $at",
+                    if (loading) "Refreshing\u2026"
+                    else if (query.isNotBlank()) "${shownFiles.size} of ${files.size} file${if (files.size == 1) "" else "s"}  \u00b7  updated $at"
+                    else "${files.size} file${if (files.size == 1) "" else "s"}  \u00b7  updated $at",
                     color = Gray, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
@@ -275,8 +310,9 @@ fun ChatSidePanel(
                     loading && files.isEmpty() -> Text("Listing files\u2026", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     loadError != null -> Text(loadError.orEmpty(), color = Red, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     files.isEmpty() -> Text("No files yet in this folder.", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
+                    shownFiles.isEmpty() -> Text("No files match \"${query.trim()}\".", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(16.dp))
                     else -> LazyColumn(Modifier.fillMaxSize()) {
-                        items(files, key = { it.path }) { f ->
+                        items(shownFiles, key = { it.path }) { f ->
                             val st = downloads[f.path]
                             val stale = isStale(f, st)
                             // A replaced file shows as new again (and downloads fresh on tap); otherwise a saved file is just Saved.
