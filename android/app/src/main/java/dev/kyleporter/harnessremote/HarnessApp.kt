@@ -9,7 +9,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.mutableStateListOf
+import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.BridgeClient
+import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.FileAttachment
 import dev.kyleporter.harnessremote.net.Photo
 import dev.kyleporter.harnessremote.net.Server
@@ -17,6 +19,8 @@ import dev.kyleporter.harnessremote.service.ConnectionService
 import dev.kyleporter.harnessremote.service.Notifier
 import dev.kyleporter.harnessremote.ui.clearTranscriptSeeds
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,6 +102,30 @@ class Hub(private val app: Application) {
     val homeTab = MutableStateFlow(0)
     /** The Bionic project/chat catalog, shared by the Chats flat list and the Projects tab so neither refetches on every visit. */
     val bionicCatalog = MutableStateFlow<dev.kyleporter.harnessremote.net.BionicCatalog?>(null)
+
+    private var catalogRefresh: Deferred<BionicCatalog?>? = null
+
+    /** One catalog refresh at a time: a second caller joins the in-flight refresh instead of racing
+     *  a second one-shot driver against Bionic's debug port (two concurrent bionic-lists measured
+     *  ~20% slower, and a refresh from each tab overlapped after the Chats spinner decoupled).
+     *  Applies the result to [bionicCatalog] itself; callers await for their spinner/failure state. */
+    fun refreshCatalog(client: BridgeClient, forceNames: Boolean = false): Deferred<BionicCatalog?> {
+        val existing = catalogRefresh
+        if (existing != null && !existing.isCompleted) return existing
+        val job = appScope.async {
+            runCatching {
+                if (forceNames) client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", true) }
+                else client.request("bionic-sync-names", timeoutMs = 45_000)
+            }
+            val parsed = parseBionicList(client.bionicList())
+            val catalog = parsed.copy(projects = parsed.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
+            bionicCatalog.value = catalog
+            catalog
+        }
+        catalogRefresh = job
+        job.invokeOnCompletion { if (catalogRefresh === job) catalogRefresh = null }
+        return job
+    }
 
     /** The effort level Kyle last picked for a model (New Session chips or a chat's settings), so a
      *  new chat preselects his usual effort instead of Bionic's default. Keyed by model: the effort

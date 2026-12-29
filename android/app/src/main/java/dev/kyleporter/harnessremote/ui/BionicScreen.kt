@@ -110,9 +110,10 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         scope.launch {
             do {
                 again = false
-                runCatching { parseBionicList(client.bionicList()) }
-                    // "No Project" sorts last; every named project keeps the bridge's recency order.
-                    .onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }); loadFailed = false }
+                // Joins a catalog refresh already in flight (e.g. from the Chats tab) instead of
+                // racing a second one-shot driver against Bionic's debug port.
+                runCatching { hub.refreshCatalog(client).await() }
+                    .onSuccess { loadFailed = false }
                     .onFailure { loadFailed = true; say(it.message ?: "Could not read Bionic's chats") }
             } while (again)
             loading = false

@@ -175,7 +175,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
     fun loadBionicCatalog() {
         if (!bionic || conn != ConnState.Connected) return
-        scope.launch { runCatching { parseBionicList(client.bionicList()) }.onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }) } }
+        scope.launch { runCatching { hub.refreshCatalog(client).await() } }
     }
     // Pull-to-refresh (and the top-bar button): re-pull the bridge session list and the Bionic
     // catalog in parallel, so the wait is the slowest one (the catalog driver run), not the sum
@@ -187,18 +187,15 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         if (conn != ConnState.Connected) { client.reconnectNow(); return }
         refreshing = true
         scope.launch {
-            val listJob = async { runCatching { client.request("list") } }
-            val catalogJob = if (bionic) async {
-                runCatching {
-                    if (forceNames) client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", true) }
-                    else client.request("bionic-sync-names", timeoutMs = 45_000)
-                }
-                runCatching { parseBionicList(client.bionicList()) }
-                    .onSuccess { hub.bionicCatalog.value = it.copy(projects = it.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 }) }
-            } else null
-            listJob.await()
-            catalogJob?.await()
+            // The spinner tracks the session list (the thing being refreshed): it lands in ~16 ms.
+            // The Bionic catalog (sync-names + bionic-list, ~1.5 s each) finishes behind it in
+            // parallel, so the pull is a quick spin like Projects instead of waiting on both.
+            runCatching { client.request("list") }
             refreshing = false
+            if (!bionic) return@launch
+            // Behind the spinner: joins any catalog refresh already in flight (e.g. from Projects)
+            // instead of racing a second one-shot driver against Bionic's debug port.
+            runCatching { hub.refreshCatalog(client, forceNames).await() }
         }
     }
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
