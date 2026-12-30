@@ -117,6 +117,10 @@ class Hub(private val app: Application) {
      *  One slot per tab: the two lists share no rows, so a shared slot restored the wrong index. */
     var overviewScrollChats: Pair<Int, Int>? = null
     var overviewScrollProjects: Pair<Int, Int>? = null
+    // Chat id the overview was just left for, captured on dispose (the route is already the
+    // Session by then). On return, if that chat is now running it sits pinned at the top, so
+    // the saved scroll index points at the wrong rows: the overview goes to the top instead.
+    var returnedFromChatId: String? = null
 
     /** Chats opened from inside another chat (a side chat card, /side): Back returns to the chat
      *  it was opened from instead of the overview. Empty stack = the overview. Cleared whenever

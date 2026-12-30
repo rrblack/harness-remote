@@ -127,11 +127,14 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // tapping a row toggles it and the top bar's delete button removes the selection.
     var selecting by remember { mutableStateOf(false) }
     val selectedRows = remember { mutableStateListOf<ChatRow>() }
+    // The chat just backed out of (captured on the previous instance's dispose). If it is
+    // already running, it is pinned at the top: seed 0 so the first frame is not the stale spot.
+    val returnedFromId = remember { hub.returnedFromChatId.also { hub.returnedFromChatId = null } }
     // Seed from the saved position so the FIRST frame is already where the user left off; a
     // LaunchedEffect restore paints one frame at the top before jumping (the back-out flash).
     val listState = rememberLazyListState(
-        initialFirstVisibleItemIndex = hub.overviewScrollChats?.first ?: 0,
-        initialFirstVisibleItemScrollOffset = hub.overviewScrollChats?.second ?: 0,
+        initialFirstVisibleItemIndex = if (returnedFromId != null && sessions.any { it.id == returnedFromId && it.state == "running" }) 0 else hub.overviewScrollChats?.first ?: 0,
+        initialFirstVisibleItemScrollOffset = if (returnedFromId != null && sessions.any { it.id == returnedFromId && it.state == "running" }) 0 else hub.overviewScrollChats?.second ?: 0,
     ) // the rows' hold gesture watches it: a scrolling list cancels a hold
     var deleteConfirm by remember { mutableStateOf(false) }
 
@@ -271,7 +274,27 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         }
     }
     DisposableEffect(Unit) {
-        onDispose { hub.overviewScrollChats = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+        onDispose {
+            // Route is already the opened Session here: remember which chat we left for, so the
+            // return trip can go to the top if it started running while we were away.
+            hub.returnedFromChatId = (hub.route.value as? Route.Session)?.id
+            hub.overviewScrollChats = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
+        }
+    }
+    // Backed out of a chat that has become running: it is pinned to the top, so the saved
+    // position (where it used to sit) is wrong. Land at the top instead, once per return.
+    var runningTopDone by remember { mutableStateOf(false) }
+    LaunchedEffect(rows) {
+        if (!runningTopDone && returnedFromId != null) {
+            val openedRunning = rows.any { row ->
+                (row is ChatRow.Bridge && row.s.id == returnedFromId && row.rowStateKey() == "running") ||
+                    (row is ChatRow.Desktop && row.chat.id == returnedFromId && row.chat.running)
+            }
+            if (openedRunning) {
+                runningTopDone = true
+                runCatching { listState.scrollToItem(0, 0) }
+            }
+        }
     }
 
     // Preload every bridge chat already in the viewport: their history lands in the event flows
