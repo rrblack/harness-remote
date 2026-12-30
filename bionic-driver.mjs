@@ -2069,8 +2069,8 @@ function stripHeredocs(cmd) {
 // null (runs at once) | { level: 'destructive' | 'risky', why }.
 function commandRisk(command, depth = 0) {
   const cmd = String(command);
-  if (DESTRUCTIVE_RE.some((re) => re.test(cmd))) return { level: 'destructive', why: 'can delete or overwrite data' };
-  const scanCmd = stripHeredocs(cmd);
+  const scanCmd = stripHeredocs(cmd); // heredoc bodies are interpreter data, not shell syntax
+  if (DESTRUCTIVE_RE.some((re) => re.test(scanCmd))) return { level: 'destructive', why: 'can delete or overwrite data' };
   const parts = shellParts(scanCmd), rawParts = shellParts(scanCmd, true);
   // Quotes are blanked before splitting; only \" (bash and PowerShell disagree on it) also scans the raw split.
   const scan = /\\"/.test(scanCmd) ? [...parts, ...rawParts] : parts;
@@ -2775,7 +2775,7 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
   // Pure reads (the parser verified every part is a read-only command) are never escalated by Bionic's flag alone.
-  if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command)) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
+  if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command) && /\b(rm|rmdir|rd|del|erase|remove-item|ri|unlink|shred|format|format-volume|diskpart|dd|wipefs|fdisk|clear-disk|initialize-disk|bcdedit|vssadmin|wbadmin|shutdown|restart-computer|stop-computer)\b/i.test(stripHeredocs(command))) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' }; // heredoc bodies are data: a `Rm` variable must not escalate
   if (!risk) return { action: 'allow', reason: 'normal command (read-only, build, edit, git...)', level: 'normal' };
   if (risk.level === 'risky') {
     if (isApproved(command)) return { action: 'allow', reason: 'on the approved list', level: 'risky' };
