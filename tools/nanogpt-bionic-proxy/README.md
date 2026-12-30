@@ -62,9 +62,8 @@ powershell -ExecutionPolicy Bypass -File install-proxy-watchdog.ps1
 ## GitHub
 
 Not committed yet, deliberately. The right home would be
-`rrblack/harness-remote` (Remote Access App), not `rrblack/vibe`
-(Coding Harness = Claude delegate). The Documents clone of harness-remote
-is behind origin and has uncommitted work from other sessions, so pushing
+`rrblack/harness-remote` (Remote Access App). The Documents clone of
+harness-remote is behind origin and has uncommitted work from other sessions, so pushing
 from it would risk clobbering that. When the tree settles: fresh clone /
 worktree at origin/main, add this folder as `tools/nanogpt-bionic-proxy/`
 with a `.gitignore` excluding `.env`, `*.log`, `*.pid`, commit only that.

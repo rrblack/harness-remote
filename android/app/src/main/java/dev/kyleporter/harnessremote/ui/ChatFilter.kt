@@ -58,6 +58,8 @@ import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.BionicChat
 import dev.kyleporter.harnessremote.net.BionicProject
 import dev.kyleporter.harnessremote.net.SessionSummary
+import dev.kyleporter.harnessremote.net.baseName
+import dev.kyleporter.harnessremote.net.providerLabel
 import java.time.Duration
 import java.time.LocalDate
 import java.time.ZoneId
@@ -155,6 +157,75 @@ fun ChatRow.rowStateKey(): String = when (this) {
 fun ChatRow.searchText(): String = when (this) {
     is ChatRow.Bridge -> listOf(s.title, s.model, s.provider, s.harness, s.cwd, s.preview, s.summary, s.reply).joinToString(" ")
     is ChatRow.Desktop -> listOf(title, chat.model, chat.effort, project.name).joinToString(" ")
+}
+
+// Built-in Bionic projects the driver hides from the catalog (No Project is listed, the other
+// two are not): a bridge session in one of them must never show a raw UUID in the UI.
+private val BUILTIN_BIONIC_PROJECTS = mapOf(
+    "d49037d8-47f4-5808-9028-c707de117f8f" to "No Project",
+    "635e2fda-18a1-5f72-b988-792a1a749cac" to "Orchestration",
+    "default-project-identifier" to "Default",
+)
+
+/** Name of a Bionic project id: the catalog's name when it lists the project, then the known
+ *  built-ins; blank when nothing is known (see [bionicProjectLabel] for the filter-chip form). */
+fun bionicProjectDisplayName(id: String, projects: List<BionicProject>): String {
+    if (id.isBlank()) return ""
+    return projects.firstOrNull { it.id == id }?.name?.takeIf { it.isNotBlank() }
+        ?: BUILTIN_BIONIC_PROJECTS[id]
+        ?: ""
+}
+
+/** Filter-chip label for a project id: its name, or a short placeholder for unknown ids. */
+fun bionicProjectLabel(id: String, projects: List<BionicProject>): String =
+    bionicProjectDisplayName(id, projects).ifBlank { "Project ${id.take(8)}" }
+
+/**
+ * The subtitle under a chat card title, one format for bridge sessions and desktop-only
+ * Bionic chats alike: "harness · model · project or folder".
+ *
+ * The last slot is the Bionic project name when the chat has one ("No Project", "Android Pai
+ * App", ...), otherwise the working folder's name.
+ */
+fun chatSubtitle(
+    harnessName: String,
+    model: String,
+    provider: String = "",
+    projectName: String = "",
+    folder: String = "",
+): String {
+    val place = projectName.ifBlank { folder }.trim()
+    val modelPart = model.ifBlank { "" }.let { m ->
+        when {
+            m.isEmpty() -> ""
+            provider.isNotBlank() -> "$m (${providerLabel(provider)})"
+            else -> m
+        }
+    }
+    return listOf(harnessName, modelPart, place).filter { it.isNotBlank() }.joinToString(" · ")
+}
+
+/**
+ * Subtitle for a merged overview row. Bridge rows resolve their Bionic project through
+ * [projects], falling back to the working folder when the session has no project (or an unknown
+ * one); desktop-only rows are always Bionic chats labeled with their project.
+ */
+fun ChatRow.rowSubtitle(
+    harnessNames: Map<String, String> = emptyMap(),
+    projects: List<BionicProject> = emptyList(),
+): String = when (this) {
+    is ChatRow.Bridge -> chatSubtitle(
+        harnessName = harnessNames[s.harness] ?: s.harness,
+        model = s.model,
+        provider = s.provider,
+        projectName = bionicProjectDisplayName(s.bionicProject, projects),
+        folder = baseName(s.cwd),
+    )
+    is ChatRow.Desktop -> chatSubtitle(
+        harnessName = harnessNames["bionic"] ?: "Bionic",
+        model = chat.model,
+        projectName = project.name,
+    )
 }
 
 fun List<ChatRow>.applyChatFilter(criteria: ChatFilter, now: Long): List<ChatRow> {

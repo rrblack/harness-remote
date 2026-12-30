@@ -67,6 +67,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     private var retryJob: Job? = null
     private var checking: Job? = null
     private val flushLock = Mutex()
+    private val messageLock = Mutex()
     private val awaiting = HashSet<String>()
     private val outboxFailures = HashMap<String, String>()
     // Bionic catalog and per-chat status come back from the bridge through a driver node one-shot
@@ -163,7 +164,17 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         override fun onMessage(webSocket: WebSocket, text: String) {
             scope.launch {
                 if (webSocket !== socket) return@launch
-                runCatching { handle(JSONObject(text)) }
+                runCatching {
+                    // A subscribe reply can be several MB of JSON. Parse it off Main, then hand
+                    // it back on Main in arrival order; messageLock keeps hello / sessions /
+                    // event ordering while the parse runs and lets the UI keep drawing.
+                    messageLock.withLock {
+                        if (webSocket !== socket) return@withLock
+                        val o = withContext(Dispatchers.Default) { JSONObject(text) }
+                        if (webSocket !== socket) return@withLock
+                        handle(o)
+                    }
+                }
             }
         }
 
@@ -332,17 +343,29 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
      *  racing their own `after` snapshots against each other. */
     suspend fun subscribe(id: String, afterOverride: Long? = null) {
         val running = subscribeJobs[id]
-        if (running != null && running.isActive) { running.await(); return }
+        if (running != null && running.isActive) {
+            running.await()
+            // Joining an in-flight subscribe is fine for a normal refresh, but a gap
+            // repair (explicit after) can be older than the snapshot that request took;
+            // returning here would leave the hole. Fall through and run our own request.
+            if (afterOverride == null) return
+        }
         val job = scope.async<Unit> {
             subscribed.add(id)
             val flow = eventFlows.getOrPut(id) { MutableStateFlow(emptyList()) }
             val after = afterOverride ?: if (id in synced) flow.value.lastOrNull()?.seq ?: 0L else 0L
             val r = request("subscribe") { put("id", id); put("after", after) }
-            val incoming = parseEvents(r.optJSONArray("events"))
-            activityFlows.getOrPut(id) { MutableStateFlow(null) }.value = parseActivity(r.optJSONObject("activity"))
+            // A 4000-event history is a couple of MB of JSON; decoding it on Main froze the
+            // opening chat for hundreds of ms. Parse off Main, then merge on Main against the
+            // latest flow value so a live event that landed during the parse is never lost.
+            val (incoming, incomingActivity) = withContext(Dispatchers.Default) {
+                parseEvents(r.optJSONArray("events")).distinctBy { it.seq }.sortedBy { it.seq } to
+                    parseActivity(r.optJSONObject("activity"))
+            }
+            activityFlows.getOrPut(id) { MutableStateFlow(null) }.value = incomingActivity
             // Incoming (server) copy wins for duplicate seqs: it carries later in-place mutations
             // (e.g. a user_entry entryId pin) that a live copy received before them did not.
-            flow.value = (incoming + flow.value).distinctBy { it.seq }.sortedBy { it.seq }
+            flow.value = mergeEvents(incoming, flow.value)
             synced.add(id)
         }
         subscribeJobs[id] = job
@@ -376,13 +399,17 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         request("bionic-archive") { put("id", id) }
     }
 
-    suspend fun skills(): List<SkillInfo> {
-        val o = request("skills")
+    suspend fun skills(project: String = "", session: String = ""): List<SkillInfo> {
+        // For a Bionic chat pass its project/session: the bridge then returns the skills Bionic itself
+        // lists for that session, each with its SKILL.md path (Bionic's resourceId).
+        val o = request("skills") {
+            if (project.isNotBlank() && session.isNotBlank()) { put("project", project); put("session", session) }
+        }
         val arr = o.optJSONArray("skills") ?: return emptyList()
         return (0 until arr.length()).mapNotNull { i ->
             val s = arr.optJSONObject(i) ?: return@mapNotNull null
             val name = s.optString("name")
-            if (name.isBlank()) null else SkillInfo(name, s.optString("description"))
+            if (name.isBlank()) null else SkillInfo(name, s.optString("description"), s.optString("path"))
         }
     }
 
@@ -446,8 +473,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
      * Sends a message, or keeps it in the outbox when the bridge can't be reached right now. Throws only when
      * the bridge refused the message. Each message carries an id so a retry after a dropped reply is not run twice.
      */
-    suspend fun send(id: String, text: String, photos: List<Photo> = emptyList(), interrupt: Boolean = false, files: List<FileAttachment> = emptyList()) {
-        val msg = Outgoing(UUID.randomUUID().toString(), id, text, photos, interrupt, files)
+    suspend fun send(id: String, text: String, photos: List<Photo> = emptyList(), interrupt: Boolean = false, files: List<FileAttachment> = emptyList(), skills: List<String> = emptyList(), cid: String = UUID.randomUUID().toString()) {
+        val msg = Outgoing(cid, id, text, photos, interrupt, files, skills)
         outbox.value = outbox.value + msg
         awaiting += msg.cid
         // Run on the client's scope: leaving the chat while a big file uploads must not cancel the upload.
@@ -556,6 +583,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                             if (it.uploadId != null) o.put("uploadId", it.uploadId) else o.put("data", it.data)
                         }))
                     }
+                    if (ready.skills.isNotEmpty()) put("skills", JSONArray(ready.skills))
                 }
             } catch (e: ConnectionLost) {
                 val cid = next.cid
@@ -594,12 +622,13 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
 
     suspend fun stdin(id: String, data: String) { request("stdin") { put("id", id); put("data", data) } }
 
-    suspend fun answer(id: String, askId: String, value: String? = null, confirmed: Boolean? = null, cancelled: Boolean = false) {
+    suspend fun answer(id: String, askId: String, value: String? = null, confirmed: Boolean? = null, cancelled: Boolean = false, freeForm: String? = null) {
         request("answer") {
             put("id", id); put("askId", askId)
             if (value != null) put("value", value)
             if (confirmed != null) put("confirmed", confirmed)
             if (cancelled) put("cancelled", true)
+            if (freeForm != null) put("freeForm", freeForm)
         }
     }
 

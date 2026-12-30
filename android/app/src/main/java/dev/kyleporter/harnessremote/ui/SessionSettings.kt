@@ -51,8 +51,6 @@ import dev.kyleporter.harnessremote.net.providerLabel
 fun SessionSettingsDialog(
     client: BridgeClient,
     harnessModels: List<String>,
-    apiModels: List<String>? = null,
-    defaultModel: String = "",
     showEffort: Boolean,
     showReviewer: Boolean,
     reviewOn: Boolean,
@@ -63,8 +61,6 @@ fun SessionSettingsDialog(
     busy: Boolean,
     bionic: Boolean = false,
     cwd: String = "",
-    /** The harness's default effort, selected while the session has none (vibe: high). */
-    defaultEffort: String = "",
     /** Effort levels this harness accepts; null = [EFFORT_LEVELS]. */
     effortLevels: List<String>? = null,
     /** Bionic: levels a new chat may use, as last reported in hello (the section asks Bionic itself too). */
@@ -184,32 +180,12 @@ fun SessionSettingsDialog(
                     )
                 }
                 if (bionic) BionicSection(client, cwd, busy, onBionicDownload)
-                if (apiModels != null) {
-                    // Cloud API models (vibe): switched in place, like /model on the PC. The bridge forwards it live.
-                    Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    val selectedModel = currentModel.ifBlank { defaultModel }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        apiModels.forEach { m ->
-                            FilterChip(
-                                selected = selectedModel == m,
-                                onClick = { if (selectedModel != m) onModel(m, "") },
-                                label = { Text(m, fontSize = 12.sp) },
-                                colors = chipColors,
-                            )
-                        }
-                    }
-                    Text(
-                        if (busy) "The new model answers from the next message. The conversation carries over."
-                        else "Switches right away. The conversation carries over.",
-                        color = Gray, fontSize = 11.sp,
-                    )
-                }
                 if (showEffort) {
                     Text("EFFORT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         (effortLevels ?: EFFORT_LEVELS).forEach { level ->
                             FilterChip(
-                                selected = currentEffort.ifBlank { defaultEffort.ifBlank { "medium" } } == level,
+                                selected = currentEffort.ifBlank { "medium" } == level,
                                 onClick = { onEffort(level) },
                                 label = { Text(level, fontSize = 12.sp) },
                                 colors = chipColors,
@@ -250,7 +226,7 @@ fun SessionSettingsDialog(
                         Text("A smaller, faster model works well as the reviewer.", color = Gray, fontSize = 11.sp)
                     }
                 }
-                if (harnessModels.isNotEmpty() && !bionic && apiModels == null) {
+                if (harnessModels.isNotEmpty() && !bionic) {
                     Text("MODEL", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     when (val cat = catalog) {
                         null -> Text(failed ?: "Loading models…", color = Gray, fontSize = 13.sp)

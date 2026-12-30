@@ -121,7 +121,7 @@ private fun SideChatRow(p: BionicProject, chat: BionicChat, lastChild: Boolean, 
                         }
                     }
                     Spacer(Modifier.height(2.dp))
-                    Text(chatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(desktopChatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Gray, modifier = Modifier.padding(end = 8.dp))
             }
@@ -176,7 +176,10 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         scope.launch {
             runCatching { block() }
                 .onSuccess { hub.route.value = Route.Session(it.id) }
-                .onFailure { say(it.message ?: "Could not open the chat") }
+                .onFailure {
+                    say(it.message ?: "Could not open the chat")
+                    refresh() // the row may be stale (chat deleted in Bionic): bring the hub list up to date
+                }
             busy = null
         }
     }
@@ -314,7 +317,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                                             }
                                         }
                                         Spacer(Modifier.height(2.dp))
-                                        Text(chatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(desktopChatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Box {
                                         IconButton(onClick = { menuFor = chat.id }, enabled = busy == null) {
@@ -478,8 +481,9 @@ private fun DeleteProjectDialog(project: BionicProject, chatCount: Int, onDelete
     )
 }
 
-/** "project · model · effort", as Bionic reports them for this chat. */
-internal fun chatSubtitle(p: BionicProject, chat: BionicChat): String =
+/** "project · model · effort", as Bionic reports them for this chat (the project view's own
+ *  subtitle; the Chats overview uses the unified [rowSubtitle] format). */
+internal fun desktopChatSubtitle(p: BionicProject, chat: BionicChat): String =
     listOf(p.name, chat.model.ifBlank { "default model" }, "effort ${chat.effort.ifBlank { "default" }}").joinToString(" · ")
 
 /**

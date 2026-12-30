@@ -2,14 +2,14 @@
 
 > **Local location (2026-12-13):** this folder lives at `C:\Users\Kyle\Documents\AI Projects\Remote Access App`. See [SCRIPTS.md](SCRIPTS.md) for exactly which scripts exist and what they do.
 
-Control your agent harnesses (Pi, Aider, OpenCode, Codex, Goose, Claude Code, or any CLI) from an Android phone, running against **your own local models** in LM Studio or Ollama, or your own Bionic desktop app. No cloud relay, no account: your phone talks straight to your computer over your LAN or Tailscale.
+Control your agent harnesses (Pi, Aider, OpenCode, Codex, Goose, or any CLI) from an Android phone, running against **your own local models** in LM Studio or Ollama, or your own Bionic desktop app. No cloud relay, no account: your phone talks straight to your computer over your LAN or Tailscale.
 
 ```
  Android phone                          Your computer
 ┌──────────────────┐   WebSocket      ┌───────────────────────────────┐
 │ Harness Remote   │◄────────────────►│ harness-bridge.mjs (Node)     │
 │  • sessions      │  token auth      │   spawns harness CLIs ──────► │ pi / aider / opencode / codex
-│  • live output   │  LAN/Tailscale   │   streams stdout/stderr       │ goose / claude / bionic …
+│  • live output   │  LAN/Tailscale   │   streams stdout/stderr       │ goose / bionic …
 │  • approvals     │                  │   drives LM Studio Bionic     │        │
 └──────────────────┘                  └───────────────────────────────┘        ▼
                                                                           Ollama :11434 / LM Studio :1234
@@ -21,8 +21,6 @@ As of October 2026, the closest existing options each miss one or more of *Andro
 
 | App | Harnesses | Android | Relay | Notes |
 |---|---|---|---|---|
-| Claude Code Remote Control | Claude Code only | yes | Anthropic relay | Claude models only |
-| Happy (slopus/happy) | Claude Code, Codex, a few others | yes | Happy server (self-hostable) | MIT, no local-model docs |
 | OpenCode Android clients | OpenCode only | yes | direct to `opencode serve` | Good if you only use OpenCode |
 | PhoneCMD | many CLIs | yes | direct | closed source |
 | AgentsRoom / CodeAgent Mobile | many CLIs | yes | vendor relay | commercial |
@@ -91,7 +89,7 @@ Every released version is published as a GitHub release with its APK attached (`
 
 Each harness has a **mode**:
 
-- **turn** (Aider, OpenCode, Goose, Codex, Claude Code): every message runs the harness once in the session's folder, using its own continue/resume flag so the conversation carries on.
+- **turn** (Aider, OpenCode, Goose, Codex): every message runs the harness once in the session's folder, using its own continue/resume flag so the conversation carries on.
 - **interactive** (Ollama chat, Shell): one long-lived PTY process; messages and keys go to it as keystrokes.
 
 Transcripts are kept by the bridge in `~/.harness-remote/sessions.json`, so you can close the app and pick up where you left off.
@@ -105,11 +103,9 @@ Transcripts are kept by the bridge in `~/.harness-remote/sessions.json`, so you 
 | `opencode` | `opencode run …` (+ `--continue`) | `--model lmstudio/<id>` | `--model ollama/<tag>` |
 | `codex` | `codex exec --oss --sandbox workspace-write …` | `-m <id>` | `-m <tag>` |
 | `goose` | `goose run …` (+ `--resume`) | n/a | `GOOSE_PROVIDER=ollama GOOSE_MODEL=<tag>` |
-| `claude-ollama` | `claude -p --permission-mode acceptEdits …` | n/a | Ollama's Anthropic-compatible API |
 | `ollama-chat` | `ollama run <tag>` in a PTY | n/a | positional |
 | `shell` | your login shell in a PTY | n/a. **Disabled by default** |
 | `bionic` | drives the Bionic desktop app over its debug port ([Bionic](#bionic)) | Bionic's own model | n/a |
-| `vibe` | `py claude_cli.py --rpc …` ([Vibe](#vibe-claude-api)) | n/a | n/a (Claude API) |
 
 Presets whose command isn't installed show up greyed out, with the reason.
 
@@ -125,7 +121,7 @@ Presets whose command isn't installed show up greyed out, with the reason.
 ### In a chat
 
 - Replies render as markdown (headings, tables, code, quotes, links).
-- Tap the model line under the title to switch model or effort (applies right away for pi and vibe).
+- Tap the model line under the title to switch model or effort (applies right away for pi).
 - Photo icon attaches up to 4 photos (resized on the phone, sent as image input to vision models; other harnesses get saved paths). Clip icon attaches files of any type (max 1 GB each, 8 per message; big files stream to the bridge in chunks first).
 - Photos and attached files can be enlarged; pinch to zoom.
 - New session remembers your recent folders and offers folder-name completion as you type.
@@ -178,21 +174,6 @@ Notes:
 - The debug port only listens on `127.0.0.1`; don't forward it.
 
 Bionic's models run on the LM Studio runtime, so any model its server lists also shows up in the app's LM Studio list.
-
-## Vibe (Claude API)
-
-The `vibe` harness runs a real Claude agent from the phone via [vibe](https://github.com/rrblack/vibe) (`claude_cli.py`, default `C:\Users\Kyle\DocumentsAI Projects\Coding Harness\claude_cli.py`, override with `VIBE_SCRIPT`) in `--rpc` mode, so the phone sees it work like pi: tool calls with output, the reply as it's written, thinking, permission cards.
-
-- **Model and effort:** default **opus 5.5 at high effort**; switchable in place mid-session (haiku, sonnet, opus, fable, fast, smart; effort low / medium / high).
-- **Spends Claude credits:** calls the Anthropic API with the key from `anthropic_key.txt` next to the script (or `ANTHROPIC_API_KEY`). The one preset that talks to the cloud; the key never goes to the phone.
-- **Photos and files:** photos go as image input; files are saved to a temp folder and named in the prompt (big files stream in chunks first).
-- **Subagents:** the harness gives Claude file/shell tools plus `spawn_subagent`.
-- **Prompt caching:** cache breakpoints on every request; a long conversation mostly pays cache-read rates.
-- **Big outputs:** 64k output cap, files written in sections.
-
-### Delegating to Claude from Bionic
-
-`delegate.mjs` runs a vibe session through this bridge so the run shows live in the app, and each `wait` prints Claude's progress back into the Bionic chat. Watchdog: no activity for 5 minutes stops the run. `DELEGATE.md` documents the protocol.
 
 ## Configuration
 

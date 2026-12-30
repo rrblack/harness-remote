@@ -23,8 +23,8 @@ android {
         applicationId = "dev.kyleporter.harnessremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 258
-        versionName = "1.6.203"
+        versionCode = 266
+        versionName = "1.6.211"
     }
 
     signingConfigs {
@@ -82,4 +82,15 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // JVM unit tests (app/src/test): pure logic only, no emulator or device needed.
+    // org.json is a real implementation for tests because android.jar's stub throws.
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
+// Every release build runs the JVM unit tests first: a failing test blocks assembleRelease /
+// bundleRelease, so a broken APK can never be built or released.
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+    dependsOn("testReleaseUnitTest")
 }

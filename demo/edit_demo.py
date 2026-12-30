@@ -36,7 +36,7 @@ FRAME_COLOR = (42, 49, 66, 255)  # #2a3142
 FRAME_W = 3
 
 # Output length per scene (seconds) after speeding up waits; longer scenes get a uniform speed-up (<= 2.5x).
-SCENE_CAP = {"home": 4.5, "chats": 4.5, "bionic": 18.0, "settings": 5.0, "files": 9.0, "vibe": 15.0, "end": 4.5}
+SCENE_CAP = {"home": 4.5, "chats": 4.5, "bionic": 18.0, "settings": 5.0, "files": 9.0, "end": 4.5}
 SCENE_MIN = 2.6
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 

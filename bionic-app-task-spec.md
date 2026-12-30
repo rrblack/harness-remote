@@ -306,7 +306,7 @@ the end (even on failure). Steps:
    event (this chat is long, so history replay must produce both). Then `delete` the
    bridge session (cleanup).
 3. `bionic-new-project` name `"Harness Remote E2E"` folder
-   `C:\Users\Kyle\Documents\Claude Projects\HR-E2E-workdir` (create the folder first if
+   `C:\Users\Kyle\Documents\AI Projects\HR-E2E-workdir` (create the folder first if
    missing). If a project with that name already exists in the `bionic-list` result,
    reuse its id instead (do not create a duplicate).
 4. `bionic-create` in that project. Send the harmless prompt "Reply with exactly this

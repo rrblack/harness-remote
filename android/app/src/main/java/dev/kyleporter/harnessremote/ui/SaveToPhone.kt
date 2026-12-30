@@ -28,6 +28,12 @@ import java.io.File
 
 const val APK_MIME = "application/vnd.android.package-archive"
 
+/** Downloads filename safe for MediaStore and the filesystem: forbidden characters become "_",
+ *  surrounding whitespace is trimmed, and a blank name falls back to "download". */
+fun sanitizeDownloadName(name: String): String =
+    name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim()
+        .let { if (it.isEmpty() || it.all { c -> c == '_' }) "download" else it }
+
 fun fileExtension(name: String): String = name.substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
 
 /**
@@ -53,7 +59,7 @@ fun needsStoragePermission(context: Context): Boolean =
  * Android 8 and 9 write the file into the public Downloads folder (see [rememberStorageGate] for the permission).
  */
 suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mime: String): Uri = withContext(Dispatchers.IO) {
-    val safeName = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().ifEmpty { "download" }
+    val safeName = sanitizeDownloadName(name)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val resolver = context.contentResolver
         // A same-named file already in Downloads (e.g. a previous build of this APK) makes
@@ -74,6 +80,11 @@ suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mi
             try {
                 inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             } catch (e: Exception) {
+                // fall through: retried below with a unique name
+            }
+            // insert() can also return null without throwing; retry either way, or a null
+            // result would leave attempt unchanged and the loop would spin forever.
+            if (inserted == null) {
                 nameToUse = uniquifyName(safeName, attempt + 1)
                 attempt++
             }
@@ -108,7 +119,8 @@ private fun deleteExistingDownloads(resolver: android.content.ContentResolver, n
     }
 }
 
-private fun uniquifyName(name: String, n: Int): String {
+/** Name for the nth retry of a clashing download: "file.apk" with n=1 becomes "file (1).apk". */
+internal fun uniquifyName(name: String, n: Int): String {
     val base = name.substringBeforeLast('.', name)
     val ext = name.substringAfterLast('.', "").let { if (it.isEmpty() || it == name) "" else ".$it" }
     return "$base ($n)$ext"

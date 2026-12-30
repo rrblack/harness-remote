@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.72';
+const VERSION = '1.5.77';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -272,8 +272,6 @@ function localUrl(value, defaultPort) {
 const LMSTUDIO = 'lmstudio';
 const OLLAMA = 'ollama';
 const PROVIDERS = [LMSTUDIO, OLLAMA];
-// Kyle's Claude API harness. Override with VIBE_SCRIPT if it moves.
-const VIBE_SCRIPT = process.env.VIBE_SCRIPT || 'C:\\Users\\Kyle\\Documents\\AI Projects\\Coding Harness\\claude_cli.py';
 
 const PRESETS = [
   {
@@ -341,22 +339,6 @@ const PRESETS = [
     },
   },
   {
-    id: 'claude-ollama',
-    name: 'Claude Code (Ollama)',
-    description: 'claude -p pointed at Ollama\'s Anthropic-compatible endpoint.',
-    mode: 'turn',
-    command: 'claude',
-    args: ['-p', '--permission-mode', 'acceptEdits', '{modelArgs}', '{prompt}'],
-    continueArgs: ['-p', '--continue', '--permission-mode', 'acceptEdits', '{modelArgs}', '{prompt}'],
-    backends: {
-      [OLLAMA]: {
-        modelArgs: ['--model', '{model}'],
-        env: { ANTHROPIC_BASE_URL: '{ollama}', ANTHROPIC_AUTH_TOKEN: 'ollama', ANTHROPIC_API_KEY: '' },
-        modelEnv: { ANTHROPIC_DEFAULT_HAIKU_MODEL: '{model}' },
-      },
-    },
-  },
-  {
     id: 'ollama-chat',
     name: 'Ollama chat',
     description: 'Plain interactive ollama run session (no tools).',
@@ -385,27 +367,6 @@ const PRESETS = [
     command: 'node',
     // bionic-driver.mjs speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
     args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs'), '{cwd}'],
-  },
-  {
-    id: 'vibe',
-    name: 'Vibe (Claude API)',
-    description: 'Kyle\'s Claude API harness (claude_cli.py): opus 5.5, high effort, tools and subagents, prompt caching. Spends Claude credits with your Anthropic key. Uses "py" on PATH.',
-    mode: 'rpc',
-    command: 'py',
-    // claude_cli.py --rpc speaks pi's RPC records, so the normal rpc path (asks, stop, streaming) applies.
-    // effort: true lets the phone's effort picker work (bridge routes set-effort -> set_thinking_level).
-    // Not requiresModel: it is a Claude API model, not a local one, so the app hides the local picker.
-    args: [VIBE_SCRIPT, '--rpc', '-d', '{cwd}', '--session-id', 'harness-remote-{session}', '-m', 'opus', '-e', 'high', '-t', '65536'],
-    effort: true,
-    // Claude API models the phone can switch between mid-session (set_model record; claude_cli.py resolves
-    // the aliases). The baked -m/-e above are only the defaults: startProcess re-applies the session's choice.
-    apiModels: ['haiku', 'sonnet', 'opus', 'fable', 'fast', 'smart'],
-    defaultModel: 'opus',
-    // For the phone's labels and effort chips (read-only hints): the baked -e default, the levels
-    // claude_cli.py really distinguishes, and that every turn is billed to the Anthropic key.
-    defaultEffort: 'high',
-    effortLevels: ['low', 'medium', 'high'],
-    spendsCredits: true,
   },
 ];
 const BIONIC_DRIVER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bionic-driver.mjs');
@@ -496,13 +457,9 @@ function publicHarness(h) {
     models: providersOf(h).length ? providersOf(h) : null,
     requiresModel: !!h.requiresModel,
     effort: !!h.effort,
-    apiModels: Array.isArray(h.apiModels) && h.apiModels.length ? h.apiModels.map(String) : null,
-    defaultModel: h.defaultModel ? String(h.defaultModel) : '',
-    defaultEffort: h.defaultEffort ? String(h.defaultEffort) : '',
     // Effort levels the target accepts (null = the app's own list): a preset's list, or Bionic's live one.
     effortLevels: h.id === 'bionic' ? (bionicEffortLevels.length ? [...bionicEffortLevels] : null)
       : Array.isArray(h.effortLevels) && h.effortLevels.length ? h.effortLevels.map(String) : null,
-    spendsCredits: !!h.spendsCredits,
     images: h.mode === 'rpc' ? 'native' : 'files',
     available: !unavailableReason(h),
     reason: unavailableReason(h),
@@ -676,7 +633,7 @@ async function lmStudioModels() {
   }
 }
 
-// Bionic skills on disk: every SKILL.md under ~/.lmstudio/skills and ~/.claude/skills
+// Bionic skills on disk: every SKILL.md under ~/.lmstudio/skills
 // (the synced ones nest under synced/<uuid>/<name>/). The phone's composer autocomplete lists
 // these so a typed /skill-name is a real Bionic skill, not an invented command. Name and
 // description come from the SKILL.md frontmatter; the folder name wins when frontmatter is absent.
@@ -704,14 +661,60 @@ function listSkills() {
         try {
           const fm = skillFrontmatter(fs.readFileSync(p, 'utf8'));
           const name = fm.name || path.basename(path.dirname(p));
-          if (!found.has(name)) found.set(name, { name, description: (fm.description || '').slice(0, 140) });
+          if (!found.has(name)) found.set(name, { name, description: (fm.description || '').slice(0, 140), path: p });
         } catch { /* unreadable skill: skip it */ }
       }
     }
   };
   walk(path.join(os.homedir(), '.lmstudio', 'skills'), 0);
-  walk(path.join(os.homedir(), '.claude', 'skills'), 0);
+  walk(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', '.internal', 'skills'), 0);
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// The skills Bionic itself lists for one chat (--session-resources): the exact skill set its composer
+// offers, with the SKILL.md path as resourceId. Sending that path as a resource part is how Bionic's
+// skills module knows which skill to load. Cached 60s per chat, like the built-ins above.
+const bionicSkillsCache = new Map();
+async function bionicSessionSkills(project, session) {
+  const key = project + '\n' + session;
+  const hit = bionicSkillsCache.get(key);
+  if (hit && Date.now() - hit.at < 60000) return hit.skills;
+  let skills = [];
+  try {
+    const r = await bionicOneShot(['--session-resources', project, session], 15000);
+    if (!r.ok) throw new Error(r.error || 'no resources');
+    const seen = new Set();
+    for (const res of r.resources || []) {
+      if (!res || res.moduleIdentifier !== 'lmstudio/skills-v1' || !res.resourceId) continue;
+      let fm = {};
+      try { fm = skillFrontmatter(fs.readFileSync(res.resourceId, 'utf8')); } catch { /* path gone: use resource name */ }
+      const name = String(fm.name || res.name || '').trim().toLowerCase().replace(/\s+/g, '-');
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const description = String(res.description || fm.description || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+      skills.push({ name, description, path: res.resourceId });
+    }
+    skills.sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    skills = listSkills();
+  }
+  bionicSkillsCache.set(key, { at: Date.now(), skills });
+  return skills;
+}
+
+// A skill resource part on a send needs Bionic's name and description besides the SKILL.md path.
+// Prefer the entry from this chat's --session-resources list (already cached when the composer
+// fetched its skills); fall back to the SKILL.md frontmatter when the chat was not listed.
+function skillMetaForPath(p, s) {
+  const key = `${(s && s.bionicProject) || ''}\n${(s && s.bionicSession) || ''}`;
+  const cached = bionicSkillsCache.get(key);
+  const hit = cached && cached.skills.find((x) => x.path === p);
+  if (hit) return { path: p, name: hit.name, description: hit.description };
+  let fm = {};
+  try { fm = skillFrontmatter(fs.readFileSync(p, 'utf8')); } catch { /* unreadable: keep the folder name */ }
+  const name = String(fm.name || path.basename(path.dirname(p)) || p).slice(0, 200);
+  const description = String(fm.description || '').replace(/\s+/g, ' ').trim().slice(0, 400);
+  return { path: p, name, description };
 }
 
 async function listModels() {
@@ -1588,8 +1591,44 @@ function toolResultText(result) {
   return text.length > 4000 ? `${text.slice(0, 4000)}\n… (${text.length - 4000} more characters)` : text;
 }
 
+// Tool-call args for the phone's Request tab. Kept valid JSON even for huge payloads:
+// when the whole object exceeds 8000 chars, long strings are clipped inside the string
+// (noting how much was cut) and re-serialized, stepping the cap down until it fits.
+// The old raw slice at 8000 produced invalid JSON the phone could not pretty-print.
+function clipArgsValue(v, cap, depth) {
+  if (typeof v === 'string') return v.length > cap ? `${v.slice(0, cap)}… (+${v.length - cap} chars)` : v;
+  if (Array.isArray(v)) {
+    if (depth >= 6) return '[…]';
+    const lim = 24;
+    const arr = v.slice(0, lim).map((x) => clipArgsValue(x, cap, depth + 1));
+    if (v.length > lim) arr.push(`… (+${v.length - lim} items)`);
+    return arr;
+  }
+  if (v && typeof v === 'object') {
+    if (depth >= 6) return '{…}';
+    const out = {};
+    for (const k of Object.keys(v)) out[k] = clipArgsValue(v[k], cap, depth + 1);
+    return out;
+  }
+  return v;
+}
+
+function argsToJson(args) {
+  const a = args ?? {};
+  try {
+    const full = JSON.stringify(a);
+    if (full.length <= 8000) return full;
+  } catch { return ''; }
+  for (const cap of [4000, 1000, 250, 60]) {
+    try {
+      const j = JSON.stringify(clipArgsValue(a, cap, 0));
+      if (j.length <= 8000) return j;
+    } catch {}
+  }
+  return JSON.stringify({ truncated: true });
+}
+
 // Driver records that carry chat content (not lifecycle or errors).
-// TEST MARKER: highlight-pairing verification round-trip, second pass.
 const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'user_message', 'history_loaded', 'attachment']);
 
 // Turns pi's RPC event stream into transcript events.
@@ -1622,6 +1661,22 @@ function piRecordHandler(s, p) {
     if (!p.streamTimer) p.streamTimer = setTimeout(streamFlush, FLUSH_MS);
   };
   p.streamFlush = streamFlush;
+  // A message undo (revert-message) that hits a live turn: the rollback cancels that turn, and
+  // whatever it still emits (buffered deltas, tool ends, the cancelled model call's error) belongs
+  // to messages that were just removed. Mute the driver's records until the run settles; a timer
+  // unmutes too, so a driver that dies mid-revert cannot leave the session deaf.
+  p.reverting = false;
+  p.beginRevert = () => {
+    p.reverting = true;
+    clearTimeout(p.revertUnmuteTimer);
+    p.revertUnmuteTimer = setTimeout(() => { p.reverting = false; }, 8000);
+    clearTimeout(p.streamTimer);
+    p.streamTimer = null;
+    p.stream = { kind: null, text: '', ts: 0 };
+    p.progress.clear();
+    p.editArgs.clear();
+    p.turnEdits = [];
+  };
 
   // What pi is doing right now, so the phone never shows a bare "Working…": waiting on the model,
   // thinking, writing, preparing a tool call (arguments stream in), running a tool, retrying.
@@ -1639,13 +1694,19 @@ function piRecordHandler(s, p) {
     s.activity.chars += n;
     if (!activityTimer) activityTimer = setTimeout(() => { activityTimer = null; broadcastActivity(s); }, 1000);
   };
-  // A vibe session on its default model has no s.model; name that model (opus) instead of "the model".
-  const waitingLabel = () => `Waiting for ${s.model || (p.harness && p.harness.defaultModel) || 'the model'}`;
+  const waitingLabel = () => `Waiting for ${s.model || 'the model'}`;
   return (o) => {
+    // A bionic undo that cancelled a live turn: drop the dead turn's leftovers (see beginRevert)
+    // until its settle arrives, so they cannot land in the chat that was just truncated. A new
+    // run starting (agent_start) or the driver answering (response) always goes through.
+    if (p.reverting && o.type !== 'agent_settled' && o.type !== 'agent_start' && o.type !== 'response') return;
     // How far this Bionic chat is in the transcript: where a restarted driver catches up from.
     if (s.harness === 'bionic' && BIONIC_SYNC_RECORDS.has(o.type)) s.bionicSyncedAt = Date.now();
     switch (o.type) {
       case 'agent_start':
+        // A fresh run means any pending revert's turn is already gone: never mute a live turn.
+        p.reverting = false;
+        clearTimeout(p.revertUnmuteTimer);
         p.turnEdits = [];
         // A new turn with no open question means any earlier question was settled elsewhere: stop "waiting".
         if (s.state !== 'waiting' || !p.asks.size) setState(s, 'running');
@@ -1718,17 +1779,22 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'agent_settled': {
+        // A settle after an undo's rollback: the bridge already showed "Message undone", the
+        // cancelled turn's summary is dropped, and no "Interrupted" note is added on top.
+        const reverted = p.reverting || o.reverted === true;
+        p.reverting = false;
+        clearTimeout(p.revertUnmuteTimer);
         setActivity(null);
         calls.clear();
         streamFlush();
         // End-of-turn Edited files summary: a single start-of-turn -> now diff per file,
         // so overlapping rewrites count once (see buildTurnSummary).
-        if (p.turnEdits.length) {
+        if (p.turnEdits.length && !reverted) {
           const summaryFiles = buildTurnSummary(p.turnEdits, s.cwd);
           if (summaryFiles.length) pushEvent(s, { kind: 'turnsummary', files: summaryFiles, ts: o.ts });
         }
         p.turnEdits = [];
-        if (o.aborted) pushEvent(s, { kind: 'status', text: 'Interrupted' });
+        if (o.aborted && !o.reverted && !reverted) pushEvent(s, { kind: 'status', text: 'Interrupted' });
         p.asks.clear();
         setState(s, 'idle');
         if (p.afterAbort) {
@@ -1776,10 +1842,9 @@ function piRecordHandler(s, p) {
         if (EDIT_TOOLS.has(o.toolName) && o.args) p.editArgs.set(o.toolCallId, o.args);
         if (!o.parentToolCallId) { p.lastTool = o.toolName; p.openTool = { id: o.toolCallId, name: o.toolName }; setActivity('running', `Running ${o.toolName}`); }
         streamFlush();
-        // Full args as JSON for the phone's Request tab (shell commands); capped so a huge
-        // script argument cannot bloat every event replay.
-        let argsJson = '';
-        try { const j = JSON.stringify(o.args ?? {}); argsJson = j.length > 8000 ? `${j.slice(0, 8000)}…` : j; } catch {}
+        // Full args as JSON for the phone's Request tab (shell commands); clipped as valid
+        // JSON (argsToJson) so a huge script argument neither bloats replays nor breaks pretty-print.
+        const argsJson = argsToJson(o.args);
         pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), args: argsJson, parent: o.parentToolCallId || undefined, ts: o.ts });
         // The arguments preview streamed while the call was written is not output: clear it, so the card
         // says "Running… no output yet" until real output (tool_execution_update) arrives.
@@ -1834,6 +1899,7 @@ function piRecordHandler(s, p) {
             pushEvent(s, {
               kind: 'ask', askId: o.id, method: o.method, text: o.title || '', message: o.message || '',
               options: Array.isArray(o.options) ? o.options : [], placeholder: o.placeholder || o.prefill || '',
+              ...(Array.isArray(o.optionFreeForm) && o.optionFreeForm.some((x) => x) ? { optionFreeForm: o.optionFreeForm.map(String) } : {}),
             });
           }
           setState(s, 'waiting');
@@ -1868,6 +1934,8 @@ function piRecordHandler(s, p) {
         }
         return;
       case 'response':
+        // A revert the driver could not perform did not cancel the turn: unmute it right away.
+        if (o.command === 'revert-message' && o.success === false && p.reverting) { p.reverting = false; clearTimeout(p.revertUnmuteTimer); }
         // bionic-driver errors already say what happened and what to do; the others are prefixed with the harness name.
         if (o.success === false) {
           const hname = p.harness ? (p.harness.name || p.harness.id) : 'pi';
@@ -1894,7 +1962,14 @@ function answerAsk(s, askId, msg) {
   let shown;
   if (msg.cancelled) { resp.cancelled = true; shown = 'Cancelled'; }
   else if (method === 'confirm') { resp.confirmed = !!msg.confirmed; shown = msg.confirmed ? 'Yes' : 'No'; }
-  else { resp.value = String(msg.value ?? ''); shown = resp.value; }
+  else {
+    resp.value = String(msg.value ?? '');
+    // An option that takes free-form text (e.g. /code-review's branchVsBase base ref): the phone
+    // sends the option as value and the typed text as freeForm; the driver turns it into the
+    // module's doc answer (empty = the module's own default).
+    if (msg.freeForm != null) resp.freeForm = String(msg.freeForm);
+    shown = msg.freeForm != null && String(msg.freeForm) ? `${resp.value}: ${msg.freeForm}` : resp.value;
+  }
   rpcWrite(p, resp);
   pushEvent(s, { kind: 'answer', askId, text: shown });
   if (!p.asks.size && s.state === 'waiting') setState(s, 'running');
@@ -1965,8 +2040,8 @@ const procs = new Map();
 let saveTimer = null;
 function writeSessions() {
     const data = [...sessions.values()].map((s) => {
-      const { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns } = s;
-      return { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, viewedPaths: [...(s.viewedPaths ?? [])] };
+      const { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, archived } = s;
+      return { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, archived: !!archived, viewedPaths: [...(s.viewedPaths ?? [])] };
     });
   try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
 }
@@ -2272,13 +2347,6 @@ function startProcess(s, harness, prompt) {
   const p = { child, harness: h, rpc, buf: { out: '', err: '' }, flushTimer: null, waitTimer: null, tail: '' };
   procs.set(s.id, p);
   if (!rpc) setState(s, 'running');
-  // API-model harnesses (vibe) start with the preset's baked -m/-e; send the session's own choice first thing
-  // (before any prompt) so a restarted process matches what the phone shows. pi and bionic have no apiModels.
-  if (rpc && Array.isArray(h.apiModels) && h.apiModels.length) {
-    if (s.model) rpcWrite(p, { type: 'set_model', model: s.model });
-    if (s.thinking) rpcWrite(p, { type: 'set_thinking_level', level: s.thinking });
-  }
-
   const flush = () => {
     p.flushTimer = null;
     for (const kind of ['out', 'err']) {
@@ -2648,18 +2716,49 @@ function bionicOneShot(args, timeoutMs = 30000) {
   });
 }
 
+// Bionic's answer that a chat is gone for good, not that Bionic could not be reached: the same
+// "Session '...' was not found." comes back from --entries and --delete-session once the chat was
+// deleted (in the Bionic app, or a stale phone row opened seconds after a delete). That answer is
+// definitive: the chat has no content to protect and nothing left to delete.
+const BIONIC_CHAT_GONE_RE = /was not found|no such session|unknown session|does not exist/i;
+function bionicChatGone(r) {
+  return !!r && r.ok === false && BIONIC_CHAT_GONE_RE.test(String(r.error || ''));
+}
+
 // Does this Bionic chat still carry content? One --entries page answers it: any visible message on the
-// newest page, or hasMoreBefore, means a real conversation. null = unknown (driver or Bionic did not answer).
+// newest page, or hasMoreBefore, means a real conversation. false also when Bionic says the chat does
+// not exist any more (it cannot hold content). null = unknown (driver or Bionic did not answer).
 // The delete guards below consult this, so a chat with content is never purged just because the phone's
 // snapshot looked empty: that stale-empty dispose read is what wiped the "Harness Remote App Image Display
-// Update" chat (f6fee2e8) on 2026-12-26 while its replay was still in flight.
+// Update" chat (f6fee2e8) on 2026-12-26 while its replay was still in flight. A chat that no longer
+// exists in Bionic is the other side of that guard: treating its "was not found" as unknown kept the
+// bridge session on it forever (the zombie "Untitled chat" a819cfb904c1, 2026-12-30).
 async function bionicChatHasContent(project, sessionId) {
   try {
     const r = await bionicOneShot(['--entries', project, sessionId, '1'], 45000);
+    if (bionicChatGone(r)) return false;
     if (!r.ok) return null;
     const n = Array.isArray(r.entries) ? r.entries.length : 0;
     return n > 0 || !!r.hasMoreBefore;
   } catch { return null; }
+}
+
+// Is this Bionic chat still in Bionic? true = it answered; false = Bionic says it does not exist;
+// null = could not tell (Bionic or the driver did not answer). Sizes a bionic-open request.
+async function bionicChatExists(project, sessionId) {
+  try {
+    const r = await bionicOneShot(['--entries', project, sessionId, '1'], 45000);
+    if (r.ok) return true;
+    return bionicChatGone(r) ? false : null;
+  } catch { return null; }
+}
+
+// The bridge session already open on this Bionic chat: opened from the hub (attach) or created on the
+// phone (create-in, found through the driver's map). A create-in session only counts while its own
+// project matches: its driver creates a new chat otherwise.
+function openBionicSessionFor(project, sessionId) {
+  return bestBionicSession(bionicSessionsOnChat(project, sessionId)
+    .filter((x) => x.bionicMode === 'attach' || (x.bionicMode === 'create-in' && x.bionicProject === project)), `${project}\n${sessionId}`);
 }
 
 // A bridge session whose process is the driver attached to (or creating) a Bionic chat.
@@ -2671,9 +2770,7 @@ function createBionicSession(c, msg, mode) {
   if (mode === 'attach') {
     // Already open on the bridge: reuse that session instead of a second copy with its own replay. That includes
     // a chat created on the phone (create-in, found through the driver's map), not only one opened from the hub.
-    // A create-in session is only taken while its own project matches: its driver creates a new chat otherwise.
-    const open = bestBionicSession(bionicSessionsOnChat(project, msg.session)
-      .filter((x) => x.bionicMode === 'attach' || (x.bionicMode === 'create-in' && x.bionicProject === project)), `${project}\n${msg.session}`);
+    const open = openBionicSessionFor(project, msg.session);
     if (open) {
       c?.subs.add(open.id);
       const title = String(msg.title || '').trim();
@@ -2954,7 +3051,7 @@ async function handleUpload(req, res, url) {
   return json(res, 200, { ok: true, finalized: true, file: { id, name, size: rec.received } });
 }
 
-function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = [], cid = '') {
+function sendToSession(s, text, images = [], thumbs = [], interrupt = false, files = [], cid = '', skills = []) {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
   const running = procs.get(s.id);
@@ -2990,12 +3087,13 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     const busy = s.state === 'running' || s.state === 'waiting';
     const message = text || (images.length ? 'See the attached image.' : '');
     const imgs = images.length ? { images: images.map((i) => ({ type: 'image', data: i.data, mimeType: i.mimeType })) } : {};
+    const sk = skills.length ? { skills: skills.map((p) => skillMetaForPath(p, s)) } : {};
     if (interrupt && busy && running) {
       // Stop the current step now (open questions are cancelled so the guard returns) and send right after.
       pushEvent(s, userEvent({ interrupt: true }));
       for (const askId of (p.asks ? [...p.asks.keys()] : [])) rpcWrite(p, { type: 'extension_ui_response', id: askId, cancelled: true });
       if (p.asks) p.asks.clear();
-      p.afterAbort = { message, ...imgs };
+      p.afterAbort = { message, ...imgs, ...sk };
       rpcWrite(p, { type: 'abort' });
       s.turns++;
       return;
@@ -3007,7 +3105,7 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     pushEvent(s, ev);
     // The driver stores the queued item under this event's seq: queue ops match by id, not text,
     // because an image-only send shows "" here but "See the attached image." in the driver.
-    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, qid: ev.seq, ...imgs } : { type: 'prompt', message, ...imgs });
+    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, qid: ev.seq, ...imgs, ...sk } : { type: 'prompt', message, ...imgs, ...sk });
     if (!busy) setState(s, 'running');
     s.turns++;
     return;
@@ -3041,7 +3139,7 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
       running.child.stdin.write(text + '\n');
       return;
     }
-    // One process per message: hold it and start it when this turn ends, like Claude Code's queue.
+    // One process per message: hold it and start it when this turn ends.
     if (!s.queue) s.queue = [];
     s.queue.push(text);
     pushEvent(s, userEvent({ queued: true }));
@@ -3086,18 +3184,6 @@ function quietKill(p) {
 function setModel(s, model, provider) {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
-  if (Array.isArray(h.apiModels) && h.apiModels.length) {
-    // Cloud API harness (vibe): switch in place, like /model on the PC. No restart, no provider; the
-    // conversation stays in the process and the new model answers from the next turn.
-    const want = String(model ?? '').trim();
-    if (!h.apiModels.includes(want)) throw new Error(`${h.name || h.id} can't use "${want}". Pick one of: ${h.apiModels.join(', ')}`);
-    s.model = want;
-    const p = procs.get(s.id);
-    if (p && p.rpc) rpcWrite(p, { type: 'set_model', model: want }); // not running: applied on the next spawn
-    pushEvent(s, { kind: 'status', text: `Model: ${want}` });
-    broadcastSessions();
-    return;
-  }
   const providers = providersOf(h);
   if (!model) throw new Error('Pick a model');
   s.model = String(model);
@@ -3462,7 +3548,8 @@ function bestBionicSession(list, key) {
 // on the phone), clients get only the best one, which names the others in `aliases`. All stay in the store,
 // so a client holding another one's id keeps working. Non-Bionic sessions always pass through.
 function sortedSummaries() {
-  const all = [...sessions.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  // Chats archived in Bionic never show up on the phone, even if a bridge session is still bound to one.
+  const all = [...sessions.values()].filter((x) => !x.archived).sort((a, b) => b.updatedAt - a.updatedAt);
   const chatOf = new Map();
   const onChat = new Map();
   for (const x of all) {
@@ -3509,7 +3596,13 @@ async function handle(c, raw) {
       case 'hello': return reply(hello());
       case 'list': return reply({ t: 'sessions', sessions: sortedSummaries() });
       case 'models': return reply({ t: 'models', ...(await listModels()) });
-      case 'skills': return reply({ t: 'skills', skills: listSkills() });
+      case 'skills': {
+        // Bionic chats list the skills Bionic itself offers for that session, each carrying the
+        // SKILL.md path as `path` so a picked skill is sent back as a real Bionic resource part.
+        const project = String(msg.project || ''), session = String(msg.session || '');
+        if (!project || !session) return reply({ t: 'skills', skills: listSkills() });
+        return reply({ t: 'skills', skills: await bionicSessionSkills(project, session) });
+      }
       case 'bionic-builtins': {
         // Bionic's real built-in slash commands for this chat: the slashCommands on its
         // ngModuleDiagnostics (context-compaction-v1 -> /compact, code-review-v1 -> /code-review).
@@ -3560,6 +3653,12 @@ async function handle(c, raw) {
         const t = bionicTarget(msg, need);
         const r = await bionicOneShot(['--set-archived', t.project, t.sessionId, 'true']);
         if (!r.ok) throw new Error(r.error);
+        // Hide every bridge session bound to the chat right away (no waiting for the next list).
+        let changed = false;
+        for (const x of bionicSessionsOnChat(t.project, t.sessionId)) {
+          if (!x.archived) { x.archived = true; changed = true; }
+        }
+        if (changed) { broadcastSessions(); scheduleSave(); }
         return reply({ t: 'ok' });
       }
       case 'lms-start': {
@@ -3586,12 +3685,37 @@ async function handle(c, raw) {
           const chat = (Array.isArray(r.sessionsByProject[b.project]) ? r.sessionsByProject[b.project] : []).find((y) => y && y.id === b.sessionId);
           if (chat && typeof chat.model === 'string' && chat.model && chat.model !== x.model) { x.model = chat.model; modelChanged = true; }
         }
-        if (modelChanged) broadcastSessions();
+        // Archived chats come back on every --list (the driver splits them out of sessionsByProject):
+        // any bridge session bound to one stays hidden on the phone until Bionic unarchives it.
+        let archivedChanged = false;
+        if (Array.isArray(r.archivedSessions)) {
+          const arch = new Set(r.archivedSessions.map((a) => `${a.project}\n${a.id}`));
+          for (const x of [...sessions.values()]) {
+            if (x.harness !== 'bionic') continue;
+            const b = resolveBionicSession(x);
+            const now = !!(b && arch.has(`${b.project}\n${b.sessionId}`));
+            if (!!x.archived !== now) { x.archived = now; archivedChanged = true; }
+          }
+        }
+        if (modelChanged || archivedChanged) broadcastSessions();
+        if (archivedChanged) scheduleSave();
         return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels, externalModels, modelReasoning });
       }
       // Brings the titles of the bridge's Bionic sessions up to date with Bionic (the main list asks on connect).
       case 'bionic-sync-names': return reply({ t: 'ok', changed: await syncBionicNames(!!msg.force) });
-      case 'bionic-open': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
+      case 'bionic-open': {
+        // A row left over from a stale list (the chat was deleted in Bionic a moment ago) must not
+        // become a bridge session whose driver retries a dead chat forever. Confirm the chat is still
+        // in Bionic before opening a new bridge session on it: a chat already open on the bridge skips
+        // the check, and only a definitive "not found" refuses the open (if Bionic cannot answer, the
+        // driver tries as before).
+        const project = String(msg.project ?? '').trim();
+        const chatId = String(msg.session ?? '').trim();
+        if (project && chatId && !openBionicSessionFor(project, chatId) && (await bionicChatExists(project, chatId)) === false) {
+          throw new Error('That Bionic chat was deleted in Bionic. The list will refresh.');
+        }
+        return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'attach')) });
+      }
       case 'bionic-create': return reply({ t: 'created', session: summary(createBionicSession(c, msg, 'create-in')) });
       case 'bionic-new-project': {
         const name = String(msg.name ?? '').trim();
@@ -3679,7 +3803,9 @@ async function handle(c, raw) {
         }
         if (purged) {
           const r = await bionicOneShot(['--delete-session', t.project, t.sessionId]);
-          if (!r.ok) throw new Error(r.error);
+          // A chat already gone from Bionic is deleted: the purge still closes the bridge sessions
+          // left on it (a stale row, a chat removed in the Bionic app, the zombie from 2026-12-30).
+          if (!r.ok && !bionicChatGone(r)) throw new Error(r.error);
         }
         // A purged chat takes its bridge sessions with it (every driver attached to it would otherwise
         // watch a dead chat, or recreate an empty one on restart). A KEPT chat keeps them: the phone's
@@ -3827,13 +3953,16 @@ async function handle(c, raw) {
           .filter((i) => i && typeof i.data === 'string' && /^image\/(jpeg|png|webp)$/.test(i.mimeType));
         const thumbs = (Array.isArray(msg.thumbs) ? msg.thumbs : []).slice(0, MAX_IMAGES).filter((t) => typeof t === 'string' && t.length < 40000);
         const files = parseFiles(msg.files, msg.id);
-        if (!text.trim() && !images.length && !files.length) throw new Error('Empty message');
+        // Bionic skills picked in the composer: SKILL.md paths the driver turns into resource parts.
+        const skills = (Array.isArray(msg.skills) ? msg.skills : []).slice(0, 8)
+          .filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+        if (!text.trim() && !images.length && !files.length && !skills.length) throw new Error('Empty message');
         if (Buffer.byteLength(text) > MAX_PROMPT) throw new Error('Message is too long (100 KB max)');
         const s = need(msg.id);
         const cid = typeof msg.cid === 'string' ? msg.cid.slice(0, 64) : '';
         // A phone that lost the connection mid-send retries with the same cid; don't run the message twice.
         if (cid && s.recentCids?.includes(cid)) return reply({ t: 'ok', duplicate: true });
-        sendToSession(s, text, images, thumbs, msg.interrupt === true, files, cid);
+        sendToSession(s, text, images, thumbs, msg.interrupt === true, files, cid, skills);
         if (cid) s.recentCids = [...(s.recentCids || []).slice(-49), cid];
         return reply({ t: 'ok' });
       }
@@ -3853,6 +3982,12 @@ async function handle(c, raw) {
         }
         if (!target) throw new Error('That message is no longer in this chat');
         const fromSeq = target.seq;
+        const h = harnessList().find((x) => x.id === s.harness);
+        const p = procs.get(s.id) || (h && h.mode === 'rpc' ? startProcess(s, h, null) : null);
+        // A turn was live in this chat: the rollback below cancels it. Mute its leftover records
+        // and drop what is still buffered for it before truncating (a pending stream flush would
+        // otherwise land after the undo note; the cancelled call's error used to land in the chat).
+        if (h && h.id === 'bionic' && p && p.beginRevert && (s.state === 'running' || s.state === 'waiting')) p.beginRevert();
         s.events = s.events.filter((e) => e.seq < fromSeq);
         // The entries this removed are gone from the transcript: a driver that respawns later must catch
         // up from here, not re-deliver what the revert just dropped.
@@ -3860,10 +3995,10 @@ async function handle(c, raw) {
         markTranscript(s);
         scheduleSave();
         for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'truncated', id: s.id, fromSeq });
-        const h = harnessList().find((x) => x.id === s.harness);
-        if (h && h.mode === 'rpc') {
-          const p = procs.get(s.id) || startProcess(s, h, null);
-          if (p) rpcWrite(p, { type: 'revert-message', entryId: entryId || target.entryId || '', text: target.text });
+        // The undo gets a calm status line in the chat (like Interrupted), never silence or an error.
+        pushEvent(s, { kind: 'status', text: 'Message undone' });
+        if (h && h.mode === 'rpc' && p) {
+          rpcWrite(p, { type: 'revert-message', entryId: entryId || target.entryId || '', text: target.text });
         }
         return reply({ t: 'ok' });
       }
@@ -3901,8 +4036,10 @@ async function handle(c, raw) {
             // content alive in Bionic, even when the phone's snapshot looked empty. Unknown counts keep too.
             const keep = msg.force !== true && (await bionicChatHasContent(b.project, b.sessionId)) !== false;
             if (!keep) {
-              try { await bionicOneShot(['--delete-session', b.project, b.sessionId]); }
-              catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
+              try {
+                const r = await bionicOneShot(['--delete-session', b.project, b.sessionId]);
+                if (!r.ok && !bionicChatGone(r)) console.error(`bionic cleanup for ${s.id} failed: ${r.error || 'no result'}`);
+              } catch (e) { console.error(`bionic cleanup for ${s.id} failed: ${e.message || e}`); }
             } else {
               // The chat is still in Bionic with content, so its bridge session stays too: closing it
               // would cost the next open its id (and with it this transcript and the phone's disk
@@ -5024,13 +5161,3 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 </script>
 </body>
 </html>`;
-
-// DUMMY TEST FUNCTION (temporary, for diff-highlight verification)
-function dummyWidgetConfig() {
-  const widgetName = 'gamma-panel';
-  const maxRetries = 4;
-  const timeoutMs = 3500;
-  const enabled = true;
-  const label = 'Hello again from dummy';
-  return { widgetName, maxRetries, timeoutMs, enabled, label };
-}

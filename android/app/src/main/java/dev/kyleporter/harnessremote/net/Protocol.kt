@@ -16,6 +16,8 @@ data class Outgoing(
     val photos: List<Photo>,
     val interrupt: Boolean,
     val files: List<FileAttachment> = emptyList(),
+    /** SKILL.md paths of the Bionic skills picked in the composer (sent as resource parts). */
+    val skills: List<String> = emptyList(),
 )
 
 data class Server(
@@ -55,15 +57,8 @@ data class HarnessInfo(
     val available: Boolean,
     val reason: String?,
     val command: String,
-    /** Cloud API models the harness can switch between in place (vibe); null for local-model harnesses. */
-    val apiModels: List<String>? = null,
-    val defaultModel: String = "",
-    /** The effort a session runs at before the user picks one (vibe: high); blank when the harness has none. */
-    val defaultEffort: String = "",
     /** Effort levels the target accepts; null means the app's own [EFFORT_LEVELS]. */
     val effortLevels: List<String>? = null,
-    /** Every turn is billed to an API key (vibe / Claude API). */
-    val spendsCredits: Boolean = false,
 )
 
 data class Hello(
@@ -135,6 +130,8 @@ data class BridgeEvent(
     val method: String = "",
     val message: String = "",
     val options: List<String> = emptyList(),
+    /** Per-option free-form hint (empty = that option answers immediately); only for select asks. */
+    val optionFreeForm: List<String> = emptyList(),
     val placeholder: String = "",
     val steer: Boolean = false,
     val queued: Boolean = false,
@@ -170,8 +167,9 @@ data class EditedFile(val path: String, val additions: Int, val deletions: Int, 
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
 
-/** A Bionic skill on disk (SKILL.md under ~/.lmstudio/skills or ~/.claude/skills), as the bridge lists it. */
-data class SkillInfo(val name: String, val description: String)
+/** A Bionic skill (SKILL.md), as the bridge lists it. [path] is Bionic's own resourceId for the
+ *  skill, sent back on a send as a resource part so Bionic loads that exact skill. */
+data class SkillInfo(val name: String, val description: String, val path: String = "")
 
 /** A Bionic built-in slash command for a chat (e.g. /compact, /code-review), as the bridge
  *  reads it live from that chat's module diagnostics. */
@@ -291,23 +289,8 @@ fun parseHarness(o: JSONObject) = HarnessInfo(
     available = o.optBoolean("available"),
     reason = o.strOrNull("reason"),
     command = o.str("command"),
-    apiModels = o.optJSONArray("apiModels").strings().ifEmpty { null },
-    defaultModel = o.str("defaultModel"),
-    defaultEffort = o.str("defaultEffort"),
     effortLevels = o.optJSONArray("effortLevels").strings().ifEmpty { null },
-    spendsCredits = o.optBoolean("spendsCredits"),
 )
-
-/**
- * "Claude opus · effort high · spends credits" for a harness that bills an API key (vibe), so the
- * user always sees which Claude is being paid for; null for every other harness.
- */
-fun paidLabel(h: HarnessInfo?, model: String, effort: String): String? {
-    if (h == null || !h.spendsCredits) return null
-    val m = model.ifBlank { h.defaultModel }.ifBlank { "default model" }
-    val e = effort.ifBlank { h.defaultEffort }.ifBlank { "default" }
-    return "Claude $m · effort $e · spends credits"
-}
 
 fun parseHello(o: JSONObject) = Hello(
     host = o.str("host"),
@@ -362,6 +345,7 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     method = o.str("method"),
     message = o.str("message"),
     options = o.optJSONArray("options").strings(),
+    optionFreeForm = o.optJSONArray("optionFreeForm").strings(),
     placeholder = o.str("placeholder"),
     steer = o.optBoolean("steer"),
     queued = o.optBoolean("queued"),
@@ -397,6 +381,29 @@ fun parseEditedFile(o: JSONObject) = EditedFile(
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)
+
+/** Merge a server history snapshot into the events already held. Both inputs must be sorted
+ *  ascending and unique by seq. A duplicate seq keeps the server copy (it carries later in-place
+ *  mutations such as a user_entry entryId pin that a live copy received earlier did not). */
+internal fun mergeEvents(server: List<BridgeEvent>, local: List<BridgeEvent>): List<BridgeEvent> {
+    if (server.isEmpty()) return local
+    if (local.isEmpty()) return server
+    val out = ArrayList<BridgeEvent>(server.size + local.size)
+    var i = 0
+    var j = 0
+    while (i < server.size && j < local.size) {
+        val s = server[i]
+        val l = local[j]
+        when {
+            s.seq < l.seq -> { out += s; i++ }
+            l.seq < s.seq -> { out += l; j++ }
+            else -> { out += s; i++; j++ }
+        }
+    }
+    while (i < server.size) out += server[i++]
+    while (j < local.size) out += local[j++]
+    return out
+}
 
 fun parseModels(o: JSONObject): ModelCatalog {
     val models = o.optJSONArray("lmstudio").mapObjects { ModelInfo("lmstudio", it.str("name"), it.str("params"), it.optBoolean("vision")) } +
@@ -450,6 +457,17 @@ val BIONIC_FALLBACK_EFFORTS = listOf("low", "medium", "high")
  *  models LM Studio serves, and in-use bindings that still look like live indexed ids. */
 fun BionicCatalog.offeredModels(): List<String> =
     saneModelNames(sessionsByProject.values.flatten().map { it.model }, externalModels + localModels)
+
+/**
+ * The same catalog with one chat removed from its project (e.g. right after archiving it from
+ * the phone), so the overview never flashes the chat back from a stale catalog while the next
+ * bionic-list is still in flight. Returns this instance unchanged when the chat is not there.
+ */
+fun BionicCatalog.withoutChat(projectId: String, chatId: String): BionicCatalog {
+    val chats = sessionsByProject[projectId] ?: return this
+    if (chats.none { it.id == chatId }) return this
+    return copy(sessionsByProject = sessionsByProject + (projectId to chats.filterNot { it.id == chatId }))
+}
 
 /**
  * Model names worth offering as chips: Bionic's enabled external API models, plus in-use names that

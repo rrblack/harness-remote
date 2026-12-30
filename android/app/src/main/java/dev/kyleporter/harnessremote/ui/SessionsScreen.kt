@@ -1,5 +1,23 @@
 package dev.kyleporter.harnessremote.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -67,6 +85,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
@@ -92,11 +111,8 @@ import dev.kyleporter.harnessremote.net.BionicProject
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.SessionSummary
-import dev.kyleporter.harnessremote.net.baseName
 import dev.kyleporter.harnessremote.net.parseBionicList
-import dev.kyleporter.harnessremote.net.paidLabel
 import dev.kyleporter.harnessremote.net.plainText
-import dev.kyleporter.harnessremote.net.providerLabel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -162,18 +178,6 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // screen entry and the header flashes for a frame before the slide offset hides it.
     var drawerOpenedOnce by remember { mutableStateOf(false) }
 
-    // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
-    fun openDesktop(p: BionicProject, chat: BionicChat) {
-        if (busy != null) return
-        busy = "Opening ${chat.name}…"
-        scope.launch {
-            runCatching { client.bionicOpen(p.id, chat.id, chat.name) }
-                .onSuccess { hub.route.value = Route.Session(it.id) }
-                .onFailure { snackbar.showSnackbar(it.message ?: "Could not open the chat", withDismissAction = true) }
-            busy = null
-        }
-    }
-
     fun say(text: String) {
         scope.launch { snackbar.showSnackbar(text, withDismissAction = true) }
     }
@@ -188,6 +192,22 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     fun loadBionicCatalog() {
         if (!bionic || conn != ConnState.Connected) return
         scope.launch { runCatching { hub.refreshCatalog(client).await() } }
+    }
+    // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
+    fun openDesktop(p: BionicProject, chat: BionicChat) {
+        if (busy != null) return
+        busy = "Opening ${chat.name}…"
+        scope.launch {
+            runCatching { client.bionicOpen(p.id, chat.id, chat.name) }
+                .onSuccess { hub.route.value = Route.Session(it.id) }
+                .onFailure {
+                    // A row that will not open may be a chat deleted in Bionic since the list was read:
+                    // refresh the catalog so the stale row goes away instead of lingering.
+                    loadBionicCatalog()
+                    snackbar.showSnackbar(it.message ?: "Could not open the chat", withDismissAction = true)
+                }
+            busy = null
+        }
     }
     // Pull-to-refresh (and the top-bar button): re-pull the bridge session list and the Bionic
     // catalog in parallel, so the wait is the slowest one (the catalog driver run), not the sum
@@ -215,7 +235,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     BackHandler(enabled = selecting) { exitSelecting() }
 
     // Merged bridge + desktop-only chats, built once so the filter drawer and the list share it.
-    val allRows = remember(sessions, bionicCatalog) {
+    val allRows = remember(sessions, bionicCatalog, harnessNames) {
         val attached = sessions.filter { it.bionicSession.isNotBlank() }.map { it.bionicSession }.toSet()
         val desktop = bionicCatalog?.projects.orEmpty().flatMap { p ->
             bionicCatalog?.sessionsByProject?.get(p.id).orEmpty()
@@ -224,7 +244,12 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     ChatRow.Desktop(
                         key = "d:${p.id}:${chat.id}",
                         title = chat.name.ifBlank { "Untitled chat" },
-                        subtitle = chatSubtitle(p, chat),
+                        // Same subtitle format as a bridge row: harness · model · project.
+                        subtitle = chatSubtitle(
+                            harnessName = harnessNames["bionic"] ?: "Bionic",
+                            model = chat.model,
+                            projectName = p.name,
+                        ),
                         updatedAt = chat.updatedAt,
                         project = p, chat = chat,
                     )
@@ -310,15 +335,8 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         visibleBridgeIds.forEach { client.prefetch(it) }
     }
     val filterOptions = remember(allRows, harnessNames, bionicCatalog) {
-        val projectNames = bionicCatalog?.projects?.associate { it.id to it.name }.orEmpty()
-        // Built-in projects the driver hides from the catalog (Orchestration) still show up on
-        // bridge sessions: never display a raw UUID chip, fall back to the known name instead.
-        val builtinNames = mapOf(
-            "d49037d8-47f4-5808-9028-c707de117f8f" to "No Project",
-            "635e2fda-18a1-5f72-b988-792a1a749cac" to "Orchestration",
-            "default-project-identifier" to "Default",
-        )
-        val projectLabel: (String) -> String = { projectNames[it] ?: builtinNames[it] ?: "Project ${it.take(8)}" }
+        val projects = bionicCatalog?.projects.orEmpty()
+        val projectLabel: (String) -> String = { bionicProjectLabel(it, projects) }
         ChatFilterOptions(
             models = allRows.map { it.rowModel() }.filter { it.isNotBlank() }.distinct().sorted(),
             harnesses = allRows.map { it.rowHarness() }.distinct().sortedBy { harnessNames[it] ?: it }.map { it to (harnessNames[it] ?: it) },
@@ -351,32 +369,72 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
+                // Selection mode eases the top bar from browsing (name + connection, filter and
+                // refresh) to selecting (count + delete). Swapping between the two modes is one
+                // after another, never both at once: the old title/icons leave completely, then
+                // the new ones arrive (Kyle, 2026-12-30: the cross-fade left "1 selected" and
+                // the server name ghosted over each other when the last check came off). Count
+                // changes inside a selection still just cross-fade while the digits slide.
                 navigationIcon = {
-                    IconButton(onClick = { if (selecting) exitSelecting() else hub.disconnect() }) {
-                        Icon(if (selecting) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack, if (selecting) "Cancel selection" else "Disconnect")
+                    val sel = selecting
+                    IconButton(onClick = { if (sel) exitSelecting() else hub.disconnect() }) {
+                        AnimatedContent(
+                            targetState = sel,
+                            transitionSpec = { fadeIn(tween(140, delayMillis = 80)) togetherWith fadeOut(tween(80)) },
+                            label = "nav icon",
+                        ) { s ->
+                            Icon(if (s) Icons.Filled.Close else Icons.AutoMirrored.Filled.ArrowBack, if (s) "Cancel selection" else "Disconnect")
+                        }
                     }
                 },
                 title = {
                     Column {
-                        Text(if (selecting) "${selectedRows.size} selected" else client.server.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (!selecting) ConnLine(conn, hello?.version)
+                        AnimatedContent(
+                            targetState = selecting to selectedRows.size,
+                            transitionSpec = {
+                                if (initialState.first != targetState.first) {
+                                    (fadeIn(tween(160, delayMillis = 90)) + slideInVertically(tween(160, delayMillis = 90)) { it / 8 }) togetherWith
+                                        (fadeOut(tween(90)) + slideOutVertically(tween(90)) { -it / 8 })
+                                } else {
+                                    (fadeIn(tween(140)) + slideInVertically(tween(140)) { it / 4 }) togetherWith
+                                        (fadeOut(tween(90)) + slideOutVertically(tween(90)) { -it / 4 })
+                                }
+                            },
+                            label = "top bar title",
+                        ) { (sel, count) ->
+                            Text(if (sel) "$count selected" else client.server.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        AnimatedVisibility(visible = !selecting, enter = fadeIn(tween(160, delayMillis = 90)), exit = fadeOut(tween(90))) {
+                            ConnLine(conn, hello?.version)
+                        }
                     }
                 },
                 actions = {
-                    if (selecting) {
-                        IconButton(onClick = { if (selectedRows.isNotEmpty()) deleteConfirm = true }) {
-                            Icon(Icons.Filled.Delete, "Delete selected chats", tint = Red)
-                        }
-                    } else {
-                        if (tab == 0) {
-                            val active = chatFilter.activeCount
-                            IconButton(onClick = { drawerOpenedOnce = true; scope.launch { filterDrawerState.open() } }) {
-                                BadgedBox(badge = { if (active > 0) Badge { Text(active.toString()) } }) {
-                                    Icon(Icons.Filled.Tune, "Filter chats")
+                    AnimatedContent(
+                        targetState = selecting,
+                        transitionSpec = {
+                            (fadeIn(tween(150, delayMillis = 80)) + scaleIn(tween(150, delayMillis = 80), initialScale = 0.85f)) togetherWith
+                                (fadeOut(tween(80)) + scaleOut(tween(80), targetScale = 0.85f))
+                        },
+                        label = "top bar actions",
+                    ) { sel ->
+                        if (sel) {
+                            IconButton(onClick = { if (selectedRows.isNotEmpty()) deleteConfirm = true }) {
+                                Icon(Icons.Filled.Delete, "Delete selected chats", tint = Red)
+                            }
+                        } else {
+                            Row {
+                                if (tab == 0) {
+                                    val active = chatFilter.activeCount
+                                    IconButton(onClick = { drawerOpenedOnce = true; scope.launch { filterDrawerState.open() } }) {
+                                        BadgedBox(badge = { if (active > 0) Badge { Text(active.toString()) } }) {
+                                            Icon(Icons.Filled.Tune, "Filter chats")
+                                        }
+                                    }
                                 }
+                                IconButton(onClick = { refreshChats(forceNames = true) }) { Icon(Icons.Filled.Refresh, "Refresh") }
                             }
                         }
-                        IconButton(onClick = { refreshChats(forceNames = true) }) { Icon(Icons.Filled.Refresh, "Refresh") }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
@@ -409,30 +467,71 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // inside the guide-rail Row.
     @Composable
     fun ChatCard(row: ChatRow, modifier: Modifier) {
+        // Hold-to-select motion (1.6.211): the card dips slightly once a hold is truly recognized
+        // (never on a plain tap), its fill eases to a red-tinted surface while it is checked, and
+        // every row's checkbox slides in (fade + horizontal expand) when multi-select opens, so
+        // titles glide right instead of the list jumping sideways. All short and small; nothing
+        // bounces.
+        val checked = selecting && selectedRows.any { it.key == row.key }
+        // What the box shows while the selection UI slides away: its last look from when selection
+        // was still open (kept in sync while selecting, frozen on the way out).
+        val boxChecked = remember { mutableStateOf(checked) }
+        SideEffect { if (selecting) boxChecked.value = checked }
+        var pressed by remember { mutableStateOf(false) }
+        val pressScale by animateFloatAsState(
+            targetValue = if (pressed) 0.975f else 1f,
+            animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+            label = "row press",
+        )
+        val cardColor by animateColorAsState(
+            targetValue = if (checked) lerp(Surface, Red, 0.16f) else Surface,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "row selected",
+        )
+        val onTap = {
+            if (selecting) toggleRow(row) else when (row) {
+                is ChatRow.Bridge -> hub.route.value = Route.Session(row.s.id)
+                is ChatRow.Desktop -> openDesktop(row.project, row.chat)
+            }
+        }
+        // Tap opens the chat (or toggles selection while selecting); holding starts
+        // multi-select with this chat checked. Rename and delete live in the menu.
+        val rowModifier = modifier
+            .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+            .holdGesture(
+                scrollState = listState,
+                onTap = onTap,
+                onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
+                onHoldEnd = {},
+                onPress = { pressed = it },
+            )
+        // The checkbox every row shows while selecting (same row for bridge and desktop chats).
+        // On the way out (last row unchecked, X or Back) the box keeps its last checked look, so
+        // the checkmark fades and slides away together with the red tint instead of flipping to
+        // an empty square that lingers on a still-tinted card (Kyle, 2026-12-30).
+        val checkbox: @Composable () -> Unit = {
+            AnimatedVisibility(
+                visible = selecting,
+                enter = fadeIn(tween(160)) + expandHorizontally(tween(200)),
+                exit = fadeOut(tween(140)) + shrinkHorizontally(tween(160)),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = if (selecting) checked else boxChecked.value,
+                        onCheckedChange = { toggleRow(row) },
+                        colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                }
+            }
+        }
         when (row) {
             is ChatRow.Bridge -> {
                 val s = row.s
-                Card(
-    // Tap opens the chat (or toggles selection while selecting); holding starts
-    // multi-select with this chat checked. Rename and delete live in the menu.
-    modifier.holdGesture(
-        scrollState = listState,
-        onTap = { if (selecting) toggleRow(row) else hub.route.value = Route.Session(s.id) },
-        onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
-        onHoldEnd = {},
-    ),
-    colors = CardDefaults.cardColors(containerColor = Surface),
-) {
+                Card(rowModifier, colors = CardDefaults.cardColors(containerColor = cardColor)) {
     Column(Modifier.padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            if (selecting) {
-                Checkbox(
-                    checked = selectedRows.any { it.key == row.key },
-                    onCheckedChange = { toggleRow(row) },
-                    colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
-                )
-                Spacer(Modifier.width(4.dp))
-            }
+            checkbox()
             Text(
                 s.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -451,10 +550,11 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            // A paid harness (vibe) names the Claude being billed: "Claude opus · effort high · spends credits · folder".
-            paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
-                ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
-                    .joinToString(" · "),
+            // One format for bridge and desktop rows: harness · model · project (or folder).
+            row.rowSubtitle(
+                harnessNames = harnessNames,
+                projects = bionicCatalog?.projects.orEmpty(),
+            ),
             color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
         if (s.state == "waiting" && s.ask.isNotBlank()) {
@@ -485,25 +585,10 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     }
 }
             }
-            is ChatRow.Desktop -> Card(
-                modifier.holdGesture(
-                    scrollState = listState,
-                    onTap = { if (selecting) toggleRow(row) else openDesktop(row.project, row.chat) },
-                    onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
-                    onHoldEnd = {},
-                ),
-                colors = CardDefaults.cardColors(containerColor = Surface),
-            ) {
+            is ChatRow.Desktop -> Card(rowModifier, colors = CardDefaults.cardColors(containerColor = cardColor)) {
                 Column(Modifier.padding(14.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (selecting) {
-                            Checkbox(
-                                checked = selectedRows.any { it.key == row.key },
-                                onCheckedChange = { toggleRow(row) },
-                                colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                        }
+                        checkbox()
                         Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Spacer(Modifier.width(8.dp))
                         StateChip(if (row.chat.running) "running" else "idle")
@@ -743,56 +828,76 @@ private const val HOLD_SLOP_PX = 24f
  * in a lift is not a tap).
  * An event an inner clickable consumed (the 3-dot menu) is never a row tap: the child owns that
  * gesture. Events after the hold starts are consumed so an inner clickable cannot fire either.
+ * onPress(true) fires only once the hold is recognized (right before onHoldStart), never on a
+ * plain tap: a quick tap used to dip the card before the chat opened (Kyle, 2026-12-30).
+ * onPress(false) fires when the gesture ends; the callback runs on every exit path through
+ * finally. The callbacks live in rememberUpdatedState and pointerInput is keyed on Unit, so a
+ * recomposition mid-gesture (pressed flips when the hold starts, selecting opens the checkboxes)
+ * never restarts the pointer loop and drops the hold.
  */
+@Composable
 private fun Modifier.holdGesture(
     scrollState: LazyListState?,
     onTap: () -> Unit,
     onHoldStart: () -> Unit,
     onHoldEnd: () -> Unit,
-): Modifier =
-    pointerInput(onTap, onHoldStart, onHoldEnd) {
+    onPress: (Boolean) -> Unit = {},
+): Modifier {
+    val tap by rememberUpdatedState(onTap)
+    val holdStart by rememberUpdatedState(onHoldStart)
+    val holdEnd by rememberUpdatedState(onHoldEnd)
+    val press by rememberUpdatedState(onPress)
+    val scroll by rememberUpdatedState(scrollState)
+    return pointerInput(Unit) {
         // PointerInputScope is not a CoroutineScope, so the scroll watcher's launch/delay need one:
         // coroutineScope around the gesture loop, cancelled with the modifier like everything else.
         coroutineScope {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val start = down.position
-            var result = 0 // 0 pending, 1 quick lift (tap), 2 moved or taken over (cancel)
-            var scrolled = false
-            val watcher = scrollState?.let { state ->
-                launch {
-                    while (true) {
-                        if (state.isScrollInProgress) { scrolled = true; break }
-                        delay(16)
+            try {
+                var result = 0 // 0 pending, 1 quick lift (tap), 2 moved or taken over (cancel)
+                var scrolled = false
+                val watcher = scroll?.let { state ->
+                    launch {
+                        while (true) {
+                            if (state.isScrollInProgress) { scrolled = true; break }
+                            delay(16)
+                        }
                     }
                 }
-            }
-            withTimeoutOrNull(HOLD_TIMEOUT_MS) {
-                while (result == 0) {
+                withTimeoutOrNull(HOLD_TIMEOUT_MS) {
+                    while (result == 0) {
+                        val ev = awaitPointerEvent()
+                        val ch = ev.changes.firstOrNull() ?: continue
+                        when {
+                            // Consumed first: a tap on the row's 3-dot menu is taken by the IconButton
+                            // (the Main pass runs child before parent), and the row must not also fire
+                            // onTap and navigate the menu away. Only an unconsumed quick lift is a tap.
+                            ch.isConsumed || (ch.position - start).getDistance() > HOLD_SLOP_PX -> result = 2
+                            ev.type == PointerEventType.Release -> result = 1
+                        }
+                    }
+                }
+                watcher?.cancel()
+                if (scrolled) return@awaitEachGesture
+                if (result == 1) { tap(); return@awaitEachGesture }
+                if (result != 0) return@awaitEachGesture
+                // Only a real hold presses the card down; a quick tap must not nudge it.
+                press(true)
+                holdStart()
+                while (true) {
                     val ev = awaitPointerEvent()
                     val ch = ev.changes.firstOrNull() ?: continue
-                    when {
-                        // Consumed first: a tap on the row's 3-dot menu is taken by the IconButton
-                        // (the Main pass runs child before parent), and the row must not also fire
-                        // onTap and navigate the menu away. Only an unconsumed quick lift is a tap.
-                        ch.isConsumed || (ch.position - start).getDistance() > HOLD_SLOP_PX -> result = 2
-                        ev.type == PointerEventType.Release -> result = 1
-                    }
+                    ev.changes.forEach { it.consume() }
+                    if (ev.type == PointerEventType.Release || (ch.position - start).getDistance() > HOLD_SLOP_PX * 3) break
                 }
+                holdEnd()
+            } finally {
+                press(false)
             }
-            watcher?.cancel()
-            if (scrolled) return@awaitEachGesture
-            if (result == 1) { onTap(); return@awaitEachGesture }
-            if (result != 0) return@awaitEachGesture
-            onHoldStart()
-            while (true) {
-                val ev = awaitPointerEvent()
-                val ch = ev.changes.firstOrNull() ?: continue
-                ev.changes.forEach { it.consume() }
-                if (ev.type == PointerEventType.Release || (ch.position - start).getDistance() > HOLD_SLOP_PX * 3) break
-            }
-            onHoldEnd()
         }
         }
     }
+}
 

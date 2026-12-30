@@ -38,12 +38,7 @@ WINGET = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WinGet")
 # directory (e.g. "Harness Remote E2E" -> HR-E2E-workdir) hello.txt is written elsewhere and never listed.
 # "Orchestration" has an empty workspace, so the panel shows just hello.txt.
 BIONIC_PROJECT = os.environ.get("DEMO_BIONIC_PROJECT", "Orchestration")
-# Folder for the Claude API chat (typed into the folder field instead of the most recent folder).
-VIBE_FOLDER = os.environ.get("DEMO_VIBE_FOLDER", HERE)
-
 BIONIC_PROMPT = "Create a file called hello.txt in this folder. Content: Hello from Harness Remote"
-VIBE_PROMPT = "Reply with exactly: Hello from Claude, vibe harness online"
-VIBE_EXPECT = "vibe harness online"
 
 RETRIES = 5
 BACKOFF = 1.2
@@ -310,14 +305,14 @@ SAFE_TEXTS = {
     "New project", "Bionic", "No chats yet", "Idle", "Running", "Needs input", "Exited", "Recent",
     "PROJECT FOLDER", "Cancel", " \u203a ", "\u203a", "Open this path",
 }
-SAFE_PARTS = ["hello.txt", "hello from", "vibe harness", "reply with", "· demo", "hr-e2e",
+SAFE_PARTS = ["hello.txt", "hello from", "reply with", "· demo", "hr-e2e",
               BIONIC_PROJECT.lower(), "remote access app\\demo", "start in demo", "type a folder name"]
 
 
 def demo_path_parts():
-    parts = set(re.split(r"[\\/]", VIBE_FOLDER))
+    parts = set(re.split(r"[\\/]", HERE))
     parts.discard("")
-    drive = VIBE_FOLDER.split("\\")[0] + "\\" if ":" in VIBE_FOLDER else None
+    drive = HERE.split("\\")[0] + "\\" if ":" in HERE else None
     if drive:
         parts.add(drive)
     return parts
@@ -986,85 +981,6 @@ def demo():
             step("f2. close side panel", lambda ns: find(ns, desc="Close"), lambda ns: not has(ns, text="Artifacts"))
     else:
         SKIPPED.extend(["d. Bionic chat", "e. session settings", "f. artifacts download"])
-
-    # g. Claude API (vibe) chat, in VIBE_FOLDER, model haiku
-    REC.scene("vibe")
-    if not is_sessions(dump()):
-        step("g0. back to chat list", lambda ns: find(ns, desc="Back"), is_sessions, verify_timeout=5)
-    vibe_ok = step("g1. new session", lambda ns: fab(ns, "New session"),
-                   lambda ns: has(ns, text="HARNESS"), verify_timeout=6)
-    if vibe_ok:
-        row = scroll_into_view(lambda ns: find(ns, text="Vibe (Claude API)"), max_swipes=3)
-        if row is None or not row.enabled:
-            log("  SKIP: 'Vibe (Claude API)' harness not listed / not available")
-            vibe_ok = False
-        else:
-            tap_node(row, "(pick the Claude API harness)")
-            time.sleep(1.0)
-            field = scroll_into_view(lambda ns: find(ns, startswith="Type a folder name"), max_swipes=8)
-            if field is None:
-                ns = dump()
-                pf = find(ns, text="PROJECT FOLDER")
-                field = next((n for n in sorted(ns, key=lambda n: n.cy)
-                              if "EditText" in n.cls and pf is not None and n.cy > pf.cy), None)
-            if field is not None:
-                tap_node(field, "(folder field)")
-                time.sleep(0.6)
-                type_text(VIBE_FOLDER, per_word=False)
-                time.sleep(0.5)
-                ok_btn = find(dump(), desc="Open this path")
-                if ok_btn is not None:
-                    tap_node(ok_btn, "(open the typed folder)")
-                else:
-                    adb("shell", "input", "keyevent", "KEYCODE_ENTER")
-                time.sleep(0.8)
-                hide_keyboard()
-                base = os.path.basename(VIBE_FOLDER.rstrip("\\/"))
-                ok, _ = wait_for(lambda ns: find(ns, contains=VIBE_FOLDER.rstrip("\\/") + " ")
-                                 or find(ns, text=f"Start in {base}"), 8, what=f"folder set to {base}")
-                if not ok:
-                    log("  ! could not select the demo folder; using the default folder")
-                hide_keyboard()
-            start_btn = scroll_into_view(lambda ns: find(ns, startswith="Start in"), max_swipes=8)
-            if start_btn is None:
-                log("  SKIP: 'Start in ...' button not found")
-                vibe_ok = False
-            else:
-                wait_for(lambda ns: (lambda b: b is not None and b.enabled)(find(ns, startswith="Start in")), 10,
-                         what="Start button enabled")
-                vibe_ok = step("g2. start the Claude API chat", lambda ns: find(ns, startswith="Start in"),
-                               is_chat, verify_timeout=20)
-    if vibe_ok:
-        time.sleep(1.0)
-        if step("g3. open model picker", model_line, lambda ns: has(ns, text="Session settings")):
-            time.sleep(1.0)
-            hk = find(dump(), text="haiku")
-            if hk is not None:
-                tap_node(hk, "(model haiku)")
-                time.sleep(1.4)
-            else:
-                log("  ! haiku chip not found")
-                SKIPPED.append("g. pick haiku")
-            step("g4. close model picker", lambda ns: find(ns, text="Done"),
-                 lambda ns: not has(ns, text="Session settings"))
-        ml = model_line(dump())
-        log(f"  model line: {ml.text if ml else '?'}")
-        t_sent = send_message(VIBE_PROMPT)
-        if t_sent:
-            def vibe_done(ns, seen, running, el):
-                got = any(VIBE_EXPECT in n.text and "Reply with" not in n.text for n in ns)
-                return got and not running
-
-            ok = wait_reply(60, vibe_done)
-            REC.fast(t_sent + 1.5, time.monotonic() - 0.5)
-            if not ok:
-                SKIPPED.append("g. Claude API reply (timeout)")
-            time.sleep(2.5)
-        else:
-            SKIPPED.append("g. send Claude API message")
-    else:
-        SKIPPED.append("g. Claude API chat")
-        time.sleep(1.0)
 
     # h. back home
     REC.scene("end")

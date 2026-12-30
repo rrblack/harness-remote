@@ -10,7 +10,7 @@ import record_demo as r  # noqa: E402
 FOSSIFY = "org.fossify.keyboard/.services.SimpleKeyboardIME"
 SWIFTKEY = "com.touchtype.swiftkey/com.touchtype.KeyboardService"
 r.SCREEN["w"], r.SCREEN["h"] = 1080, 2424
-SAMPLES = [r.BIONIC_PROMPT, r.VIBE_PROMPT, r.VIBE_FOLDER]
+SAMPLES = [r.BIONIC_PROMPT, "Hello from Harness Remote, online", r.HERE]
 
 
 def read(lbl_cy):
@@ -26,8 +26,6 @@ try:
     r.step("open PC", lambda ns: r.find(ns, text="online"), r.is_sessions, required=True, verify_timeout=10)
     r.wait_for(lambda ns: r.has(ns, startswith="Connected"), 15)
     r.step("new session", lambda ns: r.fab(ns, "New session"), lambda ns: r.has(ns, text="HARNESS"), verify_timeout=6)
-    r.tap_node(r.scroll_into_view(lambda ns: r.find(ns, text="Vibe (Claude API)"), max_swipes=3))
-    time.sleep(0.8)
     lbl = r.scroll_into_view(lambda ns: r.find(ns, text="TITLE (OPTIONAL)"), max_swipes=8)
     ns = r.dump()
     field = next((n for n in sorted(ns, key=lambda n: n.cy) if "EditText" in n.cls and n.cy > lbl.cy), None)

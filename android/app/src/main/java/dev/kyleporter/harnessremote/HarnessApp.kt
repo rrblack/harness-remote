@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateListOf
 import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.parseBionicList
+import dev.kyleporter.harnessremote.net.withoutChat
 import dev.kyleporter.harnessremote.net.FileAttachment
 import dev.kyleporter.harnessremote.net.Photo
 import dev.kyleporter.harnessremote.net.Server
@@ -163,6 +164,27 @@ class Hub(private val app: Application) {
         catalogRefresh = job
         job.invokeOnCompletion { if (catalogRefresh === job) catalogRefresh = null }
         return job
+    }
+
+    /** Drops a chat from the cached Bionic catalog the moment it is archived from the phone, so
+     *  backing out to the overview never flashes it back before the next bionic-list lands.
+     *  Both the live [bionicCatalog] and the on-disk cache (bionicListCache) are trimmed. */
+    fun dropArchivedChatFromCatalog(projectId: String, chatId: String) {
+        if (projectId.isBlank() || chatId.isBlank()) return
+        bionicCatalog.value = bionicCatalog.value?.withoutChat(projectId, chatId)
+        runCatching {
+            val raw = prefs.getString("bionicListCache", null)?.takeIf { it.isNotBlank() } ?: return@runCatching
+            val o = JSONObject(raw)
+            val chats = o.optJSONObject("sessionsByProject")?.optJSONArray(projectId) ?: return@runCatching
+            val kept = JSONArray()
+            for (i in 0 until chats.length()) {
+                val c = chats.optJSONObject(i) ?: continue
+                if (c.optString("id") != chatId) kept.put(c)
+            }
+            if (kept.length() == chats.length()) return@runCatching
+            o.optJSONObject("sessionsByProject")?.put(projectId, kept)
+            prefs.edit().putString("bionicListCache", o.toString()).apply()
+        }
     }
 
     /** The effort level Kyle last picked for a model (New Session chips or a chat's settings), so a

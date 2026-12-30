@@ -38,8 +38,7 @@
 // kept for real problems; set BIONIC_DRIVER_DEBUG=1 for verbose diagnostics.
 //
 // Env: BIONIC_CDP_HOST (127.0.0.1), BIONIC_CDP_PORT (9222; bionic.port in config.json overrides the
-// default), VIBE_HOME (folder of claude_cli.py, for the live
-// Claude work log; default ~/Documents/AI Projects/Coding Harness), BIONIC_PROJECTS_DIR
+// default), BIONIC_PROJECTS_DIR
 // (~/.lmstudio/apps/bionic/projects), HARNESS_REMOTE_PERMISSIONS (auto|ask, set by the bridge),
 // HARNESS_REMOTE_CONTROL (set by the bridge; used as the key that maps this bridge session to its
 // Bionic session so a restarted driver continues the same Bionic chat), BIONIC_ATTACH_PROJECT /
@@ -60,7 +59,6 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { StringDecoder } from 'node:string_decoder';
 
 const CDP_HOST = process.env.BIONIC_CDP_HOST || '127.0.0.1';
 // Port resolution: env override > bionic.port in ~/.harness-remote/config.json > 9222. The config
@@ -440,6 +438,7 @@ const AGENT = String.raw`(function (ID, BINDING) {
       subSessionType: s.subSessionType || '',
       parentSessionId: s.parentSessionId || '', // side chats branch off this Bionic session id
       firstSignificantEntryId: s.firstSignificantEntryId || '', // the forkPoint the side chat branched from
+      archived: !!s.isArchived,
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
@@ -969,6 +968,9 @@ async function ensureSession() {
 
 async function watch() {
   await agent('watch', scope(), bionic.sessionId);
+  // The chat's own queue (queuedUserTurns): module slash commands that ask a question before they run
+  // (e.g. /code-review) keep that question on their queue entry, not on the elicitation signal.
+  try { await agent('guardQueue', scope(), bionic.sessionId, true); } catch (e) { debug(`queue watch: ${e.message}`); }
   // Nothing seen yet (a new chat, or a restart without a catch-up point): what is there now counts as known,
   // so the health check only looks at entries that arrive from here on.
   if (!seen.ids.size) {
@@ -1183,6 +1185,11 @@ async function replayHistory() {
 
 // Messages sent from the phone: their user entries are already on the phone, so don't echo them back.
 const ownTexts = [];
+// Bionic appends an `interrupted` entry right before a user message that interrupted a running
+// turn. When the message was typed in the Bionic app on the PC, the phone shows "Interrupted"
+// instead of echoing the PC-only text (Kyle, 2026-12-30).
+let interruptedEntryAt = 0, interruptedEntryId = '';
+const PC_INTERRUPT_WINDOW_MS = 2500;
 const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
 const rememberOwn = (t) => { ownTexts.push(norm(t)); if (ownTexts.length > 20) ownTexts.shift(); };
 function isOwn(t) {
@@ -1196,11 +1203,11 @@ function isOwn(t) {
 
 const run = {
   gen: 0,             // bumps per run, so late callbacks from an earlier run are ignored
-  active: false, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false,
+  active: false, sawRunning: false, interrupting: false, reverting: false, rpcDone: false, streamed: false, errorReported: false,
   sawModelCall: false, callProduced: false, // the last model call produced a delta or a tool call
   parts: new Map(),   // partIndex -> { type, uid, name } for the message being generated
   tools: new Map(),   // uniqueToolCallId -> { name, args, result, isError, durationMs, started, ended }
-  abortTimer: null, idleTimer: null,
+  abortTimer: null, idleTimer: null, revertTimer: null,
 };
 let lastStatus = 'idle';
 
@@ -1208,7 +1215,7 @@ function startRun() {
   clearTimeout(run.idleTimer);
   clearTimeout(run.abortTimer);
   run.gen++;
-  Object.assign(run, { active: true, sawRunning: false, interrupting: false, rpcDone: false, streamed: false, errorReported: false, sawModelCall: false, callProduced: false });
+  Object.assign(run, { active: true, sawRunning: false, interrupting: false, reverting: false, rpcDone: false, streamed: false, errorReported: false, sawModelCall: false, callProduced: false });
   run.parts.clear();
   out({ type: 'agent_start' });
   out({ type: 'turn_start' });
@@ -1222,26 +1229,32 @@ function startRun() {
 // Exactly one agent_settled per run.
 function settle(aborted) {
   if (!run.active) return;
+  // A message undo (revert-message) rolls Bionic back while this run is live, so Bionic cancels
+  // the turn for us. The cancelled call returning no output is not a model failure (Kyle,
+  // 2026-12-30: undoing a message painted "The model call returned no response" into the chat),
+  // and the turn is not an interruption either: report it as a revert so the bridge stays quiet.
+  const reverted = run.reverting;
   // A model call that started but produced nothing and reported no error (e.g. the upstream
   // answered 402 and Bionic only showed it in its UI, settling back to idle with no transcript
   // entry): say so, or the phone reports the turn as done with no error in sight.
-  if (run.sawModelCall && !run.callProduced && !run.errorReported && !aborted && !run.interrupting) {
+  if (run.sawModelCall && !run.callProduced && !run.errorReported && !aborted && !run.interrupting && !reverted) {
     run.errorReported = true;
     fail('model', 'The model call returned no response (the upstream may have rejected it \u2014 e.g. a 402 or 503). Check the Bionic app for the exact error, then send again.');
   }
   clearTimeout(run.abortTimer);
   clearTimeout(run.idleTimer);
+  clearTimeout(run.revertTimer);
   for (const [uid, t] of run.tools) {
     if (t.started && !t.ended) endTool(uid, true, aborted ? 'Interrupted' : (t.result || ''));
     clearTimeout(t.timer);
   }
-  vibeStop();
   preRunBuffer.length = 0; // deltas for a dead run must not flush into the next one
   run.active = false;
+  run.reverting = false;
   run.tools.clear();
   run.parts.clear();
   ask = null;
-  out(aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
+  out(reverted ? { type: 'agent_settled', reverted: true } : aborted ? { type: 'agent_settled', aborted: true } : { type: 'agent_settled' });
   scheduleNameCheck();
   if (afterSettle) { const next = afterSettle; afterSettle = null; queue(() => sendPrompt(next)); }
   // Every settled run refreshes the catch-up point (bionic-seen.json) so a driver that dies next
@@ -1283,7 +1296,6 @@ function startTool(uid, name, args) {
   t.name = name || t.name;
   if (args) t.args = args;
   out({ type: 'tool_execution_start', toolCallId: uid, toolName: t.name, args: t.args || {} });
-  vibeOnToolStart(uid, t.args);
 }
 
 function endTool(uid, isError, text) {
@@ -1291,7 +1303,6 @@ function endTool(uid, isError, text) {
   if (!t || t.ended || !run.active) return;
   t.ended = true;
   clearTimeout(t.timer);
-  vibeOnToolEnd(uid);
   out({ type: 'tool_execution_end', toolCallId: uid, toolName: t.name, isError: !!isError,
     durationMs: Math.round(t.durationMs ?? (Date.now() - (t.started || Date.now()))),
     result: { content: [{ type: 'text', text: String(text ?? '') }] } });
@@ -1387,149 +1398,6 @@ async function setBridgeTitle(name) {
   });
 }
 
-// ---------------------------------------------------------------- live work log of a delegated Claude run
-
-// Bionic sends a shell command's output only when the command ends (its watch stream has no tool output
-// packets), so a Claude run delegated through the vibe skill (claude_cli.py -T) shows nothing while it
-// works, in Bionic and on the phone. The vibe harness appends its work log to vibe_trace.log as it goes:
-// tail that file and send it as the running tool's live output (the phone shows it under the tool card,
-// like pi's bash output). A detached run (Start-Process, nohup, &) keeps feeding whichever tool runs
-// next (the model's poll calls) until its vibe_result.json appears or the Bionic run ends.
-const VIBE_HOME = process.env.VIBE_HOME || path.join(os.homedir(), 'Documents', 'AI Projects', 'Coding Harness');
-const VIBE_LIVE_MAX = 6000;
-// Runs claude_cli.py (py/python, or Start-Process ... -ArgumentList 'claude_cli.py ...'), not just names it (git add, grep, cat).
-const VIBE_RUNS = /(^|[\s"'&|;(\\/])(py|python[\d.]*)(\.exe)?["']?\s+[^\n;|]*?claude_cli\.py|-ArgumentList\s+[^\n]*?claude_cli\.py/i;
-const VIBE_DETACHED = /Start-Process|\bnohup\b|\bsetsid\b|\bdisown\b|\bstart\s+("[^"]*"\s+)?\/b\b|(^|[^&])&\s*$/im;
-let vibe = null; // the delegated run being followed
-
-const winPath = (p) => { const m = /^\/([a-zA-Z])\/(.*)$/.exec(p); return path.normalize(m ? `${m[1]}:/${m[2]}` : p); };
-const commandOf = (args) => (args && typeof args === 'object' ? Object.values(args).filter((v) => typeof v === 'string').join('\n') : String(args || ''));
-
-// Folder of the claude_cli.py the command runs (its trace log and result file live next to it).
-function vibeDirOf(cmd) {
-  const cands = [];
-  // A match may not run across another drive letter ("cd C:\a && py C:\b\claude_cli.py" must give C:\b).
-  for (const m of cmd.matchAll(/([A-Za-z]:[\\/](?:(?![A-Za-z]:[\\/])[^"'\n\r])*?|\/[a-zA-Z]\/[^"'\n\r]*?)[\\/]claude_cli\.py/g)) cands.push(m[1]);
-  for (const m of cmd.matchAll(/-WorkingDirectory\s+(?:"([^"]+)"|'([^']+)'|(\S+))/gi)) cands.push(m[1] || m[2] || m[3]);
-  for (const m of cmd.matchAll(/(?:^|[;&|\n]\s*)cd\s+(?:\/d\s+)?(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/gi)) cands.push(m[1] || m[2] || m[3]);
-  for (const c of cands) {
-    const dir = winPath(c.trim());
-    try { if (fs.existsSync(path.join(dir, 'claude_cli.py'))) return dir; } catch {}
-  }
-  return VIBE_HOME;
-}
-
-function vibeOnToolStart(uid, args) {
-  const cmd = commandOf(args);
-  if (VIBE_RUNS.test(cmd)) {
-    vibeStop();
-    if (!/(^|[\s'",])(-[a-z]*T[a-z]*|--trace)(?=[\s'",]|$)/.test(cmd)) {
-      progress(uid, 'This Claude call runs without -T, so it writes no live work log. Its output arrives when it finishes.');
-      return;
-    }
-    const dir = vibeDirOf(cmd);
-    const tl = /--trace-log\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(cmd);
-    const log = tl ? path.resolve(dir, winPath(tl[1] || tl[2] || tl[3])) : path.join(dir, 'vibe_trace.log');
-    let offset = 0;
-    try { offset = fs.statSync(log).size; } catch {}
-    vibe = {
-      log, resultFile: path.join(dir, 'vibe_result.json'), offset, decoder: new StringDecoder('utf8'), pend: '', inThink: false,
-      text: `Waiting for Claude to start (Bionic may review the command first). Live work log, ${log}:\n`, started: Date.now(), lastGrow: Date.now(),
-      launcher: uid, detached: VIBE_DETACHED.test(cmd), timer: null, finished: false, shownTo: new Set(),
-    };
-    vibe.timer = setInterval(vibePoll, 700);
-    debug(`following Claude's work log ${log} (detached: ${vibe.detached})`);
-  }
-  if (vibe) vibePush();
-}
-
-function vibeOnToolEnd(uid) {
-  if (!vibe) return;
-  if (vibe.launcher === uid && !vibe.detached) return vibeStop();
-  // A detached run goes on after its launch command returns. Once it has finished, stop after the
-  // final work log was shown on a tool card (the launch itself or the model's next poll).
-  if (vibe.finished && vibe.shownTo.has(uid)) vibeStop();
-}
-
-// A detached run wrote its result: stop reading, keep the final log for the current or next tool card.
-function vibeFinish(v) {
-  clearInterval(v.timer);
-  v.timer = null;
-  v.finished = true;
-  v.text += `${v.pend && !v.pend.startsWith('{') ? `${v.pend}\n` : ''}Claude finished.\n`;
-  v.pend = '';
-  vibePush();
-}
-
-function vibeStop() {
-  if (!vibe) return;
-  clearInterval(vibe.timer);
-  vibe = null;
-}
-
-function vibeAppend(v, chunk) {
-  const lines = (v.pend + chunk).split('\n');
-  v.pend = lines.pop();
-  for (const raw of lines) {
-    const l = raw.replace(/\r$/, '');
-    let rec = null;
-    if (l.startsWith('{"type"')) { try { rec = JSON.parse(l); } catch {} }
-    if (rec && rec.type === 'thinking_delta') {
-      if (!v.inThink) { v.text += '[thinking] '; v.inThink = true; }
-      v.text += rec.delta || '';
-    } else {
-      if (v.inThink) { v.text += '\n'; v.inThink = false; }
-      v.text += `${l}\n`;
-    }
-  }
-  if (v.text.length > VIBE_LIVE_MAX) v.text = v.text.slice(-VIBE_LIVE_MAX);
-}
-
-function vibePoll() {
-  const v = vibe;
-  if (!v) return;
-  try {
-    const st = fs.statSync(v.log);
-    if (st.size < v.offset) { v.offset = 0; v.decoder = new StringDecoder('utf8'); v.pend = ''; } // truncated or replaced
-    if (st.size > v.offset) {
-      const n = Math.min(st.size - v.offset, 512 * 1024);
-      const buf = Buffer.alloc(n);
-      const fd = fs.openSync(v.log, 'r');
-      let got = 0;
-      try { got = fs.readSync(fd, buf, 0, n, v.offset); } finally { fs.closeSync(fd); }
-      v.offset += got;
-      vibeAppend(v, v.decoder.write(buf.subarray(0, got)));
-      v.lastGrow = Date.now();
-      vibePush();
-    }
-  } catch (e) { if (e.code !== 'ENOENT') debug(`work log: ${e.message}`); }
-  if (v.detached && !v.finished) {
-    let done = false;
-    try { const r = fs.statSync(v.resultFile); done = r.size > 0 && r.mtimeMs >= v.started - 1000; } catch {}
-    if (done) vibeFinish(v);
-    else if (Date.now() - v.lastGrow > 30 * 60000) vibeStop(); // nothing for 30 minutes: give up
-  }
-}
-
-// Live output for one tool (cumulative; the bridge shows it under the running tool card).
-function progress(uid, text) {
-  const t = run.tools.get(uid);
-  if (!run.active || !t || !t.started || t.ended) return;
-  out({ type: 'tool_execution_update', toolCallId: uid, toolName: t.name, partialResult: { content: [{ type: 'text', text } ] } });
-}
-
-// The work log so far goes to every tool that is running now.
-function vibePush() {
-  const v = vibe;
-  if (!v) return;
-  const tail = v.pend && !v.pend.startsWith('{') ? v.pend : '';
-  for (const [uid, t] of run.tools) {
-    if (!t.started || t.ended) continue;
-    progress(uid, v.text + tail);
-    if (v.finished) v.shownTo.add(uid);
-  }
-}
-
 const resultText = (parts) => (parts || []).map((p) => (p.type === 'text' ? p.text : `[${p.type}${p.fileName ? ` ${p.fileName}` : ''}]`)).join('\n');
 
 // ---------------------------------------------------------------- Bionic events -> pi records
@@ -1539,6 +1407,10 @@ function onAgentEvent(o) {
   if (MODE === 'guard') return guardEvent(o);
   if (MODE === 'watch-states') return watchEvent(o);
   if (runsCapture && o && o.k === 'gRuns') { runsCapture.set(o.p, o.v); return; }
+  if (o.k === 'gQueue') { // no sid on these: they carry the chat id as gsid
+    if (!o.gsid || o.gsid === bionic.sessionId) onModuleQueue(Array.isArray(o.v) ? o.v : []);
+    return;
+  }
   if (o.sid && o.sid !== bionic.sessionId) return;
   if (o.k === 'ws') return onPacket(o.m);
   if (o.k === 'elic') return onElicitation(o.v);
@@ -1664,7 +1536,7 @@ function onQueueOp(msg) {
   savePending();
   if (op === 'force') {
     // Same road as a steering send with photos: stop the running turn, then deliver as its own.
-    const payload = { message: item.message, ...(item.images ? { images: item.images } : {}) };
+    const payload = { message: item.message, ...(item.images ? { images: item.images } : {}), ...(item.skills ? { skills: item.skills } : {}) };
     if (run.active) { afterSettle = payload; abortRun(); } else queue(() => sendPrompt(payload));
   }
   debug(`queue-op ${op}: ${String(item.message).slice(0, 60)}`);
@@ -1837,7 +1709,8 @@ function onRunState(rs) {
     // A failed model call (e.g. Basalt could not load the model, upstream 503) parks the run in
     // 'errored', never 'idle': settle it or the phone spins on "waiting for the model" forever.
     // ng.message.completed usually reports the reason first; if it did not, say so here.
-    if (!run.errorReported) {
+    // A run being reverted ends in whatever state Bionic leaves the cancelled turn: never an error.
+    if (!run.errorReported && !run.reverting) {
       const e = rs.error;
       const why = (typeof e === 'string' ? e : (e && (e.message || e.code))) || rs.message || '';
       fail('model', why || 'The model call failed (the model may not have loaded). Send the message again to retry.');
@@ -1905,7 +1778,7 @@ function onUpdate(u) {
       }
       return;
     case 'ng.message.completed':
-      if (u.error) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
+      if (u.error && !run.reverting) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
       return;
     default:
   }
@@ -1966,16 +1839,23 @@ function onEntry(e) {
   noteAttachment(e); // live attach_file results, before their text arrives
   if (Array.isArray(e.sideChatSessionIds) && e.sideChatSessionIds.length) queue(() => emitSideChats(e));
   if (compactionEntry(e)) return;
+  if (e.type === 'interrupted') { interruptedEntryAt = Date.now(); interruptedEntryId = String(e.id || ''); return; }
   if (e.type !== 'message' || !e.message) return;
   const msg = e.message;
   if (msg.role === 'user' && MODE !== 'folder' && !e.hidden) {
-    // Typed in the Bionic app on the PC: show it on the phone too. A message the phone itself sent is
-    // already on the phone (the bridge pushed it), so it is not echoed as a new event; instead it gets a
-    // user_entry so the bridge can pin the Bionic entry id onto that event for an exact later revert.
+    // Typed in the Bionic app on the PC: show it on the phone too, unless it interrupted the running
+    // turn: then the phone shows just "Interrupted" (never the PC-typed text). A message the phone
+    // itself sent is already on the phone (the bridge pushed it), so it is not echoed as a new event;
+    // instead it gets a user_entry so the bridge can pin the Bionic entry id for an exact later revert.
     const t = userText(msg);
     if (t) {
+      const followsInterrupt = interruptedEntryAt > 0 && Date.now() - interruptedEntryAt <= PC_INTERRUPT_WINDOW_MS &&
+        (!interruptedEntryId || !e.previousId || String(e.previousId) === interruptedEntryId);
       if (isOwn(t)) out({ type: 'user_entry', text: t, entryId: e.id });
+      else if (followsInterrupt) out({ type: 'note', text: 'Interrupted' });
       else out({ type: 'user_message', text: t, entryId: e.id });
+      interruptedEntryAt = 0;
+      interruptedEntryId = '';
     }
     return;
   }
@@ -1997,7 +1877,11 @@ function onEntry(e) {
       : msg.error && (msg.error.message || msg.error.code)
       || msg.errorMessage
       || (msg.stopReason === 'error' ? 'the model call failed' : '');
-    if (err && !run.errorReported) { run.errorReported = true; fail('model', err); return; }
+    if (err && !run.errorReported) {
+      // The cancelled model call of a run being reverted is not a failure to show in the chat.
+      if (!run.reverting) { run.errorReported = true; fail('model', err); }
+      return;
+    }
     if (run.streamed) return;
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
     for (const p of msg.parts || []) {
@@ -2050,7 +1934,7 @@ const SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh', 'zsh', 'wsl']
 const arg1 = (p) => (p.toks[1] || '').toLowerCase();
 const always = () => true;
 // head -> [what it touches, is this call risky?]. A head listed here whose check says "no" counts as a read.
-const RISKY = {
+const RISKY = Object.assign(Object.create(null), {
   reg: ['the registry', (p) => !/^(query|compare|export|\/\?)$/.test(arg1(p))],
   regedit: ['the registry', always],
   sc: ['Windows services', (p) => !/^(query|queryex|qc|qdescription|qfailure|qprivs|qsidtype|getdisplayname|getkeyname|enumdepend|sdshow)$/.test(arg1(p))],
@@ -2086,7 +1970,7 @@ const RISKY = {
   systemctl: ['services', (p) => !/^(status|list-units|list-unit-files|is-active|is-enabled|show|cat)?$/.test(arg1(p))],
   service: ['services', always], launchctl: ['services', always], iptables: ['firewall', always], ufw: ['firewall', always], nmcli: ['network settings', always],
   crontab: ['scheduled tasks', (p) => !/^-l$/.test(arg1(p))], mount: ['disks', (p) => p.toks.length > 1], umount: ['disks', always],
-};
+});
 // PowerShell cmdlet families, by pattern.
 const RISKY_CMDLETS = [
   [/^(set|stop|start|restart|suspend|resume|new|remove)-service$/, 'Windows services'],
@@ -2140,7 +2024,7 @@ function partIsReadOnly(p) {
     if (sub === 'remote') return rest.every((a) => /^(-v|--verbose|show|get-url)$/.test(a) || !a.startsWith('-')) && (!rest.length || /^(-v|--verbose|show|get-url)$/.test(rest[0]));
     return true;
   }
-  if (RISKY[p.head]) return !writesFile(p.text) && !RISKY[p.head][1](p); // a query of a risky tool (reg query, sc query)
+  if (RISKY[p.head] && typeof RISKY[p.head][1] === 'function') return !writesFile(p.text) && !RISKY[p.head][1](p); // a query of a risky tool (reg query, sc query)
   if (!RO_HEADS.has(p.head)) return false;
   if (p.head === 'find' && args.some((a) => /^-(exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$/.test(a))) return false;
   if (p.head === 'rg' && args.some((a) => /^--pre/.test(a))) return false;
@@ -2209,7 +2093,7 @@ function commandRisk(command, depth = 0) {
     for (const h of [p.head, inner]) {
       if (!h) continue;
       const r = RISKY[h];
-      if (r && (h === inner || r[1](p))) return { level: 'risky', why: `changes ${r[0]}` };
+      if (r && typeof r[1] === 'function' && (h === inner || r[1](p))) return { level: 'risky', why: `changes ${r[0]}` };
       const c = RISKY_CMDLETS.find(([re]) => re.test(h));
       if (c) return { level: 'risky', why: `changes ${c[1]}` };
     }
@@ -2282,7 +2166,7 @@ function approveByReq() {
 
 // ---- Destructive commands: where they act decides, not a person.
 //   catastrophic (disk tools; deleting a drive, the user folder, Windows, Program Files, ~/.lmstudio itself): denied
-//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, Claude Projects, AI Projects, harness-remote): allowed
+//   every target strictly inside a safe zone (scratchpads, TEMP, Bionic projects, AI Projects, harness-remote): allowed
 //   anything else (rest of ~/.lmstudio, system folders, other places, unclear targets, git reset/clean, shutdown,
 //   download-and-run): a reviewer model decides (same for risky system changes not on the approved list)
 // No person is asked. If the reviewer is unavailable the guard denies (the agent is told why); a phone chat with
@@ -2291,9 +2175,8 @@ const HOME_DIR = os.homedir();
 const TEMP_DIR = process.env.TEMP || process.env.TMP || os.tmpdir();
 const LMS_DIR = path.join(HOME_DIR, '.lmstudio');
 const BIONIC_PROJECTS = path.join(LMS_DIR, 'apps', 'bionic', 'projects');
-const CLAUDE_PROJECTS = path.join(HOME_DIR, 'Documents', 'Claude Projects');
 const AI_PROJECTS = path.join(HOME_DIR, 'Documents', 'AI Projects');
-const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, CLAUDE_PROJECTS, AI_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
+const SAFE_ZONES = [path.join(LMS_DIR, 'scratchpads'), TEMP_DIR, BIONIC_PROJECTS, AI_PROJECTS, path.join(HOME_DIR, 'Downloads', 'harness-remote')];
 const SYS_DRIVE = (process.env.SystemDrive || 'C:') + '\\';
 const WIN_DIR = process.env.SystemRoot || path.join(SYS_DRIVE, 'Windows');
 const SENSITIVE_ZONES = [LMS_DIR, WIN_DIR, path.join(SYS_DRIVE, 'Program Files'), path.join(SYS_DRIVE, 'Program Files (x86)'), path.join(SYS_DRIVE, 'ProgramData')];
@@ -2370,9 +2253,8 @@ function zoneOf(abs) {
     if (samePath(subject, z) && glob) return { zone: 'protected', path: abs, why: 'everything in a safe-zone root' };
     if (!isInside(subject, z) && !(glob && samePath(subject, z))) continue;
     const rel = path.relative(z, subject).split(/[\\/]/).filter(Boolean);
-    // whole projects, not files in them: Bionic projects/<id>[/workspace], Claude Projects/<name>
+    // whole projects, not files in them: Bionic projects/<id>[/workspace]
     if (samePath(z, BIONIC_PROJECTS) && (rel.length === 1 || (rel.length === 2 && rel[1].toLowerCase() === 'workspace') || (glob && rel.length <= 2))) return { zone: 'protected', path: abs, why: 'a whole Bionic project' };
-    if (samePath(z, CLAUDE_PROJECTS) && (rel.length === 1 || (glob && rel.length <= 1))) return { zone: 'protected', path: abs, why: 'a whole project folder' };
     return { zone: 'safe', path: abs, root: z };
   }
   if (SENSITIVE_ZONES.some((z) => isInside(subject, z))) return { zone: 'sensitive', path: abs };
@@ -2512,7 +2394,7 @@ function targetProblem(t) {
   return '';
 }
 const repoName = (t) => (t && t.owner ? `${t.owner}/${t.repo || '?'}` : t ? t.host : 'an unreadable target');
-// What an HTTP write does, in words: "create a GitHub release on rrblack/vibe".
+// What an HTTP write does, in words: "create a GitHub release on rrblack/harness-remote".
 function httpLabel(method, t, url) {
   if (!t) return `${method} request to an unreadable URL`;
   const on = repoName(t), s = t.segs || [], tail = s.slice(3);
@@ -2716,7 +2598,7 @@ function netWrites(command, cwd, depth = 0) {
   }
   return writes;
 }
-// "push to rrblack/vibe + create a GitHub release on rrblack/vibe" (exact targets, as typed).
+// "push to rrblack/harness-remote + create a GitHub release on rrblack/harness-remote" (exact targets, as typed).
 function writesLabel(ws) {
   const labels = [...new Set(ws.map((w) => w.label))];
   return labels.length <= 2 ? labels.join(' + ') : `${labels.slice(0, 2).join(' + ')} + ${labels.length - 2} more`;
@@ -2828,59 +2710,11 @@ function bridgeRestart(command) {
   return !!b && !commandRisk(b.sanitized);
 }
 
-// ---- Killing leftover vibe-session workers (claude_cli.py --rpc, one per delegate session) is a
-// standing-approved routine: after a finished session they are just leftovers, and cleaning them is
-// what restart-bridge.ps1 would do if it could see the session is done. Every kill in the command must
-// provably target one (a literal PID that is currently a claude_cli.py process, or a pipeline fed by a
-// claude_cli lookup). Those kills are blanked and the rest is classified as usual, so a kill of a
-// claude_cli PID bundled with anything risky still goes to the reviewer.
-const CLAUDE_CLI_MARK = /claude_cli(\.py)?\b/i;
-let claudeCliPidCache = { pids: '', at: 0 };
-function claudeCliPids() {
-  if (Date.now() - claudeCliPidCache.at < 10000) return claudeCliPidCache.pids.split(' ').filter(Boolean);
-  let pids = '';
-  try {
-    const out = execFileSync('powershell', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | Where-Object CommandLine -match 'claude_cli\\.py' | ForEach-Object ProcessId"], { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-    pids = out.trim().split(/\r?\n/).map((l) => l.trim()).filter((l) => /^\d+$/.test(l)).join(' ');
-  } catch {}
-  claudeCliPidCache = { pids, at: Date.now() };
-  return claudeCliPidCache.pids.split(' ').filter(Boolean);
-}
-function blankClaudeCliKills(command) {
-  const text = String(command);
-  if (!/(stop-process|spps|taskkill|kill)/i.test(text)) return null;
-  const pids = new Set(claudeCliPids());
-  let kills = 0, ok = true;
-  const sanitized = text.replace(/(^|[\s;&|{(\x27"])(stop-process|spps|taskkill|kill)(\.exe)?\b([^;&|\n{}]*(?:\([^)]*\)[^;&|\n{}]*)*)/gi, (all, pre, head, exe, args, offset) => {
-    kills++;
-    if (/(-name|-processname|\/im\b|\/\/im\b|-im\b)/i.test(args)) { ok = false; return all; }
-    const idm = /(?:-id|\/pid|\/\/pid|-pid)\s*[:=]?\s*/i.exec(args);
-    let target = '';
-    if (idm) {
-      const rest = args.slice(idm.index + idm[0].length);
-      target = (rest.match(/^\S+/) || [''])[0].replace(/["')]+$/, '');
-    } else if (/kill/i.test(head) && !/taskkill/i.test(head)) target = (args.trim().split(/\s+/).find((x) => x && !/^-/.test(x)) || '').replace(/["')]+$/, '');
-    let good = false;
-    if (!target) {
-      const stmt = text.slice(0, offset).split(/[;\n{]/).pop();
-      good = pre === '|' || /\|\s*$/.test(stmt) ? CLAUDE_CLI_MARK.test(stmt) : false;
-    } else if (/^\d+$/.test(target)) good = pids.has(target);
-    if (!good) { ok = false; return all; }
-    return `${pre}true`;
-  });
-  return ok && kills ? { sanitized, kills } : null;
-}
-function claudeCliCleanup(command) {
-  const b = blankClaudeCliKills(command);
-  return !!b && !commandRisk(b.sanitized);
-}
-
 // Standing approvals (Kyle's standing rule, shared by every chat and session): the routine operations we always
 // run on this machine. A match runs without the reviewer model. What it must never override: a non-allowlisted
 // network write (firstBadWrite denies first), a catastrophic tool (denied first), and a real delete target
 // (the safe-zone rules still decide those, below).
 const STANDING_ALLOW = [
-  { re: /\bnode\s+(?:\.{1,2}[\\/])?delegate\.mjs\b/i, why: 'vibe session control (delegate.mjs)' },
   { re: /\bstart-bridge(?:-hidden)?\.(?:ps1|cmd)\b/i, why: 'harness bridge startup script' },
   { re: /\brestart-bridge\.ps1\b/i, why: 'scoped bridge restart (kills only the bridge)' },
   { re: /\b(?:127\.0\.0\.1|localhost):8787\b|\bLocalPort\s+8787\b/i, why: 'local bridge probe (127.0.0.1:8787)' },
@@ -2939,7 +2773,6 @@ function classifyCommand(command, bionicSaysDestructive, cwd) {
   }
   if (ownRepoShipping(command, cwd)) return { action: 'allow', reason: 'own-repo shipping (github.com/rrblack, standing approval)', level: 'normal' };
   if (bridgeRestart(command)) return { action: 'allow', reason: 'harness-bridge restart (port 8787 owner, standing approval)', level: 'normal' };
-  if (claudeCliCleanup(command)) return { action: 'allow', reason: 'leftover vibe-session cleanup (verified claude_cli.py PIDs, standing approval)', level: 'normal' };
   let risk = commandRisk(command);
   // Pure reads (the parser verified every part is a read-only command) are never escalated by Bionic's flag alone.
   if (!risk && bionicSaysDestructive && !isReadOnlyCommand(command)) risk = { level: 'destructive', why: 'Bionic flags it as potentially destructive' };
@@ -3084,7 +2917,6 @@ function folderLabel(dir) {
   if (inside(TEMP_DIR)) return 'Temp';
   if (inside(path.join(LMS_DIR, 'scratchpads'))) return 'a scratchpad';
   if (inside(BIONIC_PROJECTS)) return 'a Bionic project';
-  if (inside(CLAUDE_PROJECTS)) return first(CLAUDE_PROJECTS) || 'Claude Projects';
   if (inside(AI_PROJECTS)) return first(AI_PROJECTS) || 'AI Projects';
   if (inside(path.join(HOME_DIR, 'Downloads', 'harness-remote'))) return 'harness-remote';
   if (inside(LMS_DIR)) return first(LMS_DIR) ? `.lmstudio/${first(LMS_DIR)}` : '.lmstudio';
@@ -3312,15 +3144,59 @@ function shellQuestion(st, choices, title, message, local = false, noted = false
 
 let ask = null; // { id, requestId, steps, idx, answers, title, desc, askId, step }
 
+// Bionic module slash commands that ask first (e.g. /code-review: what should it inspect?) keep their
+// question on the queued command (initialElicitation) until it is answered with
+// submitModuleSlashCommandInitialElicitationResponse; only then does Bionic run the command. The
+// queuedUserTurns signal (gQueue) carries the entry; modCmd is the command this driver submitted.
+const modQueue = new Map(); // queuedUserTurnId -> last seen queue entry
+let modQueueLast = [];       // latest queuedUserTurns snapshot
+let modCmd = null;           // { queuedUserTurnId, resolvedSlashCommandId }
+const modAskDone = new Set(); // queue ids already answered/cancelled: never ask twice
+const modEntryInQueue = (qid) => modQueueLast.some((e) => e && e.queuedUserTurnId === qid);
+
+function onModuleQueue(arr) {
+  modQueueLast = arr;
+  for (const e of arr) if (e && e.queuedUserTurnId) modQueue.set(e.queuedUserTurnId, e);
+  while (modQueue.size > 40) modQueue.delete(modQueue.keys().next().value);
+  for (const id of [...modAskDone]) if (!modEntryInQueue(id)) modAskDone.delete(id);
+  if (!modCmd) return;
+  // Our command already left the queue (consumed and running): stop tracking it.
+  if (!modEntryInQueue(modCmd.queuedUserTurnId) && modQueue.has(modCmd.queuedUserTurnId)) { modCmd = null; return; }
+  // Our queued command still waits for its initial question: ask the phone.
+  const e = arr.find((x) => x && x.queuedUserTurnId === modCmd.queuedUserTurnId);
+  if (!e || e.type !== 'ngModuleSlashCommand') return;
+  const ie = e.initialElicitation;
+  if (!ie || !ie.request || ie.response || modAskDone.has(e.queuedUserTurnId)) return;
+  if (ask) return; // a question is already open (or this one already asked: ask.module matches)
+  moduleAskFromEntry(e);
+}
+
+function moduleAskFromEntry(e) {
+  const req = (e.initialElicitation && e.initialElicitation.request) || {};
+  const steps = Array.isArray(req.steps) ? req.steps : [];
+  if (!req.requestId || !steps.length) return;
+  ask = {
+    id: `mod-${e.queuedUserTurnId}`,
+    requestId: req.requestId,
+    steps, idx: 0, answers: [], cwd: '',
+    title: say(req.title) || e.label || 'Bionic is asking',
+    desc: [say(req.description), ...(Array.isArray(req.details) ? req.details.map(say) : [])].filter(Boolean).join('\n'),
+    module: { queuedUserTurnId: e.queuedUserTurnId, resolvedSlashCommandId: e.resolvedSlashCommandId || '' },
+    phone: true,
+  };
+  nextStep();
+}
+
 // Bionic messages are either rich-text part arrays or ICU-style localizable messages.
 function say(m) {
   if (m == null) return '';
   if (typeof m === 'string') return m;
   if (Array.isArray(m)) return m.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
-  const lm = m.localizableMessage;
+  // Plugins hand localizable messages either wrapped in `localizableMessage` or as a bare `{descriptor}`.
+  const lm = m.localizableMessage || (m.descriptor ? m : null);
   if (!lm || !lm.descriptor) return '';
   const values = lm.values || {};
-  const pv = m.partValues || {};
+  const pv = m.partValues || lm.partValues || {};
   const arg = (name) => (pv[name] && pv[name].text != null ? pv[name].text : values[name] != null ? String(values[name]) : '');
   const walk = (nodes) => nodes.map((n) => {
     if (n.type === 0) return n.value;                       // literal
@@ -3346,6 +3222,7 @@ function askResolvedElsewhere(a) {
 
 function onElicitation(v) {
   if (!v) { // answered or withdrawn (possibly in the Bionic app)
+    if (ask && ask.module) return; // module questions live on the queue entry, not the elicitation signal
     if (ask && ask.deferred) {
       clearTimeout(ask.deferred);
       const req = ask.requestId, review = ask.deferReview;
@@ -3377,13 +3254,16 @@ function mapStep(st) {
       const choices = st.choices || [];
       const sq = shellQuestion(st, choices, title, message);
       if (sq) return sq;
-      const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm }));
+      // A choice that takes free-form input (Code Review's "Base ref, e.g. main"): the phone opens a
+      // text field with this placeholder when that option is picked.
+      const opts = choices.map((c) => ({ label: say(c.label) || c.value, value: c.value, freeForm: !!c.freeForm,
+        placeholder: c.freeForm ? say(c.freeForm.placeholder) : '' }));
       if (!opts.length) return { kind: 'choice', opts, request: { method: 'input', title, message, placeholder: '' } };
       const fixed = opts.filter((o) => !o.freeForm);
       if (fixed.length === 2 && /^yes\b/i.test(fixed[0].label) && /^no\b/i.test(fixed[1].label)) {
         return { kind: 'choice', opts, yes: fixed[0], no: fixed[1], request: { method: 'confirm', title, message } };
       }
-      return { kind: 'choice', opts, request: { method: 'select', title, message, options: opts.map((o) => o.label) } };
+      return { kind: 'choice', opts, request: { method: 'select', title, message, options: opts.map((o) => o.label), optionFreeForm: opts.map((o) => o.placeholder || '') } };
     }
     case 'firstShellWarning': {
       const values = meta.answerEnums?.firstShellWarning || Object.keys(SHELL_LABELS);
@@ -3459,11 +3339,18 @@ async function answerFor(m, r) {
     }
     case 'choice': {
       if (m.yes && 'confirmed' in r) return { type: 'choiceOrFreeForm', value: (r.confirmed ? m.yes : m.no).value, freeFormDocument: null };
-      const o = find(r.value);
+      // The app sends the option's label as value and, for a choice that takes free-form input, the
+      // typed text as freeForm; match the label or the value.
+      const q = String(r.value ?? '').trim().toLowerCase();
+      const o = (m.opts || []).find((x) => x.label.toLowerCase() === q || String(x.value).toLowerCase() === q);
       if (o && o.always) rememberCommand(m.command);
+      const ff = r.freeForm != null ? String(r.freeForm) : null;
       if (o && !o.freeForm) return { type: 'choiceOrFreeForm', value: o.value, freeFormDocument: null };
-      const ff = (m.opts || []).find((x) => x.freeForm);
-      return { type: 'choiceOrFreeForm', value: ff ? ff.value : String(r.value), freeFormDocument: doc(r.value) };
+      // A choice with free-form input must always carry a document (empty = the module's own default).
+      if (o && o.freeForm) return { type: 'choiceOrFreeForm', value: o.value, freeFormDocument: doc(ff ?? '') };
+      const ffOpt = (m.opts || []).find((x) => x.freeForm);
+      if (ffOpt) return { type: 'choiceOrFreeForm', value: ffOpt.value, freeFormDocument: doc(ff ?? String(r.value ?? '')) };
+      return { type: 'choiceOrFreeForm', value: String(r.value ?? ''), freeFormDocument: null };
     }
     case 'shell': {
       const o = find(r.value) || m.opts.find((x) => x.value === r.value);
@@ -3486,7 +3373,10 @@ async function answerFor(m, r) {
 async function onAnswer(r) {
   if (!ask || r.id !== ask.askId) { debug(`ignoring answer for ${r.id}`); return; }
   // Cancelling a question Bionic must have answered stops the run (permissions just get denied).
-  if (r.cancelled && ask.step.kind !== 'permission') { ask = null; return abortRun(); }
+  if (r.cancelled && ask.step.kind !== 'permission') {
+    if (ask.module) return cancelModuleAsk();
+    ask = null; return abortRun();
+  }
   try {
     ask.answers.push(await answerFor(ask.step, r));
   } catch (e) {
@@ -3501,12 +3391,74 @@ async function onAnswer(r) {
 async function submitAnswers() {
   const a = ask;
   ask = null;
+  if (a.module) return submitModuleAsk(a);
   try {
     await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: a.answers } });
   } catch (e) {
     if (!a.phone) { debug(`auto answer not taken (already answered?): ${e.message}`); return; }
     out({ type: 'response', success: false, command: 'submitElicitationResponse', error: `Bionic did not take your answer: ${e.message}. Answer it in the Bionic app.` });
   }
+}
+
+// The answer to a module command's initial question: Bionic records it on the queue entry and starts
+// the command (right away when the chat is idle, or at the next turn boundary when it is busy).
+async function submitModuleAsk(a) {
+  const g = run.gen;
+  try {
+    await agent('rpc', 'submitModuleSlashCommandInitialElicitationResponse', {
+      ...scope(), sessionId: bionic.sessionId, queuedUserTurnId: a.module.queuedUserTurnId,
+      response: { requestId: a.requestId, answers: a.answers },
+    });
+  } catch (e) {
+    if (g !== run.gen) return;
+    out({ type: 'response', success: false, command: 'slash-command', error: `Bionic did not take your answer: ${e.message}` });
+    if (modCmd && modCmd.queuedUserTurnId === a.module.queuedUserTurnId) modCmd = null;
+    if (run.active && !modEntryInQueue(a.module.queuedUserTurnId)) settle(false);
+    return;
+  }
+  if (g !== run.gen) return;
+  if (run.active) armIdleFallback(g);
+}
+
+// After the module answers / command submission resolves, Bionic runs the command without a new prompt
+// arriving: if the run state never reports a run (quick command, or a module that streams nothing),
+// settle on the usual short fallback timer.
+function armIdleFallback(g) {
+  // Do not set rpcDone here: submitting the answer only starts the command, it does not finish it.
+  // A short command may never report 'running', so settle on the timer unless the stream does.
+  clearTimeout(run.idleTimer);
+  run.idleTimer = setTimeout(() => { if (g === run.gen && run.active && lastStatus !== 'running' && lastStatus !== 'retryBackoff') settle(false); }, 1800);
+}
+
+async function waitForModEntry(qid, ms) {
+  const t0 = Date.now();
+  for (;;) {
+    const e = modQueue.get(qid);
+    if (e) return e;
+    if (Date.now() - t0 >= ms) return null;
+    await sleep(40);
+  }
+}
+
+async function waitModStarted(qid, ms) {
+  const t0 = Date.now();
+  for (;;) {
+    if (lastStatus === 'running' || lastStatus === 'retryBackoff' || run.sawRunning) return true;
+    if (qid && modQueue.has(qid) && !modEntryInQueue(qid)) return true; // consumed from the queue
+    if (Date.now() - t0 >= ms) return false;
+    await sleep(50);
+  }
+}
+
+async function cancelModuleAsk() {
+  const a = ask;
+  ask = null;
+  if (!a || !a.module) return;
+  modAskDone.add(a.module.queuedUserTurnId);
+  if (modCmd && modCmd.queuedUserTurnId === a.module.queuedUserTurnId) modCmd = null;
+  try { await agent('rpc', 'removeQueuedUserTurn', { ...scope(), sessionId: bionic.sessionId, queuedUserTurnId: a.module.queuedUserTurnId }); }
+  catch (e) { debug(`remove queued module command: ${e.message}`); }
+  if (run.active) settle(false);
 }
 
 // --interrupt serialization (2026-12-25): a stop must not race the question machinery. Cancelling the ask
@@ -3523,6 +3475,14 @@ async function drainOpenAsk() {
   if (!a) return;
   ask = null;
   if (a.deferred) clearTimeout(a.deferred);
+  if (a.module) {
+    // A queued module command waiting on its initial question: cancel it by taking it back out of the queue.
+    modAskDone.add(a.module.queuedUserTurnId);
+    if (modCmd && modCmd.queuedUserTurnId === a.module.queuedUserTurnId) modCmd = null;
+    try { await agent('rpc', 'removeQueuedUserTurn', { ...scope(), sessionId: bionic.sessionId, queuedUserTurnId: a.module.queuedUserTurnId }); }
+    catch (e) { debug(`drain module command: ${e.message}`); }
+    return;
+  }
   const st = (a.steps && a.steps[a.idx]) || (a.steps && a.steps[0]) || { choices: [] };
   try {
     await agent('rpc', 'submitElicitationResponse', { ...scope(), sessionId: bionic.sessionId, response: { requestId: a.requestId, answers: [denyAnswer(st, 'Cancelled by the phone stop before it was answered.')] } });
@@ -3557,7 +3517,21 @@ async function guardAttach() {
     attached = true;
     lastAttachError = '';
     clearInterval(pingTimer);
-    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
+    // Dead-renderer self-heal (2026-12-30): a crashed renderer can leave the CDP WebSocket
+    // open but never answering, so the guard stayed attached and timed out for 20 min.
+    // Three consecutive ping failures force a re-attach instead.
+    let pingFails = 0;
+    pingTimer = setInterval(() => {
+      if (!attached) return;
+      agent('ping').then(() => { pingFails = 0; }).catch(() => {
+        if (++pingFails >= 3) {
+          attached = false; pingFails = 0;
+          clearInterval(pingTimer);
+          glog('ping failed 3x: renderer unresponsive, forcing re-attach');
+          scheduleAttach(0);
+        }
+      });
+    }, 10000);
     glog(`attached to Bionic (${r.modules} modules); instant override on`);
     guard.projects.clear(); // a fresh renderer agent has no subscriptions
     guard.states.clear();
@@ -3941,7 +3915,7 @@ function deliverPending(next) {
       while (!runStateSeen && attached && Date.now() - t0 < 3000) await sleep(100);
     }
     const busy = run.active || lastStatus === 'running' || lastStatus === 'retryBackoff';
-    if (!busy || (next.images && next.images.length)) { await sendPrompt(next); return; }
+    if (!busy || (next.images && next.images.length) || (next.skills && next.skills.length)) { await sendPrompt(next); return; }
     // The chat is still running in Bionic: its own queue holds the message (the desktop app shows it
     // and runs it after the turn) instead of appending into the live run or waiting on a settle
     // that may never come. Photos cannot ride the native queue (same limit as a steering send).
@@ -3960,7 +3934,27 @@ function deliverPending(next) {
 async function sendPrompt(msg) {
   const text = String(msg.message ?? '');
   const images = (Array.isArray(msg.images) ? msg.images : []).filter((i) => i && typeof i.data === 'string' && i.data.length);
-  if (!text.trim() && !images.length) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
+  // Bionic skills picked in the composer (/skill-name): each becomes a Bionic resource part. The wire
+  // schema requires moduleIdentifier, resourceId (the SKILL.md path from --session-resources), name and
+  // description. Bionic's skills module replaces the part with an @name mention and appends the skill
+  // body to the user message. The bridge sends objects; a bare path string still works.
+  const skills = (Array.isArray(msg.skills) ? msg.skills : []).map((s) => {
+    if (typeof s === 'string') {
+      const p = s.trim();
+      return p ? { path: p, name: path.basename(path.dirname(p)), description: '' } : null;
+    }
+    if (s && typeof s === 'object') {
+      const p = String(s.path || s.resourceId || '').trim();
+      if (!p) return null;
+      return {
+        path: p,
+        name: String(s.name || path.basename(path.dirname(p))),
+        description: String(s.description || ''),
+      };
+    }
+    return null;
+  }).filter(Boolean);
+  if (!text.trim() && !images.length && !skills.length) { out({ type: 'response', success: false, command: 'prompt', error: 'Empty message' }); if (!run.active) out({ type: 'agent_settled' }); return; }
   const ok = await ensureAttached();
   if (!ok) {
     out({ type: 'response', success: false, command: 'prompt', error: lastAttachError || 'Bionic is not connected' });
@@ -3973,14 +3967,14 @@ async function sendPrompt(msg) {
     // (the phone's lightning button) stops the run, and that never reaches here: the bridge
     // aborts the run and delivers it through afterSettle.
     if (msg.queued) {
-      pendingTurns.push({ message: text, ...(msg.qid != null ? { qid: msg.qid } : {}), ...(images.length ? { images } : {}) });
+      pendingTurns.push({ message: text, ...(msg.qid != null ? { qid: msg.qid } : {}), ...(images.length ? { images } : {}), ...(skills.length ? { skills } : {}) });
       savePending();
       debug(`queued while running (pending ${pendingTurns.length}): ${text.slice(0, 60)}`);
       return;
     }
-    if (images.length) {
-      // A queued steering message is text only, so a photo can't ride along: stop the run and send it as its own turn.
-      afterSettle = { message: text, images };
+    if (images.length || skills.length) {
+      // A queued steering message is text only, so photos and skill parts cannot ride along: stop the run and send it as its own turn.
+      afterSettle = { message: text, ...(images.length ? { images } : {}), ...(skills.length ? { skills } : {}) };
       abortRun();
       return;
     }
@@ -4029,16 +4023,18 @@ async function sendPrompt(msg) {
     for (const f of tmpFiles) { try { await fs.promises.unlink(f); } catch {} }
   }
   startRun();
-  appendAndRun(text, imageParts, true);
+  const skillParts = skills.map((k) => ({ type: 'resource', moduleIdentifier: 'lmstudio/skills-v1', resourceId: k.path, name: k.name, description: k.description }));
+  appendAndRun(text, imageParts, true, false, skillParts);
 }
 
 // appendUserMessageAndRunUntilWaiting resolves when Bionic is waiting again; the run state stream
 // usually reports idle first, this is the backstop.
-function appendAndRun(text, imageParts, mayRecreate, retried = false) {
+function appendAndRun(text, imageParts, mayRecreate, retried = false, skillParts = []) {
   const g = run.gen;
   const parts = [];
   if (text) parts.push({ type: 'text', text });
   if (imageParts && imageParts.length) parts.push(...imageParts);
+  if (skillParts && skillParts.length) parts.push(...skillParts);
   if (!parts.length) parts.push({ type: 'text', text: '' });
   const params = { ...scope(), sessionId: bionic.sessionId, message: { role: 'user', parts } };
   if (!retried) rememberOwn(text);
@@ -4055,7 +4051,7 @@ function appendAndRun(text, imageParts, mayRecreate, retried = false) {
       debug(`restored session failed (${e.message}); creating a new one`);
       bionic.sessionId = null;
       saveMapping(null);
-      try { await ensureSession(); return appendAndRun(text, imageParts, false); } catch (e2) { e = e2; }
+      try { await ensureSession(); return appendAndRun(text, imageParts, false, false, skillParts); } catch (e2) { e = e2; }
     }
     if (!run.interrupting && /interrupt/i.test(e.message)) {
       if (!run.sawRunning && !retried && attached) {
@@ -4064,7 +4060,7 @@ function appendAndRun(text, imageParts, mayRecreate, retried = false) {
         await sleep(1500);
         if (g !== run.gen || !run.active) return;
         if (run.interrupting || !attached) return settle(true); // stopped or disconnected meanwhile: don't send it
-        return appendAndRun(text, imageParts, mayRecreate, true);
+        return appendAndRun(text, imageParts, mayRecreate, true, skillParts);
       }
       if (run.sawRunning) {
         // The run was stopped on the PC (the Stop button in Bionic), not by the phone. Not a rejection.
@@ -4082,7 +4078,7 @@ function appendAndRun(text, imageParts, mayRecreate, retried = false) {
       await sleep(1500);
       if (g !== run.gen || !run.active) return;
       if (run.interrupting || !attached) return settle(true);
-      return appendAndRun(text, imageParts, mayRecreate, true);
+      return appendAndRun(text, imageParts, mayRecreate, true, skillParts);
     }
     if (!run.interrupting) out({ type: 'response', success: false, command: 'prompt', error: `Bionic rejected the message: ${e.message}` });
     settle(run.interrupting);
@@ -4103,9 +4099,30 @@ async function submitSlashCommand(msg) {
     return;
   }
   ownSlashCommands.add(resolvedSlashCommandId);
+  // Queue the command the way the desktop does (enqueueModuleSlashCommand): Bionic's engine then owns when
+  // it runs. Commands that ask a first question (e.g. /code-review) park in the queue with that question
+  // on their entry (initialElicitation) and are only answered through
+  // submitModuleSlashCommandInitialElicitationResponse; calling runModuleSlashCommand for those throws.
+  const enqueue = async () => {
+    const r = await agent('rpc', 'enqueueModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId, isSteering: false });
+    return r && typeof r === 'object' ? String(r.queuedUserTurnId || r.id || '') : String(r ?? '');
+  };
+  const runDirect = async (g) => {
+    try {
+      await agent('rpc', 'runModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId });
+    } catch (e) {
+      if (g !== run.gen || run.interrupting) return;
+      out({ type: 'response', success: false, command: 'slash-command', error: `Bionic rejected the command: ${e.message}` });
+      settle(false);
+      return;
+    }
+    if (g !== run.gen || !run.active) return;
+    armIdleFallback(g);
+  };
   if (run.active) {
     try {
-      await agent('rpc', 'enqueueModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId, isSteering: false });
+      const qid = await enqueue();
+      if (qid) modCmd = { queuedUserTurnId: qid, resolvedSlashCommandId };
     } catch (e) {
       out({ type: 'response', success: false, command: 'slash-command', error: `Bionic did not queue the command: ${e.message}` });
     }
@@ -4113,15 +4130,41 @@ async function submitSlashCommand(msg) {
   }
   startRun();
   const g = run.gen;
-  agent('rpc', 'runModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId }).then(() => {
+  let qid = '';
+  try {
+    qid = await enqueue();
+  } catch (e) {
     if (g !== run.gen) return;
-    run.rpcDone = true;
-    run.idleTimer = setTimeout(() => { if (g === run.gen && run.active && lastStatus !== 'running' && lastStatus !== 'retryBackoff') settle(false); }, 1500);
-  }, (e) => {
-    if (g !== run.gen || run.interrupting) return;
-    out({ type: 'response', success: false, command: 'slash-command', error: `Bionic rejected the command: ${e.message}` });
+    if (!run.interrupting) out({ type: 'response', success: false, command: 'slash-command', error: `Bionic rejected the command: ${e.message}` });
     settle(false);
-  });
+    return;
+  }
+  if (g !== run.gen || !run.active) return;
+  if (!qid) { await runDirect(g); return; }
+  modCmd = { queuedUserTurnId: qid, resolvedSlashCommandId };
+  // Commands with an initial question stay queued unanswered until the phone answers: wait briefly for
+  // the queue snapshot that names that entry, and hand it to the normal ask flow.
+  const entry = await waitForModEntry(qid, 1500);
+  if (g !== run.gen || !run.active) return;
+  if (entry) {
+    const ie = entry.initialElicitation;
+    if (ie && ie.request && !ie.response) {
+      if (!ask) moduleAskFromEntry(entry);
+      return; // submitModuleAsk continues from here once the phone answers
+    }
+  }
+  // No question: Bionic's own drive loop runs it from the queue. Give it a moment to start; if it stays
+  // queued (the step was not picked up), take it back out and use the direct runModuleSlashCommand path.
+  const started = await waitModStarted(qid, 900);
+  if (g !== run.gen || !run.active) return;
+  if (started) { armIdleFallback(g); return; }
+  let removed = false;
+  try { await agent('rpc', 'removeQueuedUserTurn', { ...scope(), sessionId: bionic.sessionId, queuedUserTurnId: qid }); removed = true; }
+  catch (e) { debug(`remove queued module command: ${e.message}`); }
+  if (g !== run.gen || !run.active) return;
+  if (!removed) { armIdleFallback(g); return; } // already consumed / running
+  modCmd = null;
+  await runDirect(g);
 }
 
 function onAbort() {
@@ -4193,15 +4236,32 @@ async function revertToMessage(msg) {
   try {
     const target = await resolveRevertTarget(entryId, text);
     if (!target) { out({ type: 'response', success: false, command: 'revert-message', error: 'That message is no longer in this chat' }); return; }
-    await agent('rpc', 'rollbackSession', {
-      ...scope(), sessionId: bionic.sessionId,
-      userMessageEntryId: target.id,
-      entryId: target.previousId || null,
-      restoredUserDraft: target.rawMessage || { type: 'doc', content: [] },
-      allowDiscardingAssistantResponse: true,
-      restoreToNewComposerIfOccupied: false,
-    });
+    // A live run is about to be cancelled by the rollback: mark it before the RPC goes out, so the
+    // settle that follows reports a revert (no model error, no Interrupted) instead of a failure.
+    const live = run.active;
+    const g = run.gen;
+    if (live) run.reverting = true;
+    try {
+      await agent('rpc', 'rollbackSession', {
+        ...scope(), sessionId: bionic.sessionId,
+        userMessageEntryId: target.id,
+        entryId: target.previousId || null,
+        restoredUserDraft: target.rawMessage || { type: 'doc', content: [] },
+        allowDiscardingAssistantResponse: true,
+        restoreToNewComposerIfOccupied: false,
+      });
+    } catch (e) {
+      if (live && g === run.gen) run.reverting = false;
+      throw e;
+    }
     out({ type: 'response', success: true, command: 'revert-message' });
+    // Bionic normally reports the cancelled run idle right away and settle() takes it from there.
+    // If that packet never arrives, settle the reverted run ourselves so the phone is never stuck
+    // on running and the revert marker never outlives its run.
+    if (live && g === run.gen && run.active && run.reverting) {
+      clearTimeout(run.revertTimer);
+      run.revertTimer = setTimeout(() => { if (g === run.gen && run.active && run.reverting) settle(false); }, 4000);
+    }
   } catch (e) {
     out({ type: 'response', success: false, command: 'revert-message', error: (e && e.message) || String(e) });
   }
@@ -4254,6 +4314,19 @@ async function oneShotWork() {
         sessionsByProject[p.projectIdentifier] = []; // e.g. a project whose folder is gone: list it, empty
       }
     }));
+    // Archived chats (archived in the Bionic app, in a project or not) never reach the phone:
+    // they are split out of the catalog here and listed separately so the bridge can hide any
+    // bridge session bound to one of them too.
+    const archivedSessions = [];
+    for (const p of projects) {
+      const arr = sessionsByProject[p.projectIdentifier] || [];
+      const active = [];
+      for (const s of arr) {
+        if (s.archived) archivedSessions.push({ project: p.projectIdentifier, id: s.id });
+        else active.push(s);
+      }
+      sessionsByProject[p.projectIdentifier] = active;
+    }
     // Drop model bindings to models LM Studio no longer serves so they stop offering as chips,
     // and ship the live local model ids so the phone can offer them for new chats too.
     const lmsChat = await lmsChatModelIds();
@@ -4281,7 +4354,7 @@ async function oneShotWork() {
     const recent = (p) => Math.max(Number(p.lastOpenedAtMs) || 0, Number(p.lastChangedAtMs) || 0, ...(sessionsByProject[p.projectIdentifier] || []).map((s) => s.updatedAt));
     projects.sort((a, b) => recent(b) - recent(a));
     return {
-      projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject,
+      projects: projects.map((p) => ({ id: p.projectIdentifier, name: p.projectName || 'Untitled project' })), sessionsByProject, archivedSessions,
       effortLevels: (meta.createEnums && meta.createEnums.reasoningLevel) || [], // what a new chat may use
       modelReasoning: externalApiModelReasoning(), // per-model tiers (name -> levels) from Bionic's settings file
       externalModels: externalApiModelNames(), // enabled entries of Bionic's external API model settings (e.g. Basalt)

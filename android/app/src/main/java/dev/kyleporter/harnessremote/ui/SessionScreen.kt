@@ -23,7 +23,6 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import dev.kyleporter.harnessremote.net.paidLabel
 import androidx.compose.runtime.MutableState
 import kotlinx.coroutines.flow.MutableStateFlow
 import androidx.compose.runtime.snapshotFlow
@@ -36,8 +35,12 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.ui.draw.rotate
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -61,6 +64,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -128,6 +133,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -188,7 +194,7 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
-private sealed interface Item {
+internal sealed interface Item {
     val key: String
     data class User(
         override val key: String,
@@ -207,6 +213,9 @@ private sealed interface Item {
         val entryId: String = "",
         /** When the bridge recorded this message (epoch ms); 0 = unknown, hide the stamp. */
         val ts: Long = 0,
+        /** Send id of a message sent from this phone (empty for PC-typed/steered entries);
+         *  ties the confirmed bubble to the unsent bubble it replaces, for the send animation. */
+        val cid: String = "",
     ) : Item
     /** A side chat branched off this chat: tappable card, like the desktop's Side Chat entry. */
     data class EditedFiles(override val key: String, val files: List<EditedFile>, val summary: Boolean = false) : Item
@@ -239,6 +248,8 @@ private sealed interface Item {
         val options: List<String>,
         val placeholder: String,
         val answer: String?,
+        /** Per-option free-form hint (empty = that option answers immediately), for select asks. */
+        val optionFreeForm: List<String> = emptyList(),
     ) : Item
 }
 
@@ -327,7 +338,7 @@ private class ItemBuilder(val interactive: Boolean) {
                     bufStart = idx + 1
                 }
             }
-            "user" -> { flush(); turnCardIdx = null; out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId, e.ts) }
+            "user" -> { flush(); turnCardIdx = null; out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId, e.ts, e.cid) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
@@ -379,15 +390,29 @@ private class ItemBuilder(val interactive: Boolean) {
             }
             "turnsummary" -> {
                 // Bridge-computed start-of-turn -> end-of-turn diff per file (agent_settled).
-                // Rendered as its own recap card; it replaces nothing and merges with nothing.
+                // The turn already has one aggregated Edited files card from its per-edit
+                // `edited` events; the summary supersedes that card in place (same key, so
+                // open rows stay open) instead of stacking a second Edited files card. Only
+                // files the summary does not cover (whole-file replace_file adds, failed
+                // reconstructions) are kept from the per-edit card.
                 flush()
+                if (e.editedFiles.isNotEmpty()) {
+                    val cardIdx = turnCardIdx?.takeIf { it in out.indices && out[it] is Item.EditedFiles }
+                    if (cardIdx != null) {
+                        val card = out[cardIdx] as Item.EditedFiles
+                        val covered = e.editedFiles.map { it.path }.toSet()
+                        out[cardIdx] = card.copy(files = e.editedFiles + card.files.filter { it.path !in covered }, summary = true)
+                    } else {
+                        out += Item.EditedFiles("ts${e.seq}", e.editedFiles, summary = true)
+                    }
+                }
+                // The agent settled: edits after this belong to a new turn, never to this card.
                 turnCardIdx = null
-                if (e.editedFiles.isNotEmpty()) out += Item.EditedFiles("ts${e.seq}", e.editedFiles, summary = true)
             }
             "ask" -> {
                 flush()
                 asks[e.askId] = out.size
-                out += Item.Ask("a${e.seq}", e.askId, e.method, e.text, e.message, e.options, e.placeholder, null)
+                out += Item.Ask("a${e.seq}", e.askId, e.method, e.text, e.message, e.options, e.placeholder, null, e.optionFreeForm)
             }
             "sidechat" -> {
                 flush()
@@ -407,6 +432,8 @@ private class ItemBuilder(val interactive: Boolean) {
                     if (at > 0) {
                         while (at < out.size && (out[at] is Item.Tool || out[at] is Item.Thinking || out[at] is Item.SideChat)) at++
                         out.add(at, card)
+                        // Inserting mid-list shifts every stored index at or after `at`.
+                        turnCardIdx?.let { if (at <= it) turnCardIdx = it + 1 }
                     } else out += card
                 } else out += card
             }
@@ -476,7 +503,7 @@ private class ItemsCache {
 }
 
 // Full rebuild from scratch: same output the incremental builder produces, used for verification.
-private fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
+internal fun buildItems(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
     val b = ItemBuilder(interactive)
     b.runFrom(events, 0)
     return b.out + b.partialItems()
@@ -492,7 +519,7 @@ private val thinkClose = Regex("</(think|thinking|reasoning)>", RegexOption.IGNO
 // its key, so its composable state (the revealed text) is not thrown away and re-revealed from
 // empty. With one shared counter the first part was "$key" before the tag and "$key.a1"
 // after it, which re-keyed the reply and made it re-type itself (1.6.134 fix).
-private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
+internal fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
     val firstOpen = thinkOpen.find(text)
     val firstClose = thinkClose.find(text)
     if (firstOpen == null && firstClose == null) return listOf(Item.Assistant("$key.a0", text, ts))
@@ -526,10 +553,10 @@ private fun splitThinkTags(key: String, text: String, ts: Long): List<Item> {
 // Fancy human labels for tool rows (Kyle: never show the native function name). Past tense for
 // finished calls, present-tense noun phrase for the "Running …" status pill. Unknown names are
 // humanized (snake_case -> Title Case) so a new harness tool still reads cleanly.
-private fun toolKey(name: String) = name.lowercase().replace('-', '_').replace(' ', '_')
-private fun toolHumanized(name: String) =
+internal fun toolKey(name: String) = name.lowercase().replace('-', '_').replace(' ', '_')
+internal fun toolHumanized(name: String) =
     toolKey(name).split('_').filter { it.isNotEmpty() }.joinToString(" ") { it.replaceFirstChar { c -> c.uppercase() } }.ifBlank { "Tool" }
-private fun toolFancyLabel(name: String): String = when (toolKey(name)) {
+internal fun toolFancyLabel(name: String): String = when (toolKey(name)) {
     "run_shell", "shell_command", "bash", "run_bash", "shell" -> "Ran Shell Command"
     "run_python", "python" -> "Ran Python"
     "read_file_lines", "read_file_chars", "read_file", "read", "cat" -> "Read a File"
@@ -560,7 +587,7 @@ private fun toolFancyLabel(name: String): String = when (toolKey(name)) {
     "tool" -> "Ran a Tool"
     else -> toolHumanized(name)
 }
-private fun toolRunningLabel(name: String): String = when (toolKey(name)) {
+internal fun toolRunningLabel(name: String): String = when (toolKey(name)) {
     "run_shell", "shell_command", "bash", "run_bash", "shell" -> "Shell Command"
     "run_python", "python" -> "Python"
     "read_file_lines", "read_file_chars", "read_file", "read", "cat" -> "Reading a File"
@@ -593,13 +620,13 @@ private fun toolRunningLabel(name: String): String = when (toolKey(name)) {
 }
 // view_images results are lifted as Viewed Image chips; the tool row itself is noise. Hidden
 // only when it succeeded — a failed view still shows (as "Viewed Images") so the error isn't lost.
-private fun isHiddenViewImages(item: Item.Tool): Boolean =
+internal fun isHiddenViewImages(item: Item.Tool): Boolean =
     !item.isError && toolKey(item.name) in setOf("view_images", "viewimages", "view_image")
 
 private val EDIT_TOOL_KEYS = setOf("edit_file_tool", "replace_file")
 
 /** Merge a fresh Edited files batch into an existing card (same path: sum counts, append hunks). */
-private fun mergeEditedFiles(base: List<EditedFile>, more: List<EditedFile>): List<EditedFile> {
+internal fun mergeEditedFiles(base: List<EditedFile>, more: List<EditedFile>): List<EditedFile> {
     val out = base.toMutableList()
     for (f in more) {
         val i = out.indexOfFirst { it.path == f.path }
@@ -609,36 +636,44 @@ private fun mergeEditedFiles(base: List<EditedFile>, more: List<EditedFile>): Li
     return out
 }
 
-// Parsed transcripts of recently opened chats, so reopening one paints instantly instead of a black
-// flash while the history re-parses. Main-thread only (composition reads, a LaunchedEffect writes);
-// LRU-capped so a long day of chats cannot grow the map without bound. A seed is stale by at most
-// one history batch, which replaces it the moment it lands.
-private object SessionTranscriptCache {
-    private val map = object : LinkedHashMap<String, List<Item>>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Item>>): Boolean = size > 24
-    }
-    fun get(id: String): List<Item>? = map[id]
-    fun put(id: String, items: List<Item>) { map[id] = items }
-    fun clear() { map.clear() }
-}
-
 // Switching computers (local <-> Tailscale) must not paint from the previous connection's
 // transcript: the seeds are keyed by session id only, so a seed written on one entry would show
 // on the other until (and unless) a subscribe lands. The new connection replays full history
 // on subscribe, so dropping the seeds is free and guarantees the chat paints from the bridge.
 internal fun clearTranscriptSeeds(context: Context) {
-    SessionTranscriptCache.clear()
     runCatching { java.io.File(context.filesDir, "transcripts").listFiles { f -> f.name.endsWith(".json") }?.forEach { it.delete() } }
 }
 
-// Cold-open disk seed (1.6.64): the in-memory LRU above dies with the process, so the first chat
-// Kyle opens after a restart still had nothing to paint until the history batch parsed. The last
-// parsed item list of every chat is also written to filesDir as compact JSON; a cold open seeds
-// from it and the fresh history batch replaces it the moment it lands. Stale by at most one
-// process, and only ever a seed: thumbs are not stored (the photo re-fetch runs off the events).
+// Cold-open disk seed (1.6.64): the first chat Kyle opens after a process restart has no events
+// in memory yet, so the last parsed item list of every chat is written to filesDir as compact
+// JSON and painted on the first frame; the live events replace it the moment they land. Only
+// ever a seed: the file holds the newest items (see TranscriptCache.dumpSeed) and thumbs are
+// not stored (the photo re-fetch runs off the events). It is never painted over events this
+// process already holds: those are always newer than a seed a running chat leaves behind.
 private fun transcriptFile(context: Context, id: String): java.io.File {
     val safe = id.filter { it.isLetterOrDigit() || it == '.' || it == '_' || it == '-' }
     return java.io.File(context.filesDir, "transcripts/$safe.json")
+}
+
+/** The chat screen shows its loading indicator until the first history build (or an empty
+ *  subscribe) finished and the cold-open seed check resolved. Live content always wins. */
+internal fun chatStillLoading(shownCount: Int, historySettled: Boolean, seedChecked: Boolean): Boolean =
+    shownCount == 0 && !(historySettled && seedChecked)
+
+@Composable
+private fun ChatLoadingOverlay(visible: Boolean, modifier: Modifier = Modifier) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(160)),
+        exit = fadeOut(tween(120)),
+        modifier = modifier,
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            CircularProgressIndicator(modifier = Modifier.size(26.dp), color = Red, strokeWidth = 2.5.dp)
+            Spacer(Modifier.height(10.dp))
+            Text("Loading chat…", color = Gray, fontSize = 13.sp)
+        }
+    }
 }
 
 private fun loadTranscriptSync(file: java.io.File): List<Item>? = runCatching {
@@ -648,10 +683,31 @@ private fun loadTranscriptSync(file: java.io.File): List<Item>? = runCatching {
     TranscriptCache.parse(raw)
 }.getOrNull()
 
-private fun saveTranscript(file: java.io.File, items: List<Item>) {
-    val json = TranscriptCache.dump(items) ?: return
-    if (json.length > 4_000_000) return
-    runCatching {
+// One writer thread for all seed files. A streaming turn rebuilds 10+ times a second and every
+// build submits the same chat; concurrent writeText calls on the shared .tmp could truncate each
+// other, and an older snapshot could win the rename. Submissions coalesce per file (the newest
+// snapshot replaces any pending one) and the worker keeps draining while newer ones arrive.
+private object TranscriptSaver {
+    private val pending = java.util.concurrent.ConcurrentHashMap<String, Pair<java.io.File, List<Item>>>()
+    private val worker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "transcript-seed").apply { isDaemon = true }
+    }
+
+    fun submit(file: java.io.File, items: List<Item>) {
+        val key = file.path
+        // Non-null means a worker run is queued or draining for this key; it will pick up this
+        // snapshot on its next pass. Null queues a run.
+        if (pending.put(key, file to items) != null) return
+        worker.execute {
+            while (true) {
+                val next = pending.remove(key) ?: break
+                runCatching { writeSeed(next.first, next.second) }
+            }
+        }
+    }
+
+    private fun writeSeed(file: java.io.File, items: List<Item>) {
+        val json = TranscriptCache.dumpSeed(items) ?: return
         val dir = file.parentFile ?: return
         dir.mkdirs()
         val tmp = java.io.File(dir, file.name + ".tmp")
@@ -667,63 +723,83 @@ private fun saveTranscript(file: java.io.File, items: List<Item>) {
 // interface has nine shapes; a reflective serializer would cost more than the screen it saves.
 // Every Item key is seq-based, so a seed and the fresh build produce the same keys and the swap is
 // a cheap diff. An unknown kind code or a malformed record yields null and the seed is skipped.
-private object TranscriptCache {
-    private const val MAX_ITEMS = 8000
+internal object TranscriptCache {
+    // A seed is only the instant first frame at the bottom of a chat, so the file keeps the NEWEST
+    // items inside this budget instead of the whole list. The old dump skipped any save over 4 MB
+    // (or 8000 items), which froze the seed at the last snapshot under the cap once a long chat
+    // crossed it: every later open first painted that old bottom and then jumped to the live one
+    // (Kyle's 2026-12-30 recording, frames 2 / 91 / 177 / 352). Trimming keeps the file small
+    // enough to parse on the main thread at a cold open and always current.
+    const val SEED_MAX_CHARS = 1_200_000
+    const val SEED_MAX_ITEMS = 400
 
-    fun dump(items: List<Item>): String? {
-        if (items.isEmpty() || items.size > MAX_ITEMS) return null
-        val arr = JSONArray()
-        for (it in items) {
-            val o = JSONObject()
-            when (it) {
-                is Item.User -> {
-                    o.put("c", "u"); o.put("key", it.key); o.put("text", it.text)
-                    o.put("steer", it.steer); o.put("queued", it.queued); o.put("intr", it.interrupt)
-                    o.put("files", JSONArray(it.files)); o.put("sizes", JSONArray(it.fileSizes.map { v -> v as Any }))
-                    o.put("photos", JSONArray(it.photos))
-                    o.put("seq", it.seq); o.put("entry", it.entryId); o.put("ts", it.ts)
-                }
-                is Item.Assistant -> { o.put("c", "a"); o.put("key", it.key); o.put("text", it.text); o.put("ts", it.ts) }
-                is Item.Thinking -> {
-                    o.put("c", "k"); o.put("key", it.key); o.put("text", it.text)
-                    o.put("st", it.startTs); o.put("en", it.endTs ?: JSONObject.NULL); o.put("done", it.done)
-                }
-                is Item.Tool -> {
-                    o.put("c", "t"); o.put("key", it.key); o.put("tid", it.toolId); o.put("nest", it.nested)
-                    o.put("name", it.name); o.put("sum", it.summary); o.put("res", it.result ?: JSONObject.NULL)
-                    o.put("err", it.isError); o.put("dur", it.durationMs); o.put("prep", it.preparing); o.put("args", it.argsJson); o.put("sup", it.suppressed)
-                    it.review?.let { r ->
-                        o.put("rev", JSONObject().put("rkey", r.key).put("verdict", r.verdict).put("text", r.text))
-                    }
-                }
-                is Item.Ask -> {
-                    o.put("c", "q"); o.put("key", it.key); o.put("aid", it.askId); o.put("method", it.method)
-                    o.put("title", it.title); o.put("msg", it.message); o.put("opts", JSONArray(it.options))
-                    o.put("ph", it.placeholder); o.put("ans", it.answer ?: JSONObject.NULL)
-                }
-                is Item.SideChat -> { o.put("c", "s"); o.put("key", it.key); o.put("id", it.sideChatId); o.put("text", it.title) }
-                is Item.EditedFiles -> {
-                    o.put("c", "ef"); o.put("key", it.key); o.put("summary", it.summary)
-                    val fa = JSONArray()
-                    for (f in it.files) {
-                        val fo = JSONObject().put("path", f.path).put("add", f.additions).put("del", f.deletions)
-                        val ha = JSONArray()
-                        for (h in f.hunks) {
-                            val la = JSONArray()
-                            for (l in h.lines) la.put(JSONObject().put("t", l.type).put("text", l.text).apply { if (l.hl.isNotEmpty()) put("hl", JSONArray(l.hl.map { JSONArray().put(it.first).put(it.second) })) })
-                            ha.put(JSONObject().put("os", h.oldStart).put("ns", h.newStart).put("tr", h.truncated).put("lines", la))
-                        }
-                        fo.put("hunks", ha); fa.put(fo)
-                    }
-                    o.put("files", fa)
-                }
-                is Item.Review -> { o.put("c", "r"); o.put("key", it.key); o.put("verdict", it.verdict); o.put("text", it.text) }
-                is Item.Note -> { o.put("c", "n"); o.put("key", it.key); o.put("text", it.text); o.put("bad", it.bad) }
-                is Item.Output -> { o.put("c", "o"); o.put("key", it.key); o.put("text", it.text); o.put("err", it.err) }
-            }
-            arr.put(o)
+    /** JSON array of the newest items that fit the budgets (oldest first). Always keeps the newest item. */
+    fun dumpSeed(items: List<Item>, maxChars: Int = SEED_MAX_CHARS, maxItems: Int = SEED_MAX_ITEMS): String? {
+        if (items.isEmpty()) return null
+        val picked = ArrayList<String>()
+        var chars = 2
+        for (i in items.indices.reversed()) {
+            val s = itemJson(items[i]).toString()
+            if (picked.isNotEmpty() && chars + s.length + 1 > maxChars) break
+            picked.add(s)
+            chars += s.length + 1
+            if (picked.size >= maxItems) break
         }
-        return arr.toString()
+        picked.reverse()
+        return picked.joinToString(separator = ",", prefix = "[", postfix = "]")
+    }
+
+    private fun itemJson(it: Item): JSONObject {
+        val o = JSONObject()
+        when (it) {
+            is Item.User -> {
+                o.put("c", "u"); o.put("key", it.key); o.put("text", it.text)
+                o.put("steer", it.steer); o.put("queued", it.queued); o.put("intr", it.interrupt)
+                o.put("files", JSONArray(it.files)); o.put("sizes", JSONArray(it.fileSizes.map { v -> v as Any }))
+                o.put("photos", JSONArray(it.photos))
+                o.put("seq", it.seq); o.put("entry", it.entryId); o.put("ts", it.ts)
+                if (it.cid.isNotEmpty()) o.put("cid", it.cid)
+            }
+            is Item.Assistant -> { o.put("c", "a"); o.put("key", it.key); o.put("text", it.text); o.put("ts", it.ts) }
+            is Item.Thinking -> {
+                o.put("c", "k"); o.put("key", it.key); o.put("text", it.text)
+                o.put("st", it.startTs); o.put("en", it.endTs ?: JSONObject.NULL); o.put("done", it.done)
+            }
+            is Item.Tool -> {
+                o.put("c", "t"); o.put("key", it.key); o.put("tid", it.toolId); o.put("nest", it.nested)
+                o.put("name", it.name); o.put("sum", it.summary); o.put("res", it.result ?: JSONObject.NULL)
+                o.put("err", it.isError); o.put("dur", it.durationMs); o.put("prep", it.preparing); o.put("args", it.argsJson); o.put("sup", it.suppressed)
+                it.review?.let { r ->
+                    o.put("rev", JSONObject().put("rkey", r.key).put("verdict", r.verdict).put("text", r.text))
+                }
+            }
+            is Item.Ask -> {
+                o.put("c", "q"); o.put("key", it.key); o.put("aid", it.askId); o.put("method", it.method)
+                o.put("title", it.title); o.put("msg", it.message); o.put("opts", JSONArray(it.options))
+                o.put("ph", it.placeholder); o.put("ans", it.answer ?: JSONObject.NULL)
+                if (it.optionFreeForm.isNotEmpty()) o.put("ff", JSONArray(it.optionFreeForm))
+            }
+            is Item.SideChat -> { o.put("c", "s"); o.put("key", it.key); o.put("id", it.sideChatId); o.put("text", it.title) }
+            is Item.EditedFiles -> {
+                o.put("c", "ef"); o.put("key", it.key); o.put("summary", it.summary)
+                val fa = JSONArray()
+                for (f in it.files) {
+                    val fo = JSONObject().put("path", f.path).put("add", f.additions).put("del", f.deletions)
+                    val ha = JSONArray()
+                    for (h in f.hunks) {
+                        val la = JSONArray()
+                        for (l in h.lines) la.put(JSONObject().put("t", l.type).put("text", l.text).apply { if (l.hl.isNotEmpty()) put("hl", JSONArray(l.hl.map { JSONArray().put(it.first).put(it.second) })) })
+                        ha.put(JSONObject().put("os", h.oldStart).put("ns", h.newStart).put("tr", h.truncated).put("lines", la))
+                    }
+                    fo.put("hunks", ha); fa.put(fo)
+                }
+                o.put("files", fa)
+            }
+            is Item.Review -> { o.put("c", "r"); o.put("key", it.key); o.put("verdict", it.verdict); o.put("text", it.text) }
+            is Item.Note -> { o.put("c", "n"); o.put("key", it.key); o.put("text", it.text); o.put("bad", it.bad) }
+            is Item.Output -> { o.put("c", "o"); o.put("key", it.key); o.put("text", it.text); o.put("err", it.err) }
+        }
+        return o
     }
 
     fun parse(raw: String): List<Item>? {
@@ -738,7 +814,7 @@ private object TranscriptCache {
                     key = key, text = text, steer = o.optBoolean("steer"), queued = o.optBoolean("queued"),
                     thumbs = emptyList(), interrupt = o.optBoolean("intr"), files = stringList(o, "files"),
                     fileSizes = longList(o, "sizes"), photos = stringList(o, "photos"), seq = o.optLong("seq"),
-                    entryId = o.optString("entry"), ts = o.optLong("ts"),
+                    entryId = o.optString("entry"), ts = o.optLong("ts"), cid = o.optString("cid"),
                 )
                 "a" -> Item.Assistant(key, text, o.optLong("ts"))
                 "k" -> Item.Thinking(key, text, o.optLong("st"), if (o.isNull("en")) null else o.optLong("en"), o.optBoolean("done"))
@@ -751,7 +827,7 @@ private object TranscriptCache {
                 "q" -> Item.Ask(
                     key = key, askId = o.optString("aid"), method = o.optString("method"), title = o.optString("title"),
                     message = o.optString("msg"), options = stringList(o, "opts"), placeholder = o.optString("ph"),
-                    answer = if (o.isNull("ans")) null else o.optString("ans"),
+                    answer = if (o.isNull("ans")) null else o.optString("ans"), optionFreeForm = stringList(o, "ff"),
                 )
                 "s" -> Item.SideChat(key, o.optString("id"), text)
                 "ef" -> Item.EditedFiles(key, (0 until (o.optJSONArray("files")?.length() ?: 0)).map { fi ->
@@ -804,6 +880,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val outboxError by client.outboxError.collectAsState()
     val uploadProgress by client.uploadProgress.collectAsState()
     val sent = remember { mutableStateMapOf<String, String>() }
+    // Messages sent from this phone whose confirmed bubble has not settled yet (cid -> true).
+    // The cid is registered BEFORE the send goes out (sendFresh), so the confirmed bubble's very
+    // first frame already reads it and starts in the pending (unsent) look; the bubble removes it
+    // when its settle animation ends, so scrolling away and back never replays the animation.
+    val freshSends = remember(id) { mutableStateMapOf<String, Boolean>() }
     // A second bridge session on a Bionic chat is left out of the list (one entry per chat); while it is open
     // here, follow the listed one on the same chat (same title and state).
     val session = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
@@ -817,41 +898,42 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val interactive = harness?.mode == "interactive"
     val structured = harness?.mode == "rpc"
     val context = LocalContext.current
-    // First paint is a full build from events (below): the bridge caps history at 4000 events,
-    // so it is cheap enough for the main thread, and painting a 250-event tail first only made
-    // the full build prepend older items above and shift the scroll position (1.6.106). The
-    // LaunchedEffect rebuild runs off the main thread and takes a per-chat lock: a cancelled
+    // Every history build runs off the main thread (below): the bridge caps history at 4000
+    // events, which is still hundreds of ms of JSON/folding work on a phone and used to block
+    // the open frame entirely. The LaunchedEffect rebuild takes a per-chat lock: a cancelled
     // effect can still be inside the non-suspending build on a pool thread when the next batch
     // launches its own, and two concurrent folds of one ItemsCache would double items.
     val itemsCache = remember(id) { ItemsCache() }
     val buildLock = remember(id) { Mutex() }
     val diskFile = remember(id) { transcriptFile(context, id) }
-    // Paint the disk seed instantly: it is a seq-prefix of history (built from events,
-    // which only append), so the subscribe build that lands behind it extends the list
-    // below the fold instead of swapping content, and the born-at-bottom state starts on
-    // the seed's last item. Without it every open waited a second on subscribe + build
-    // (Kyle, 1.6.120). The sync build below still covers a cold open with no seed file.
-    var shown by remember(id) { mutableStateOf(loadTranscriptSync(diskFile) ?: emptyList()) }
+    // Disk seed: only for a chat whose events this process does not hold yet (cold open after
+    // a process restart). It was last written while the chat was on screen, so it can lag by
+    // minutes for a chat that kept running; the moment events exist (in memory from an earlier
+    // visit, or the subscribe batch) the build below replaces it.
+    // Never paint the seed over events we already hold: doing so was the old-message flash on
+    // every re-open of a running chat (Kyle's 22:37 recording: seed bottom for one frame, live
+    // bottom the next). Reading/parsing the seed also runs off Main so a cold open paints
+    // immediately instead of blocking on up to 1.2 MB of JSON.
+    var shown by remember(id) { mutableStateOf<List<Item>>(emptyList()) }
     val shownNow by rememberUpdatedState(shown)
-    // Save the parsed list when leaving the chat so the next cold open can seed from disk.
+    var seedChecked by remember(id) { mutableStateOf(false) }
+    // True once the first history build (or an empty subscribe) has finished. Keeps the
+    // loading indicator up through subscribe + build and lets a genuinely empty chat settle.
+    var historySettled by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(id) {
+        if (events.isEmpty()) {
+            val seed = withContext(Dispatchers.IO) { loadTranscriptSync(diskFile) }
+            if (seed != null && shown.isEmpty() && client.events(id).value.isEmpty()) shown = seed
+        }
+        seedChecked = true
+    }
+    // Save the newest items when leaving the chat so the next cold open can seed from disk.
     DisposableEffect(id) {
         onDispose {
             ReadAloud.stop()
             val snapshot = shownNow
-            if (snapshot.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snapshot) }
+            if (snapshot.isNotEmpty()) TranscriptSaver.submit(diskFile, snapshot)
         }
-    }
-    var firstPaintDone by remember(id) { mutableStateOf(false) }
-    if (!firstPaintDone && shown.isEmpty() && events.isNotEmpty()) {
-        firstPaintDone = true
-        // First paint builds the WHOLE event list, not a tail window. A tail build painted
-        // the newest 250 events, the initial jump went to its bottom, and then the full
-        // build prepended ~3750 older items above: the pixel scroll position stayed put,
-        // so an old message was on screen until the follow pin corrected it a second
-        // later (Kyle's open-chat report). The bridge caps history at 4000 events, so the
-        // full build is cheap enough for the main thread, and first paint then already has
-        // the true last item. The LaunchedEffect below rebuilds the same list off-thread.
-        shown = buildItems(events, interactive)
     }
     LaunchedEffect(events, interactive, id) {
         if (events.isEmpty()) return@LaunchedEffect
@@ -869,31 +951,42 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 buildLock.unlock()
                 if (full.isNotEmpty()) {
                     shown = full
-                    SessionTranscriptCache.put(id, full)
-                    hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, full) }
+                    TranscriptSaver.submit(diskFile, full)
                 }
+                historySettled = true
                 return@LaunchedEffect
             }
             buildLock.unlock()
         }
         val full = buildLock.withLock { withContext(Dispatchers.Default) { itemsCache.build(events, interactive) } }
-        if (full.isEmpty()) return@LaunchedEffect
-        shown = full
-        SessionTranscriptCache.put(id, full)
-        // Write the disk seed on every build, not only on settle/dispose: the seed is what the
-        // next open paints before history lands, and a seed one turn behind shows the old
-        // messages first and then swaps to the new ones (Kyle's 18:30 recording, frames 50-54).
-        hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, full) }
+        if (full.isNotEmpty()) {
+            shown = full
+            // Keep the disk seed at the newest build (not only on settle/dispose): a cold open
+            // then paints the latest items at the bottom instead of a stale screen.
+            TranscriptSaver.submit(diskFile, full)
+        }
+        historySettled = true
     }
     // Refresh the disk seed when a turn settles, not only on dispose: a cold open then seeds at
     // the newest message instead of wherever the last dispose left off (1.6.99).
     LaunchedEffect(session?.busy, id) {
         if (session?.busy != true) {
             val snap = shownNow
-            if (snap.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snap) }
+            if (snap.isNotEmpty()) TranscriptSaver.submit(diskFile, snap)
         }
     }
     val items = shown
+    val loadingHistory = chatStillLoading(shown.size, historySettled, seedChecked)
+    // Never flash a spinner for a fast open; if loading outlasts a couple of frames, fade it in.
+    var showLoading by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(loadingHistory) {
+        if (loadingHistory) {
+            delay(120)
+            showLoading = true
+        } else {
+            showLoading = false
+        }
+    }
     val showWorking = effectiveSession != null && (effectiveSession.state == "waiting" || (!interactive && effectiveSession.state == "running"))
     val scope = rememberCoroutineScope()
     // Activity-result callbacks (photo/file pickers, save location) and the permission gate can
@@ -1011,11 +1104,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // change only when files change, so one fetch per chat open is enough.
     var skills by remember(id) { mutableStateOf<List<SkillInfo>>(emptyList()) }
     var builtins by remember(id) { mutableStateOf<List<BuiltinCommand>>(emptyList()) }
-    LaunchedEffect(id, harness?.id) {
+    LaunchedEffect(id, harness?.id, session?.bionicSession) {
         if (harness?.id == "bionic") {
-            runCatching { skills = client.skills() }
-            val s = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
-            runCatching { builtins = client.bionicBuiltins(s?.bionicProject.orEmpty(), s?.bionicSession.orEmpty()) }
+            // Bionic lists its own skills for this chat; project + session let the bridge return
+            // exactly that list, each skill with the SKILL.md path sent as a resource part.
+            val s = sessions.find { it.id == id } ?: sessions.find { id in it.aliases } ?: session
+            val project = s?.bionicProject.orEmpty()
+            val chat = s?.bionicSession.orEmpty()
+            runCatching { skills = client.skills(project, chat) }
+            runCatching { builtins = client.bionicBuiltins(project, chat) }
         }
     }
     // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
@@ -1061,8 +1158,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(id, conn) {
         if (conn != ConnState.Connected) return@LaunchedEffect
         while (true) {
-            try { client.subscribe(id); break }
-            catch (e: Exception) {
+            try {
+                client.subscribe(id)
+                if (client.events(id).value.isEmpty()) historySettled = true
+                break
+            } catch (e: Exception) {
                 if (e.message == "No such session") { hub.route.value = Route.Sessions; break }
                 error = e.message
                 delay(1000)
@@ -1160,6 +1260,32 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
+    // One send path for the composer (Send, the mid-task ⚡ send, and a bare harness slash
+    // command). The cid is minted and registered as fresh BEFORE the request goes out, so the
+    // confirmed user bubble can start its very first frame in the pending look and settle into
+    // the sent look (the pending -> sent animation); on failure the cid is dropped and any
+    // onFail restore runs. The unsent bubble is drawn the moment the outbox entry lands.
+    fun sendFresh(
+        text: String,
+        sending: List<Photo> = emptyList(),
+        sendingFiles: List<FileAttachment> = emptyList(),
+        interrupt: Boolean = false,
+        onFail: () -> Unit = {},
+    ) {
+        val paths = if (harness?.id == "bionic") skillPathsIn(text, skills) else emptyList()
+        val cid = java.util.UUID.randomUUID().toString()
+        freshSends[cid] = true
+        act {
+            try {
+                client.send(id, text, sending, interrupt = interrupt, files = sendingFiles, skills = paths, cid = cid)
+            } catch (e: Exception) {
+                freshSends.remove(cid)
+                onFail()
+                throw e
+            }
+        }
+    }
+
     // Tapping a slash command. App commands run at once through the bridge calls that already
     // exist. Harness commands with no argument go out immediately, so they show in the chat as
     // a sent message and the run starts; ones that take an argument expand into the composer
@@ -1170,7 +1296,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // Bionic built-ins submit as module slash commands, not chat text (a plain "/compact"
         // message makes the model improvise instead of compacting).
         if (cmd.resolvedSlashCommandId.isNotBlank()) {
-            setInput("")
+            // Only the /token is consumed; text typed before it stays in the composer.
+            setInput(prefix)
             act { client.bionicSlashCommand(id, cmd.resolvedSlashCommandId, cmd.name) }
         } else if (cmd.insert.isNotBlank()) {
             setInput(prefix + cmd.insert, cursorToEnd = true)
@@ -1184,7 +1311,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 setInput("")
                 // Like the Send button: while busy (and not interactive) interrupt the current run
                 // so the message goes now instead of queueing.
-                act { if (session?.busy == true && !interactive) client.send(id, text, interrupt = true) else client.send(id, text) }
+                sendFresh(text, interrupt = session?.busy == true && !interactive)
             }
         } else {
         setInput(prefix)
@@ -1209,7 +1336,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 )
             }
             SlashAction.CLEAR -> { /* draft already cleared above */ }
-            SlashAction.ARCHIVE -> act { client.bionicArchive(id); hub.route.value = Route.Sessions }
+            SlashAction.ARCHIVE -> {
+                val s = sessions.find { it.id == id }
+                val project = s?.bionicProject.orEmpty()
+                val chat = s?.bionicSession.orEmpty()
+                act {
+                    client.bionicArchive(id)
+                    hub.dropArchivedChatFromCatalog(project, chat)
+                    hub.route.value = Route.Sessions
+                }
+            }
         }
         }
     }
@@ -1335,14 +1471,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                                 StateChip(session?.state ?: "idle")
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    // A paid harness (vibe) always says which Claude is being billed: "Claude opus · effort high · spends credits".
-                                    (paidLabel(harness, session?.model.orEmpty(), session?.thinking.orEmpty())?.let { listOf(it) } ?: listOfNotNull(
-                                        session?.model?.ifBlank { null } ?: harness?.defaultModel?.ifBlank { null } ?: harness?.name,
+                                    listOfNotNull(
+                                        session?.model?.ifBlank { null } ?: harness?.name,
                                         session?.thinking?.ifBlank { null }?.let { "effort $it" },
                                         if (session?.review == true) "reviewer" else null,
-                                    )).joinToString(" · ") + if (harness?.models != null || harness?.apiModels != null || harness?.id == "bionic") "  ▾" else "",
+                                    ).joinToString(" · ") + if (harness?.models != null || harness?.id == "bionic") "  ▾" else "",
                                     color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.apiModels != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
+                                    modifier = Modifier.clickable(enabled = harness?.models != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
                                 )
                             }
                         }
@@ -1401,19 +1536,14 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         fallback = activity,
                         turnStartLocal = (session?.runningSince ?: 0L) + client.clockOffset,
                         clockOffset = client.clockOffset,
-                        apiHarness = harness?.apiModels != null,
                     )
-                }
-                // History has not landed yet: a loading row, not stale seed content (empty
-                // chat, so it sits right above the status slot at the bottom).
-                if (shown.isEmpty() && events.isEmpty()) {
-                    item(key = "loading") { Text("Loading…", Modifier.fillMaxWidth().padding(vertical = 24.dp), color = Gray, fontSize = 13.sp, textAlign = TextAlign.Center) }
                 }
                 // Newest first above the status slot: unsent bubbles (newest send nearest the
                 // bottom), then the transcript reversed.
                 items(unsent.asReversed(), key = { "o" + it.cid }) { msg ->
                     UnsentBubble(msg, connected = conn == ConnState.Connected, upload = uploadProgress[msg.cid]) {
                         client.cancelOutgoing(msg.cid)
+                        freshSends.remove(msg.cid)
                         if (input.isBlank()) setInput(msg.text, cursorToEnd = true)
                     }
                 }
@@ -1444,6 +1574,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             if (consumed != 0f) follow = false
                         },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
+                        // A fresh phone send starts its bubble at the pending look and settles
+                        // into the sent look; onSendSettled clears the cid once that finishes.
+                        freshSend = item is Item.User && item.cid.isNotEmpty() && freshSends.containsKey(item.cid),
+                        onSendSettled = { (item as? Item.User)?.let { freshSends.remove(it.cid) } },
                         onPhoto = { items, start -> zoomPhoto = ZoomTarget(items, start) },
                         onLink = { openLink(it) },
                         imageClient = client,
@@ -1475,6 +1609,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     )
                 }
             }
+            // Heavy chats build off Main so the list is empty for a moment on open; fade in a
+            // clear centered indicator only when that takes long enough to notice.
+            ChatLoadingOverlay(showLoading, Modifier.align(Alignment.Center))
             // Errors and results float over the bottom of the chat as a Material snackbar, instead of a
             // row that pushes the message box around.
             // While the side panel is open its own host shows them, above its scrim.
@@ -1529,11 +1666,11 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             }
 
             pendingAsk?.let { ask ->
-                ApprovalPanel(ask) { label, value, confirmed, cancelled ->
+                ApprovalPanel(ask) { label, value, confirmed, cancelled, freeForm ->
                     sent[ask.askId] = label
                     follow = true
                     act {
-                        try { client.answer(id, ask.askId, value, confirmed, cancelled) } catch (e: Exception) {
+                        try { client.answer(id, ask.askId, value, confirmed, cancelled, freeForm) } catch (e: Exception) {
                             // A dead ask must stay marked as sent, or the panel comes straight back.
                             if (e.message?.contains("no longer waiting") != true) sent.remove(ask.askId)
                             throw e
@@ -1570,6 +1707,24 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
             }
 
+            // Recomputed only when the skills / built-ins change: a fresh VisualTransformation
+            // on every keystroke recomposition re-ran the highlight pass over the whole draft.
+            val composerSlashHighlight = remember(harness?.id, skills, builtins) {
+                if (harness?.id == "bionic" && (skills.isNotEmpty() || builtins.isNotEmpty())) {
+                    skillVisualTransformation(skills.map { it.name } + builtins.map { it.keyword })
+                } else {
+                    androidx.compose.ui.text.input.VisualTransformation.None
+                }
+            }
+            // A Bionic built-in typed in full ("/compact") submits as the module slash command
+            // on Send, exactly as picking it from the menu does, instead of going out as chat
+            // text the model would only improvise on.
+            val typedBuiltin: (String) -> BuiltinCommand? = { text ->
+                if (harness?.id == "bionic" && photos.isEmpty() && files.isEmpty()) {
+                    val typed = text.trim()
+                    builtins.firstOrNull { it.resolvedSlashCommandId.isNotBlank() && typed == "/${it.keyword}" }
+                } else null
+            }
             Row(
                 Modifier.fillMaxWidth().background(Surface).navigationBarsPadding().padding(8.dp),
                 verticalAlignment = Alignment.Bottom,
@@ -1593,11 +1748,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     onValueChange = { composerSel = it; input = it.text },
                     // A complete /skill-name in the draft highlights red+bold: it is a real
                     // Bionic skill that will load on send, not plain text.
-                    visualTransformation = if (harness?.id == "bionic" && (skills.isNotEmpty() || builtins.isNotEmpty())) {
-                        skillVisualTransformation(skills.map { it.name } + builtins.map { it.keyword })
-                    } else {
-                        androidx.compose.ui.text.input.VisualTransformation.None
-                    },
+                    visualTransformation = composerSlashHighlight,
                     modifier = Modifier.weight(1f).focusRequester(composerFocus),
                     placeholder = {
                         Text(
@@ -1621,18 +1772,23 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     IconButton(
                         onClick = {
                             val text = input
-                            val sending = photos.toList()
-                            val sendingFiles = files.toList()
-                            setInput("")
-                            photos.clear()
-                            files.clear()
-                            // Sending re-arms following: scroll back to the latest message
-                            // (replaces the 1.6.125 stay-put behavior). The unsent-keyed pin
-                            // re-pins as soon as the outbox entry lands; a second scroll launch
-                            // here raced it and double-pinned on send.
-                            follow = true
-                            act {
-                                try { client.send(id, text, sending, interrupt = true, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                            val builtin = typedBuiltin(text)
+                            if (builtin != null) {
+                                setInput("")
+                                follow = true
+                                act { client.bionicSlashCommand(id, builtin.resolvedSlashCommandId, builtin.keyword) }
+                            } else {
+                                val sending = photos.toList()
+                                val sendingFiles = files.toList()
+                                setInput("")
+                                photos.clear()
+                                files.clear()
+                                // Sending re-arms following: scroll back to the latest message
+                                // (replaces the 1.6.125 stay-put behavior). The unsent-keyed pin
+                                // re-pins as soon as the outbox entry lands; a second scroll launch
+                                // here raced it and double-pinned on send.
+                                follow = true
+                                sendFresh(text, sending, sendingFiles, interrupt = true) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles) }
                             }
                         },
                     ) { Text("⚡", fontSize = 20.sp) }
@@ -1641,16 +1797,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     enabled = canSend,
                     onClick = {
                         val text = input
-                        val sending = photos.toList()
-                        val sendingFiles = files.toList()
-                        setInput("")
-                        photos.clear()
-                        files.clear()
-                        // Sending re-arms following: scroll back to the latest message. The
-                        // unsent-keyed pin re-pins as soon as the outbox entry lands.
-                        follow = true
-                        act {
-                            try { client.send(id, text, sending, files = sendingFiles) } catch (e: Exception) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles); throw e }
+                        val builtin = typedBuiltin(text)
+                        if (builtin != null) {
+                            setInput("")
+                            follow = true
+                            act { client.bionicSlashCommand(id, builtin.resolvedSlashCommandId, builtin.keyword) }
+                        } else {
+                            val sending = photos.toList()
+                            val sendingFiles = files.toList()
+                            setInput("")
+                            photos.clear()
+                            files.clear()
+                            // Sending re-arms following: scroll back to the latest message. The
+                            // unsent-keyed pin re-pins as soon as the outbox entry lands.
+                            follow = true
+                            sendFresh(text, sending, sendingFiles) { setInput(text, cursorToEnd = true); photos.addAll(sending); files.addAll(sendingFiles) }
                         }
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send", tint = if (canSend) Red else Gray) }
@@ -1667,8 +1828,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         SessionSettingsDialog(
             client = client,
             harnessModels = harness.models.orEmpty(),
-            apiModels = harness.apiModels,
-            defaultModel = harness.defaultModel,
             showEffort = harness.effort && !isBionic,
             currentModel = session.model,
             currentProvider = session.provider,
@@ -1676,7 +1835,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             busy = busy,
             bionic = isBionic,
             cwd = session.cwd,
-            defaultEffort = harness.defaultEffort,
             effortLevels = harness.effortLevels,
             bionicEffortLevels = if (isBionic) harness.effortLevels else null,
             onBionicDownload = { path ->
@@ -1891,7 +2049,18 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
     // Instant sends made it flash for a frame or two, and there's no time to cancel anyway.
     var showStatus by remember(msg.cid) { mutableStateOf(false) }
     LaunchedEffect(msg.cid) { delay(2000); showStatus = true }
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+    // Send feedback: the pending bubble eases up from the composer (fade + a 10 dp rise) the
+    // moment Send is tapped, so the tap answers immediately. The confirmed bubble later takes
+    // over from this same dim look (see ItemView's settle animation).
+    val appear = remember(msg.cid) { Animatable(0f) }
+    LaunchedEffect(msg.cid) { appear.animateTo(1f, tween(150, easing = FastOutSlowInEasing)) }
+    Column(
+        Modifier.fillMaxWidth().graphicsLayer {
+            alpha = appear.value
+            translationY = (1f - appear.value) * 10.dp.toPx()
+        },
+        horizontalAlignment = Alignment.End,
+    ) {
         if (msg.files.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
                 msg.files.forEach { FileChip(it.name, it.size) }
@@ -1904,13 +2073,15 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
         )
-        if (showStatus) Text(
-            // Cancel is available the whole time a message is in flight (Kyle, 14:54): the label
-            // is tappable in every state and always says so, so "sending…" is not a dead end.
-            if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending… \u00b7 tap to cancel" else "not sent yet · goes out when the connection is back · tap to cancel",
-            color = Amber, fontSize = 10.sp,
-            modifier = Modifier.clickable(onClick = onCancel),
-        )
+        AnimatedVisibility(visible = showStatus, enter = fadeIn(tween(200))) {
+            Text(
+                // Cancel is available the whole time a message is in flight (Kyle, 14:54): the label
+                // is tappable in every state and always says so, so "sending…" is not a dead end.
+                if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending… \u00b7 tap to cancel" else "not sent yet · goes out when the connection is back · tap to cancel",
+                color = Amber, fontSize = 10.sp,
+                modifier = Modifier.clickable(onClick = onCancel),
+            )
+        }
     }
 }
 
@@ -2106,9 +2277,42 @@ object ReadAloud {
 }
 
 @Composable
-private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
+private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}, freshSend: Boolean = false, onSendSettled: () -> Unit = {}) {
     when (item) {
-        is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        is Item.User -> {
+            // Pending -> sent (phone sends): the unsent bubble is drawn dim (red fill at 0.08,
+            // label at 0.6 alpha); when the bridge confirms, this bubble replaces it in the same
+            // frame. Starting at that exact pending look and easing into the sent look (fill at
+            // 0.18, full-strength label, a 3% settle from the bottom-right corner) makes the
+            // handoff read as the message locking in instead of a hard swap. `settle` is keyed
+            // on the item and freshSend turns false once done, so scrolling away and back never
+            // replays it. The scale reads settle.value inside graphicsLayer, so the transform
+            // does not recompose the text every frame (only the two colors follow the tween).
+            val settle = remember(item.key) { Animatable(if (freshSend) 0f else 1f) }
+            LaunchedEffect(item.key) {
+                if (freshSend) {
+                    try {
+                        settle.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+                    } finally {
+                        // Also clear when the row scrolls away mid-animation, so returning
+                        // to it never replays the pending -> sent settle.
+                        onSendSettled()
+                    }
+                }
+            }
+            val t = settle.value
+            val bubbleBg = if (t >= 1f) Red.copy(alpha = 0.18f) else Red.copy(alpha = 0.08f + 0.10f * t)
+            val bubbleFg = if (t >= 1f) OffWhite else OffWhite.copy(alpha = 0.6f + 0.4f * t)
+            Column(
+                Modifier.fillMaxWidth().graphicsLayer {
+                    if (settle.value < 1f) {
+                        val s = 0.97f + 0.03f * settle.value
+                        scaleX = s; scaleY = s
+                        transformOrigin = TransformOrigin(1f, 1f)
+                    }
+                },
+                horizontalAlignment = Alignment.End,
+            ) {
             if (item.thumbs.isNotEmpty()) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 4.dp)) {
                     item.thumbs.forEachIndexed { i, t ->
@@ -2130,9 +2334,9 @@ private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? 
             if (item.text.isNotBlank()) SelectionContainer {
                 Text(
                     item.text,
-                    Modifier.widthIn(max = 320.dp).background(Red.copy(alpha = 0.18f), RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                    Modifier.widthIn(max = 320.dp).background(bubbleBg, RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
-                    color = OffWhite, fontSize = 15.sp,
+                    color = bubbleFg, fontSize = 15.sp,
                 )
             }
             // Arrow first, timestamp at the far end of the row (Kyle's spec): the row hugs the
@@ -2157,6 +2361,7 @@ private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? 
             if (item.steer) Text("sent mid-task · read after the current step", color = Gray, fontSize = 10.sp)
             if (item.queued) Text("queued · runs when the current turn finishes", color = Gray, fontSize = 10.sp)
             if (item.interrupt) Text("interrupted the agent to send this now", color = Amber, fontSize = 10.sp)
+            }
         }
         is Item.Assistant -> {
             // Hugging height, no window, no inner scroll, no spacer, and NO pin (1.6.134):
@@ -2667,29 +2872,44 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
 
 private fun prettyJson(raw: String): String = runCatching { org.json.JSONObject(raw).toString(2) }.getOrDefault(raw)
 
-private fun highlightJson(pretty: String): AnnotatedString = buildAnnotatedString {
+internal fun highlightJson(pretty: String): AnnotatedString = buildAnnotatedString {
     val keyRe = Regex("^(\\s*)\"((?:\\\\.|[^\"])*)\"(\\s*:\\s*)(.*)$")
+    fun valueColor(v: String): Color = when {
+        v.startsWith("\"") -> DiffString
+        v == "true" || v == "false" -> DiffNumber
+        v == "null" -> DiffConstant
+        v == "{" || v == "[" || v == "}" || v == "]" -> DiffPunct
+        v.firstOrNull()?.let { it.isDigit() || it == '-' } == true -> DiffNumber
+        else -> DiffPlain
+    }
     pretty.lineSequence().forEachIndexed { i, line ->
         if (i > 0) append("\n")
         val m = keyRe.matchEntire(line)
         if (m != null) {
-            withStyle(SpanStyle(color = Gray)) { append(m.groupValues[1]) }
-            withStyle(SpanStyle(color = Color(0xFFE8A87C))) { append("\"" + m.groupValues[2] + "\"") }
-            withStyle(SpanStyle(color = Gray)) { append(m.groupValues[3]) }
+            withStyle(SpanStyle(color = DiffPlain)) { append(m.groupValues[1]) }
+            withStyle(SpanStyle(color = DiffVariable)) { append("\"" + m.groupValues[2] + "\"") }
+            withStyle(SpanStyle(color = DiffPunct)) { append(m.groupValues[3]) }
             val v = m.groupValues[4]
-            when {
-                v.startsWith("\"") -> withStyle(SpanStyle(color = Green)) { append(v) }
-                v.firstOrNull()?.isDigit() == true || v.startsWith("-") -> withStyle(SpanStyle(color = Color(0xFF7EC8E3))) { append(v) }
-                v in setOf("true", "false", "null") -> withStyle(SpanStyle(color = Color(0xFFC792EA))) { append(v) }
-                else -> withStyle(SpanStyle(color = Gray)) { append(v) }
-            }
+            val comma = v.endsWith(",")
+            val core = if (comma) v.dropLast(1) else v
+            withStyle(SpanStyle(color = valueColor(core))) { append(core) }
+            if (comma) withStyle(SpanStyle(color = DiffPunct)) { append(",") }
         } else {
-            val t = line.trim()
+            val lead = line.takeWhile { it.isWhitespace() }
+            val body = line.substring(lead.length)
+            val trimmed = body.trimEnd()
+            val hasComma = trimmed.endsWith(",")
+            val token = if (hasComma) trimmed.dropLast(1) else trimmed
+            withStyle(SpanStyle(color = DiffPlain)) { append(lead) }
             when {
-                t.startsWith("\"") -> withStyle(SpanStyle(color = Green)) { append(line) }
-                t.firstOrNull()?.isDigit() == true -> withStyle(SpanStyle(color = Color(0xFF7EC8E3))) { append(line) }
-                else -> withStyle(SpanStyle(color = Gray)) { append(line) }
+                token.startsWith("\"") -> withStyle(SpanStyle(color = DiffString)) { append(token) }
+                token == "{" || token == "[" || token == "}" || token == "]" -> withStyle(SpanStyle(color = DiffPunct)) { append(token) }
+                token == "true" || token == "false" -> withStyle(SpanStyle(color = DiffNumber)) { append(token) }
+                token == "null" -> withStyle(SpanStyle(color = DiffConstant)) { append(token) }
+                token.firstOrNull()?.let { it.isDigit() || it == '-' } == true -> withStyle(SpanStyle(color = DiffNumber)) { append(token) }
+                else -> withStyle(SpanStyle(color = DiffPlain)) { append(token) }
             }
+            if (hasComma) withStyle(SpanStyle(color = DiffPunct)) { append(",") }
         }
     }
 }
@@ -2726,7 +2946,7 @@ private fun ShellRequestResponse(argsJson: String, running: Boolean, isError: Bo
 
 // Insert zero-width spaces after path separators so the expanded full path wraps only
 // at segment boundaries, never mid-segment ("proj" / "ects").
-private fun breakAtSeparators(path: String): String {
+internal fun breakAtSeparators(path: String): String {
     val sb = StringBuilder(path.length + 8)
     for (c in path) {
         sb.append(c)
@@ -2738,7 +2958,7 @@ private fun breakAtSeparators(path: String): String {
 // Shortened one-liner for an edited-file row: keep the root (C:\Users\Kyle) and the
 // parent folder + filename, collapse the middle segments to \u2026. Tapping the path
 // reveals the full directory instead.
-private fun middleTruncate(path: String): String {
+internal fun middleTruncate(path: String): String {
     val sep = if ('\\' in path) '\\' else '/'
     val parts = path.split(sep)
     if (parts.size <= 5) return path
@@ -2760,76 +2980,203 @@ private fun EditedFilesBlock(item: Item.EditedFiles, listState: androidx.compose
     }
 }
 
-private val diffKeywords = setOf(
-    "const", "let", "var", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "break", "continue",
-    "import", "export", "from", "default", "class", "extends", "new", "delete", "typeof", "instanceof", "in", "of", "try", "catch",
-    "finally", "throw", "async", "await", "yield", "true", "false", "null", "undefined", "this", "super", "static", "get", "set",
-    "val", "fun", "object", "when", "is", "as", "data", "sealed", "interface", "package", "private", "public", "protected",
-    "internal", "override", "suspend", "type", "enum", "namespace", "declare", "readonly", "abstract", "void",
-)
-private val diffTokenRe = Regex("//.*|/\\*.*?\\*/|/\\*.*|'[^'\\\\]*'|\"[^\"\\\\]*\"|`[^`]*`|\\b0[xX][0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?\\b|[A-Za-z_$][A-Za-z0-9_$]*|\\s+|.", RegexOption.DOT_MATCHES_ALL)
+// Bionic's "Pierre Dark" syntax palette (from its bundled renderer theme), used for diff
+// code and the Request-tab args JSON so the phone reads like the desktop editor.
+internal val DiffKeyword = Color(0xFFFF678D)
+internal val DiffOperator = Color(0xFF08C0EF)
+internal val DiffFunction = Color(0xFF9D6AFB)
+internal val DiffType = Color(0xFFD568EA)
+internal val DiffVariable = Color(0xFFFFA359)
+internal val DiffBuiltin = Color(0xFFFFAB16)
+internal val DiffString = Color(0xFF5ECC71)
+internal val DiffNumber = Color(0xFF68CDF2)
+internal val DiffConstant = Color(0xFFFFD452)
+internal val DiffComment = Color(0xFF737373)
+internal val DiffPunct = Color(0xFF636363)
+internal val DiffPlain = Color(0xFFFAFAFA)
+internal val DiffEditorBg = Color(0xFF0A0A0A)
+internal val DiffAddRow = Color(0xFF182D22)
+internal val DiffDelRow = Color(0xFF381917)
+internal val DiffAddMark = Color(0xFF07C480)
+internal val DiffDelMark = Color(0xFFFF2E3F)
+internal val DiffContextNo = Color(0xFF9D9D9D)
 
-/** Diff line with Bionic's rainbow code palette: keywords red, variables yellow,
- *  function/builtin names purple, strings green, numbers orange, operators blue,
- *  comments muted green-gray, plain punctuation gray. Under the word-highlight
- *  backgrounds for changed tokens; a range that straddles a token splits it. */
-private fun diffLineAnnotated(line: EditedLine): AnnotatedString {
-    val bg = if (line.type == "add") Green.copy(alpha = 0.35f) else Red.copy(alpha = 0.35f)
-    // KDoc continuation lines (" * ...") are comment text even though they do not
-    // start with // or /*; without this their words highlight as keywords/variables.
-    val isKdocLine = line.text.trimStart().startsWith("* ")
-    val toks = diffTokenRe.findAll(line.text).map { Triple(it.range.first, it.range.last + 1, it.value) }.toList()
-    val isIdent = { s: String -> s.firstOrNull()?.isLetter() == true || s.startsWith("_") || s.startsWith("$") }
-    fun significant(i: Int, step: Int): String? {
-        var j = i + step
-        while (j in toks.indices && toks[j].third.isNotBlank()) j += step
-        return toks.getOrNull(j)?.third
-    }
-    fun syntax(i: Int): Color {
-        val tok = toks[i].third
-        return when {
-            isKdocLine || tok.startsWith("//") || tok.startsWith("/*") -> Color(0xFF6A9955)
-            tok.first() == '\'' || tok.first() == '"' || tok.first() == '`' -> Color(0xFF98C379)
-            tok.first().isDigit() -> Color(0xFFD19A66)
-            tok in diffKeywords -> Color(0xFFE06C75)
-            isIdent(tok) -> if (significant(i, 1) == "(" || significant(i, -1) in setOf("class", "interface", "enum", "type", "extends", "implements", "new")) Color(0xFFC678DD) else Color(0xFFE5C07B)
-            tok.first() in "=<>!+-*/%&|^~?" -> Color(0xFF61AFEF)
-            tok.isNotBlank() -> Color(0xFF808080)
-            else -> OffWhite
+private val diffKeywords = setOf(
+    "const", "let", "var", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "default",
+    "break", "continue", "import", "export", "from", "class", "extends", "new", "delete", "typeof", "instanceof",
+    "try", "catch", "finally", "throw", "async", "await", "yield", "static", "get", "set",
+    "val", "fun", "object", "when", "data", "sealed", "interface", "package", "private", "public", "protected",
+    "internal", "override", "suspend", "type", "enum", "namespace", "declare", "readonly", "abstract", "void",
+    "def", "fn", "func", "struct", "impl", "use", "mod", "pub", "mut", "match", "loop", "where", "trait",
+    "elif", "lambda", "pass", "with", "assert", "raise", "except", "global", "nonlocal", "echo", "fi", "then", "done",
+)
+// Words colored as operators (Pierre keyword.operator) rather than keywords.
+private val diffOperatorWords = setOf("in", "of", "is", "as", "not", "and", "or")
+// Identifiers that follow these are declarations of a function / a type.
+private val diffFnDeclWords = setOf("fun", "function", "def", "fn", "func")
+private val diffTypeDeclWords = setOf("class", "interface", "enum", "type", "extends", "implements", "new", "object", "struct", "trait", "namespace", "record")
+
+internal const val DIFF_TOK_SPACE = 0
+internal const val DIFF_TOK_COMMENT = 1
+internal const val DIFF_TOK_STRING = 2
+internal const val DIFF_TOK_NUMBER = 3
+internal const val DIFF_TOK_IDENT = 4
+internal const val DIFF_TOK_OPERATOR = 5
+internal const val DIFF_TOK_PUNCT = 6
+
+internal class DiffToken(val start: Int, val end: Int, val kind: Int)
+
+/** Tokenizes one diff line with just enough state to color it like Bionic's editor:
+ *  strings (escapes honored), numbers, identifiers, operator runs, and block comments that
+ *  may open on one line and close on another ([startsInBlock] carries the state in; the
+ *  returned flag carries it out). */
+internal fun tokenizeDiffLine(text: String, startsInBlock: Boolean): Pair<ArrayList<DiffToken>, Boolean> {
+    val toks = ArrayList<DiffToken>()
+    val n = text.length
+    var i = 0
+    var inBlock = startsInBlock
+    while (i < n) {
+        if (inBlock) {
+            val close = text.indexOf("*/", i)
+            if (close < 0) { toks += DiffToken(i, n, DIFF_TOK_COMMENT); i = n } else { toks += DiffToken(i, close + 2, DIFF_TOK_COMMENT); i = close + 2; inBlock = false }
+            continue
+        }
+        val c = text[i]
+        when {
+            c == '/' && i + 1 < n && text[i + 1] == '/' -> { toks += DiffToken(i, n, DIFF_TOK_COMMENT); i = n }
+            c == '/' && i + 1 < n && text[i + 1] == '*' -> {
+                val close = text.indexOf("*/", i + 2)
+                if (close < 0) { toks += DiffToken(i, n, DIFF_TOK_COMMENT); i = n; inBlock = true } else { toks += DiffToken(i, close + 2, DIFF_TOK_COMMENT); i = close + 2 }
+            }
+            c == '"' || c == '\'' || c == '`' -> {
+                var j: Int
+                if (c == '"' && i + 2 < n && text[i + 1] == '"' && text[i + 2] == '"') {
+                    val close = text.indexOf("\"\"\"", i + 3)
+                    j = if (close < 0) n else close + 3
+                } else {
+                    j = i + 1
+                    while (j < n) {
+                        val ch = text[j]
+                        if (ch == '\\' && j + 1 < n) { j += 2; continue }
+                        if (ch == c) { j++; break }
+                        j++
+                    }
+                    if (j > n) j = n
+                }
+                toks += DiffToken(i, j, DIFF_TOK_STRING)
+                i = j
+            }
+            c.isWhitespace() -> { var j = i + 1; while (j < n && text[j].isWhitespace()) j++; toks += DiffToken(i, j, DIFF_TOK_SPACE); i = j }
+            c.isDigit() || (c == '.' && i + 1 < n && text[i + 1].isDigit()) -> {
+                var j = i
+                if (c == '0' && i + 1 < n && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+                    j = i + 2
+                    while (j < n && (text[j].isDigit() || text[j].lowercaseChar() in 'a'..'f' || text[j] == '_')) j++
+                } else {
+                    while (j < n && (text[j].isDigit() || text[j] == '_')) j++
+                    if (j + 1 < n && text[j] == '.' && text[j + 1].isDigit()) { j++; while (j < n && text[j].isDigit()) j++ }
+                    if (j < n && (text[j] == 'e' || text[j] == 'E')) {
+                        var k = j + 1
+                        if (k < n && (text[k] == '+' || text[k] == '-')) k++
+                        if (k < n && text[k].isDigit()) { j = k + 1; while (j < n && text[j].isDigit()) j++ }
+                    }
+                    while (j < n && (text[j] == 'L' || text[j] == 'l' || text[j] == 'f' || text[j] == 'F' || text[j] == 'u' || text[j] == 'U')) j++
+                }
+                if (j == i) j = i + 1
+                toks += DiffToken(i, j, DIFF_TOK_NUMBER); i = j
+            }
+            c.isLetter() || c == '_' || c == '$' -> {
+                var j = i + 1
+                while (j < n && (text[j].isLetterOrDigit() || text[j] == '_' || text[j] == '$')) j++
+                toks += DiffToken(i, j, DIFF_TOK_IDENT); i = j
+            }
+            c in "=<>!+-*/%&|^~" -> { var j = i + 1; while (j < n && text[j] in "=<>!+-*/%&|^~") j++; toks += DiffToken(i, j, DIFF_TOK_OPERATOR); i = j }
+            else -> { toks += DiffToken(i, i + 1, DIFF_TOK_PUNCT); i++ }
         }
     }
-    // Merge highlight ranges separated only by whitespace, so adjacent changed words
-    // highlight as one continuous span instead of individual words with gaps.
+    return toks to inBlock
+}
+
+/** Diff line in Bionic's Pierre Dark palette (keywords pink-red, operator words and
+ *  operators cyan, calls purple, types magenta, variables orange, strings green, numbers
+ *  cyan, constants yellow, comments gray, punctuation dark gray), with the changed-word
+ *  ranges drawn as a brighter background and merged across whitespace. Returns the
+ *  annotated line and the block-comment state at end of line. */
+internal fun diffLineAnnotated(line: EditedLine, startsInBlock: Boolean = false): Pair<AnnotatedString, Boolean> {
+    val text = line.text
+    val (toks, endsInBlock) = tokenizeDiffLine(text, startsInBlock)
+    val hlBg = when (line.type) {
+        "add" -> DiffAddMark.copy(alpha = 0.24f)
+        "del" -> DiffDelMark.copy(alpha = 0.24f)
+        else -> Color.Transparent
+    }
+    // Clip ranges to the line (stale ranges cannot crash) and merge ranges separated
+    // only by whitespace, so adjacent changed words highlight as one continuous span.
     val mergedHl = mutableListOf<Pair<Int, Int>>()
-    for ((hs, he) in line.hl.sortedBy { it.first }) {
+    for ((rawS, rawE) in line.hl.sortedBy { it.first }) {
+        val hs = rawS.coerceIn(0, text.length)
+        val he = rawE.coerceIn(0, text.length)
+        if (he <= hs) continue
         val last = mergedHl.lastOrNull()
-        if (last != null && hs >= last.second && line.text.substring(last.second, hs).isNotBlank().not()) {
+        if (last != null && (hs <= last.second || text.substring(last.second, hs).isBlank())) {
             mergedHl[mergedHl.lastIndex] = last.first to maxOf(last.second, he)
         } else mergedHl += hs to he
     }
-    return buildAnnotatedString {
-        var pos = 0
-        fun emit(s: Int, e: Int, syntax: Color) {
-            var cur = s
-            for ((hs, he) in mergedHl) {
-                val a = maxOf(cur, hs)
-                val b = minOf(e, he)
-                if (a < b) {
-                    if (cur < a) withStyle(SpanStyle(color = syntax)) { append(line.text.substring(cur, a)) }
-                    withStyle(SpanStyle(color = syntax, background = bg)) { append(line.text.substring(a, b)) }
-                    cur = b
+    fun significant(from: Int, step: Int): String? {
+        var j = from + step
+        while (j in toks.indices) {
+            val k = toks[j].kind
+            if (k != DIFF_TOK_SPACE && k != DIFF_TOK_COMMENT) return text.substring(toks[j].start, toks[j].end)
+            j += step
+        }
+        return null
+    }
+    fun tokenColor(i: Int): Color {
+        val t = toks[i]
+        val s = text.substring(t.start, t.end)
+        return when (t.kind) {
+            DIFF_TOK_SPACE -> DiffPlain
+            DIFF_TOK_COMMENT -> DiffComment
+            DIFF_TOK_STRING -> DiffString
+            DIFF_TOK_NUMBER -> DiffNumber
+            DIFF_TOK_OPERATOR -> DiffOperator
+            DIFF_TOK_IDENT -> {
+                val prev = significant(i, -1)
+                val next = significant(i, 1)
+                when {
+                    s == "true" || s == "false" || s == "True" || s == "False" -> DiffNumber
+                    s == "null" || s == "undefined" || s == "none" || s == "nil" || s == "None" -> DiffConstant
+                    s == "this" || s == "self" || s == "super" -> DiffBuiltin
+                    s in diffOperatorWords -> DiffOperator
+                    s in diffKeywords -> DiffKeyword
+                    prev != null && prev in diffFnDeclWords -> DiffFunction
+                    prev != null && prev in diffTypeDeclWords -> DiffType
+                    next == "(" -> DiffFunction
+                    prev == "." -> DiffVariable
+                    s[0].isUpperCase() -> DiffType
+                    else -> DiffVariable
                 }
             }
-            if (cur < e) withStyle(SpanStyle(color = syntax)) { append(line.text.substring(cur, e)) }
+            else -> DiffPunct
         }
-        for (i in toks.indices) {
-            if (toks[i].first < pos) continue
-            if (toks[i].first > pos) emit(pos, toks[i].first, OffWhite)
-            emit(toks[i].first, toks[i].second, syntax(i))
-            pos = toks[i].second
-        }
-        if (pos < line.text.length) emit(pos, line.text.length, OffWhite)
     }
+    val annotated = buildAnnotatedString {
+        for (i in toks.indices) {
+            val t = toks[i]
+            val color = tokenColor(i)
+            var cur = t.start
+            for ((hs, he) in mergedHl) {
+                if (he <= cur || hs >= t.end) continue
+                val a = maxOf(cur, hs)
+                val b = minOf(t.end, he)
+                if (cur < a) withStyle(SpanStyle(color = color)) { append(text.substring(cur, a)) }
+                withStyle(SpanStyle(color = color, background = hlBg)) { append(text.substring(a, b)) }
+                cur = b
+            }
+            if (cur < t.end) withStyle(SpanStyle(color = color)) { append(text.substring(cur, t.end)) }
+        }
+    }
+    return annotated to endsInBlock
 }
 
 @Composable
@@ -2877,7 +3224,7 @@ private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.com
             Text("-${file.deletions}", color = Red, fontSize = 12.sp, fontFamily = Mono)
         }
         if (expanded) {
-            Column(Modifier.fillMaxWidth().background(Black.copy(alpha = 0.35f), RoundedCornerShape(8.dp)).padding(vertical = 6.dp)) {
+            Column(Modifier.fillMaxWidth().background(DiffEditorBg, RoundedCornerShape(8.dp)).padding(vertical = 6.dp)) {
                 // Next line number after the previous hunk, per file; the gap before the
                 // next hunk is the skipped (unchanged) range, shown as a Bionic-style bar.
                 var prevEndOld = -1
@@ -2899,6 +3246,11 @@ private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.com
                     }
                     var newNo = firstNew
                     var oldNo = firstOld
+                    // A hunk opens with up to 3 context lines, so its first line can sit inside
+                    // a block comment whose opening is above the hunk: KDoc continuation lines
+                    // (" * ..."), a bare "*" and a closing comment marker seed the state; every
+                    // line below then carries the state forward.
+                    var inBlock = hunk.lines.firstOrNull()?.text?.trimStart()?.let { t -> t.startsWith("* ") || t == "*" || t.startsWith("*/") } == true
                     hunk.lines.forEach { line ->
                         // Unlocated hunk (both starts 0): blank gutter, not a fake 1, 2, 3.
                         val num = if (hunk.newStart == 0 && hunk.oldStart == 0) 0 else when (line.type) {
@@ -2906,22 +3258,36 @@ private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.com
                             "del" -> oldNo.also { oldNo++ }
                             else -> newNo.also { newNo++; oldNo++ }
                         }
+                        val (annotated, endsInBlock) = diffLineAnnotated(line, inBlock)
+                        inBlock = endsInBlock
                         Row(
                             Modifier.fillMaxWidth().background(when (line.type) {
-                                "add" -> Green.copy(alpha = 0.14f)
-                                "del" -> Red.copy(alpha = 0.14f)
+                                "add" -> DiffAddRow
+                                "del" -> DiffDelRow
                                 else -> Color.Transparent
                             }),
-                            verticalAlignment = Alignment.CenterVertically,
+                            // Top, not center: a wrapped code line keeps its number on the first
+                            // visual row instead of floating beside the middle of the wrap.
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            Text(if (num > 0) num.toString() else "", color = Gray, fontFamily = Mono, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.width(36.dp).padding(end = 8.dp))
+                            Text(
+                                if (num > 0) num.toString() else "",
+                                color = when (line.type) {
+                                    "add" -> DiffAddMark
+                                    "del" -> DiffDelMark
+                                    else -> DiffContextNo
+                                },
+                                fontFamily = Mono, fontSize = 11.sp, lineHeight = 16.sp, textAlign = TextAlign.End,
+                                modifier = Modifier.width(42.dp).padding(end = 8.dp),
+                            )
                             SelectionContainer {
-                                Text(diffLineAnnotated(line), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+                                Text(annotated, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
                             }
                         }
                     }
-                    if (hunk.truncated) Text("\u2026 diff truncated", color = Gray, fontFamily = Mono, fontSize = 11.sp, modifier = Modifier.padding(start = 44.dp, top = 2.dp))
-                    prevEndOld = oldNo; prevEndNew = newNo
+                    if (hunk.truncated) Text("\u2026 diff truncated", color = Gray, fontFamily = Mono, fontSize = 11.sp, modifier = Modifier.padding(start = 42.dp, top = 2.dp))
+                    // Unlocated hunks number from a fake 1: never let the next hunk subtract from it.
+                    if (hunk.newStart == 0 && hunk.oldStart == 0) { prevEndOld = -1; prevEndNew = -1 } else { prevEndOld = oldNo; prevEndNew = newNo }
                 }
             }
         }
@@ -2993,7 +3359,7 @@ private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?,
 @Composable
 private fun ApprovalPanel(
     item: Item.Ask,
-    onReply: (label: String, value: String?, confirmed: Boolean?, cancelled: Boolean) -> Unit,
+    onReply: (label: String, value: String?, confirmed: Boolean?, cancelled: Boolean, freeForm: String?) -> Unit,
 ) {
     val heading = askHeading(item)
     val detail = askDetail(item)
@@ -3010,6 +3376,10 @@ private fun ApprovalPanel(
         armed = true
     }
     var text by rememberSaveable(item.key + "text") { mutableStateOf(item.placeholder) }
+    // A select option that takes free-form text (e.g. /code-review's branchVsBase base ref): tapping it
+    // opens a text field with the option's hint instead of answering right away; -1 = the option list.
+    var selectedOption by rememberSaveable(item.key + "opt") { mutableStateOf(-1) }
+    var freeFormText by rememberSaveable(item.key + "ff") { mutableStateOf("") }
     Column(
         Modifier
             .fillMaxWidth()
@@ -3029,24 +3399,53 @@ private fun ApprovalPanel(
         }
         val buttonColors = ButtonDefaults.outlinedButtonColors(disabledContentColor = Gray.copy(alpha = 0.5f))
         when (item.method) {
-            "select" -> item.options.forEachIndexed { i, option ->
-                val negative = option.equals("No", true) || option.startsWith("No,") || option.equals("Deny", true) || option.equals("Block", true)
-                OutlinedButton(
-                    onClick = { onReply(option, option, null, false) },
-                    enabled = armed,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
-                    colors = buttonColors,
-                    border = BorderStroke(1.dp, if (negative || !armed) SurfaceHigh else accent.copy(alpha = 0.6f)),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text("${i + 1}. $option", color = if (!armed) Gray.copy(alpha = 0.5f) else if (negative) Gray else OffWhite, modifier = Modifier.fillMaxWidth(), fontSize = 13.sp)
+            "select" -> {
+                val sel = selectedOption
+                val chosen = item.options.getOrNull(sel)
+                if (chosen != null) {
+                    val hint = item.optionFreeForm.getOrNull(sel).orEmpty()
+                    OutlinedTextField(
+                        value = freeFormText, onValueChange = { freeFormText = it }, modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text(hint.ifBlank { "Type a value (leave empty for the default)" }, color = Gray, fontSize = 12.sp) },
+                        maxLines = 3,
+                        colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = accent, unfocusedBorderColor = SurfaceHigh),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val ff = freeFormText.trim()
+                                onReply(if (ff.isEmpty()) chosen else "$chosen: $ff", chosen, null, false, freeFormText)
+                            },
+                            enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                        ) { Text("Send") }
+                        OutlinedButton(
+                            onClick = { selectedOption = -1; freeFormText = "" },
+                            enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f),
+                        ) { Text("Back") }
+                    }
+                } else item.options.forEachIndexed { i, option ->
+                    val negative = option.equals("No", true) || option.startsWith("No,") || option.equals("Deny", true) || option.equals("Block", true)
+                    val takesFF = item.optionFreeForm.getOrNull(i).orEmpty().isNotBlank()
+                    OutlinedButton(
+                        onClick = {
+                            if (takesFF) { selectedOption = i; freeFormText = "" }
+                            else onReply(option, option, null, false, null)
+                        },
+                        enabled = armed,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                        colors = buttonColors,
+                        border = BorderStroke(1.dp, if (negative || !armed) SurfaceHigh else accent.copy(alpha = 0.6f)),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text((if (takesFF) "${i + 1}. $option  ›" else "${i + 1}. $option"), color = if (!armed) Gray.copy(alpha = 0.5f) else if (negative) Gray else OffWhite, modifier = Modifier.fillMaxWidth(), fontSize = 13.sp)
+                    }
                 }
             }
             "confirm" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { onReply("Yes", null, true, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
+                OutlinedButton(onClick = { onReply("Yes", null, true, false, null) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
                     Text("Yes")
                 }
-                OutlinedButton(onClick = { onReply("No", null, false, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("No") }
+                OutlinedButton(onClick = { onReply("No", null, false, false, null) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("No") }
             }
             else -> {
                 OutlinedTextField(
@@ -3055,10 +3454,10 @@ private fun ApprovalPanel(
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = accent, unfocusedBorderColor = SurfaceHigh),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onReply(text, text, null, false) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
+                    OutlinedButton(onClick = { onReply(text, text, null, false, null) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f), border = BorderStroke(1.dp, accent.copy(alpha = 0.6f))) {
                         Text("Send")
                     }
-                    OutlinedButton(onClick = { onReply("Cancelled", null, null, true) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("Cancel") }
+                    OutlinedButton(onClick = { onReply("Cancelled", null, null, true, null) }, enabled = armed, colors = buttonColors, modifier = Modifier.weight(1f)) { Text("Cancel") }
                 }
             }
         }
@@ -3124,15 +3523,15 @@ fun Spinner(color: androidx.compose.ui.graphics.Color, size: Dp = 14.dp) {
     }
 }
 
-private fun formatElapsed(secs: Long) = if (secs < 60) "${secs}s" else "${secs / 60}m ${(secs % 60).toString().padStart(2, '0')}s"
+internal fun formatElapsed(secs: Long) = if (secs < 60) "${secs}s" else "${secs / 60}m ${(secs % 60).toString().padStart(2, '0')}s"
 
-private fun formatTokens(chars: Long): String {
+internal fun formatTokens(chars: Long): String {
     val t = chars / 4
     return if (t >= 1000) "~%.1fk tokens".format(t / 1000.0) else "~$t tokens"
 }
 
 @Composable
-private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, apiHarness: Boolean = false, modifier: Modifier = Modifier) {
+private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity?, fallback: String?, turnStartLocal: Long, clockOffset: Long, modifier: Modifier = Modifier) {
     if (waiting) {
         Text(
             if (waitingOnCard) "● Waiting for your approval below" else "● Waiting for your input",
@@ -3169,9 +3568,7 @@ private fun WorkingLine(waiting: Boolean, waitingOnCard: Boolean, live: Activity
         }
         if (live?.phase == "waiting" && secs >= 20) {
             Text(
-                // A cloud API harness (vibe) has no LM Studio window to check; it is usually Claude deciding how to answer.
-                if (apiHarness) "Nothing from Claude yet. It may be thinking before it answers; its reasoning shows here only when the API streams it."
-                else "Nothing from the model yet. LM Studio may be loading the model or reading a long prompt; check its window for progress.",
+                "Nothing from the model yet. LM Studio may be loading the model or reading a long prompt; check its window for progress.",
                 color = Gray, fontSize = 11.sp, modifier = Modifier.padding(start = 18.dp, top = 2.dp),
             )
         }

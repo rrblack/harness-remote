@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// phase2-e2e.mjs — end-to-end test of the 5 Bionic limitations + the vibe harness, against a RUNNING Bionic.
+// phase2-e2e.mjs — end-to-end test of the 5 Bionic limitations, against a RUNNING Bionic.
 //
 //   node bridge/phase2-e2e.mjs
 //
@@ -10,12 +10,8 @@
 //   3. create a side chat from the completed turn (bionic-side-chat)
 //   4. move the chat to another project (bionic-move)
 //   5. start a new chat with an effort level (bionic-set-effort, the model/effort fallback)
-//   6. a vibe (Claude API) session answers a prompt
-//   6b. a vibe session switches model + effort in place (set-model / set-effort; no prompt, no credits)
-//   6c. the vibe live view: one haiku/low turn with a forced run_shell call streams a tool card, its result,
-//       the "Running run_shell" status line and the reply, live (thinking is logged, not required)
-//   7. the /file endpoint streams a file from the throwaway project's workspace (token + download scope
-//      checked: Bionic projects and open-session folders only, never the bridge config; non-ASCII names)
+//   6. the /file endpoint streams a file from the throwaway project's workspace (token + download scope
+//      checked: Bionic projects only, never the bridge config; non-ASCII names)
 // Cleanup deletes the test bridge sessions and Bionic chats. Prints "E2E PASS" or "E2E FAIL: <step> — <detail>".
 // Exit code 0 / 1.
 
@@ -31,12 +27,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE = path.join(HERE, 'harness-bridge.mjs');
 const DRIVER = path.join(HERE, 'bionic-driver.mjs');
 const PROMPT = 'Reply with exactly this line and nothing else: BRIDGE TEST OK. Do not use any tools.';
-const VIBE_PROMPT = 'Reply with exactly this line and nothing else: VIBE OK. Do not use any tools.';
-const VIBE_TOOL_PROMPT = 'Use the run_shell tool to run exactly this command: echo TOOL CALL WORKED. Then reply with exactly this one line and nothing else: VIBE TOOLS OK.';
 const SRC_NAME = 'Harness Remote E2E';
-const SRC_DIR = 'C:\\Users\\Kyle\\Documents\\Claude Projects\\HR-E2E-workdir';
+const SRC_DIR = 'C:\\Users\\Kyle\\Documents\\AI Projects\\HR-E2E-workdir';
 const DST_NAME = 'Harness Remote E2E Move';
-const DST_DIR = 'C:\\Users\\Kyle\\Documents\\Claude Projects\\HR-E2E-move';
+const DST_DIR = 'C:\\Users\\Kyle\\Documents\\AI Projects\\HR-E2E-move';
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const TMP = path.join(os.tmpdir(), 'harness-remote-phase2-e2e');
 const BIONIC_PROJECTS = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
@@ -212,10 +206,8 @@ async function main() {
 
   const hello = await connectWs(token);
   const hb = hello.harnesses.find((x) => x.id === 'bionic');
-  const hv = hello.harnesses.find((x) => x.id === 'vibe');
   check(hb && hb.available, `the bridge does not list a usable bionic harness${hb ? ` (${hb.reason})` : ''}`);
-  check(hv && hv.available, `the bridge does not list a usable vibe harness${hv ? ` (${hv.reason})` : ''}`);
-  log('  bridge lists bionic + vibe (both available)');
+  log('  bridge lists bionic (available)');
 
   step = 'ensure projects';
   const src = await ensureProject(hello, SRC_NAME, SRC_DIR);
@@ -292,86 +284,7 @@ async function main() {
   if (seBsid) bionicChats.push([dst.id, seBsid]);
   log(`  new chat started with high effort (bridge ${se.session.id}${seBsid ? `, bionic ${seBsid}` : ''})`);
 
-  step = 'step 6 (vibe)';
-  const vcwd = path.join(TMP, 'vibe-workdir');
-  fs.mkdirSync(vcwd, { recursive: true });
-  const vcreated = await request('create', { harness: 'vibe', cwd: vcwd, permissions: 'ask', review: false, title: 'Phase2 vibe' });
-  check(vcreated.t === 'created' && vcreated.session, `vibe create: unexpected reply ${JSON.stringify(vcreated).slice(0, 200)}`);
-  const vsid = vcreated.session.id;
-  bridgeSid.push(vsid);
-  await request('subscribe', { id: vsid, after: 0 });
-  const vSeq = lastSeq(vsid);
-  await request('send', { id: vsid, text: VIBE_PROMPT });
-  const vst = await waitForSettle(vsid, 240000, vSeq);
-  check(/VIBE OK/.test(textOf(vsid)), `vibe reply did not contain "VIBE OK" (settled as "${vst}"): ${JSON.stringify(textOf(vsid).slice(0, 200))} (${errorsOf(vsid).join(' | ')})`);
-  log(`  vibe answered: ${JSON.stringify(textOf(vsid).trim().slice(0, 80))}`);
-
-  step = 'step 6b (vibe model/effort switch)';
-  check(Array.isArray(hv.apiModels) && hv.apiModels.includes('haiku') && hv.defaultModel === 'opus', `hello does not carry vibe's apiModels/defaultModel: ${JSON.stringify({ apiModels: hv.apiModels, defaultModel: hv.defaultModel })}`);
-  const swcwd = path.join(TMP, 'vibe-switch-workdir');
-  fs.mkdirSync(swcwd, { recursive: true });
-  const swc = await request('create', { harness: 'vibe', cwd: swcwd, permissions: 'ask', review: false, title: 'Phase2 vibe switch' });
-  check(swc.t === 'created' && swc.session, `vibe create: unexpected reply ${JSON.stringify(swc).slice(0, 200)}`);
-  const swid = swc.session.id;
-  bridgeSid.push(swid);
-  const sm = await request('set-model', { id: swid, model: 'haiku', provider: '' });
-  check(sm.t === 'ok', `set-model haiku: unexpected reply ${JSON.stringify(sm).slice(0, 200)}`);
-  await wait((o) => o.t === 'event' && o.id === swid && o.ev.kind === 'status' && /haiku/.test(o.ev.text || ''), 10000, 'a status event naming haiku');
-  const bad = await request('set-model', { id: swid, model: 'qwen3:8b', provider: '' }).then(() => null, (e) => e);
-  check(bad && /Pick one of/.test(bad.message), `set-model with a non-API model should be refused (${bad ? bad.message : 'it was accepted'})`);
-  const sef = await request('set-effort', { id: swid, level: 'low' });
-  check(sef.t === 'ok', `set-effort low: unexpected reply ${JSON.stringify(sef).slice(0, 200)}`);
-  const swsum = (await request('list')).sessions.find((x) => x.id === swid);
-  check(swsum && swsum.model === 'haiku' && swsum.thinking === 'low', `session summary did not keep the choice: ${JSON.stringify(swsum && { model: swsum.model, thinking: swsum.thinking })}`);
-  await request('delete', { id: swid }, 15000);
-  bridgeSid.splice(bridgeSid.indexOf(swid), 1);
-  log('  vibe switched to haiku + low effort in place (no restart, no prompt sent)');
-
-  step = 'step 6c (vibe live tool view)';
-  // What the phone and the PC page render while Claude works: the tool card with its command, the result,
-  // the status line and the reply. One cheap haiku/low turn; auto permissions, so no approval card.
-  const tcwd = path.join(TMP, 'vibe-tool-workdir');
-  fs.mkdirSync(tcwd, { recursive: true });
-  const tc = await request('create', { harness: 'vibe', cwd: tcwd, permissions: 'auto', review: false, title: 'Phase2 vibe tools' });
-  check(tc.t === 'created' && tc.session, `vibe create: unexpected reply ${JSON.stringify(tc).slice(0, 200)}`);
-  const tid = tc.session.id;
-  bridgeSid.push(tid);
-  await request('subscribe', { id: tid, after: 0 });
-  check((await request('set-model', { id: tid, model: 'haiku', provider: '' })).t === 'ok', 'set-model haiku was refused');
-  check((await request('set-effort', { id: tid, level: 'low' })).t === 'ok', 'set-effort low was refused');
-  const tSeq = lastSeq(tid);
-  await request('send', { id: tid, text: VIBE_TOOL_PROMPT });
-  const turn = () => msgs.filter((o) => o.t === 'event' && o.id === tid && (o.ev.seq || 0) > tSeq);
-  const replyOf = (list) => list.filter((o) => o.ev.kind === 'text').map((o) => o.ev.text).join('');
-  let outcome = 'timeout';
-  for (const t0 = Date.now(); Date.now() - t0 < 240000; await sleep(200)) {
-    const list = turn();
-    if (list.some((o) => o.ev.kind === 'err' || o.ev.kind === 'exit')) { outcome = 'error'; break; }
-    if (/VIBE TOOLS OK/.test(replyOf(list))) { outcome = 'done'; break; }
-  }
-  const tev = turn();
-  const trace = () => JSON.stringify(tev.map((o) => ({ k: o.ev.kind, tool: o.ev.tool, t: String(o.ev.text || '').slice(0, 60), isError: o.ev.isError })).slice(-20));
-  check(outcome === 'done', `the vibe tool turn did not finish (${outcome}): ${errorsOf(tid).join(' | ')} | ${trace()}`);
-  const toolEv = tev.find((o) => o.ev.kind === 'tool' && o.ev.tool === 'run_shell' && String(o.ev.text || '').trim());
-  check(toolEv, `no 'tool' event for run_shell carrying its command: ${trace()}`);
-  const resEv = tev.find((o) => o.ev.kind === 'toolres' && o.ev.isError === false && /TOOL CALL WORKED/.test(o.ev.text || ''));
-  check(resEv, `no successful 'toolres' with "TOOL CALL WORKED": ${trace()}`);
-  check(/VIBE TOOLS OK/.test(replyOf(tev)), `final text has no "VIBE TOOLS OK": ${JSON.stringify(replyOf(tev).slice(0, 200))}`);
-  // Live, not one burst at the end: the tool card reaches the client well before the reply written after it.
-  const replyEv = tev.find((o) => o.ev.kind === 'text' && o.ev.seq > resEv.ev.seq);
-  check(replyEv && toolEv.ev.seq < resEv.ev.seq, `tool card, result and reply are out of order: ${trace()}`);
-  const gap = replyEv._rx - toolEv._rx;
-  check(gap >= 150, `the tool card and the reply reached the client ${gap} ms apart: events are not streaming live`);
-  const act = msgs.find((o) => o.t === 'activity' && o.id === tid && o.activity && o.activity.phase === 'running' && /run_shell/.test(o.activity.label || ''));
-  check(act, 'no "Running run_shell" activity was broadcast (the status line under the chat)');
-  log(`  vibe live view: tool card run_shell("${toolEv.ev.text}"), result "TOOL CALL WORKED", reply "VIBE TOOLS OK"; card arrived ${gap} ms before the reply; status "${act.activity.label}"`);
-  // Soft check: adaptive thinking means the model decides whether to think, so no think event is not a failure.
-  const thinks = tev.filter((o) => o.ev.kind === 'think');
-  log(`  thinking (soft): ${thinks.length ? `${thinks.length} think event(s), ${thinks.reduce((n, o) => n + String(o.ev.text || '').length, 0)} chars` : 'none this turn (adaptive thinking: the model chose not to think)'}`);
-  await request('delete', { id: tid }, 15000);
-  bridgeSid.splice(bridgeSid.indexOf(tid), 1);
-
-  step = 'step 7 (/file endpoint)';
+  step = 'step 6 (/file endpoint)';
   // /file serves Bionic project files and open-session folders only, so the test file lives in the
   // throwaway project's workspace (the folder Bionic's agent works in).
   const fdir = path.join(BIONIC_PROJECTS, src.id, 'workspace');
@@ -403,12 +316,7 @@ async function main() {
   check((await uRes.text()) === 'unicode name', 'non-ASCII file body mismatch');
   const health = await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.status, () => 0);
   check(health === 200, 'the bridge is not answering after the non-ASCII download');
-  // A file in the folder of an open session (the vibe session above) is allowed.
-  const vfile = path.join(vcwd, 'session-file.txt');
-  fs.writeFileSync(vfile, 'session folder file');
-  const vRes = await fileGet(vfile);
-  check(vRes.status === 200 && (await vRes.text()) === 'session folder file', `a file in an open session's folder should download (got ${vRes.status})`);
-  // Outside the scope: a plain temp folder no session uses, and the bridge's own config.
+  // Outside the scope: a plain temp folder, and the bridge's own config.
   const loose = path.join(TMP, 'download-me.txt');
   fs.writeFileSync(loose, 'not for the phone');
   const looseRes = await fileGet(loose);

@@ -35,11 +35,11 @@ const val MAX_PHOTOS = 4
  * Per-photo cap in raw bytes (2.625 MiB). A full message of [MAX_PHOTOS] photos must fit in one WebSocket send:
  * BridgeClient.MAX_SEND_BYTES (15 MiB, under OkHttp's 16 MiB send-queue limit; the bridge itself takes up to
  * 24 MiB per message and has no per-photo cap), leaving 1 MiB for thumbs, text and JSON. Base64 grows data by a
- * third, hence * 3 / 4. It also keeps every photo under the Claude API's 5 MB per-image limit.
+ * third, hence * 3 / 4. It also keeps every photo under the vision APIs' 5 MB per-image limit.
  */
 val PHOTO_MAX_BYTES: Int = ((BridgeClient.MAX_SEND_BYTES - 1024 * 1024) / MAX_PHOTOS * 3 / 4).toInt()
 
-/** Longest side sent: the Claude API rejects images over 8000 px. */
+/** Longest side sent: some vision APIs reject images over 8000 px. */
 private const val MAX_EDGE_PX = 8000
 
 /**

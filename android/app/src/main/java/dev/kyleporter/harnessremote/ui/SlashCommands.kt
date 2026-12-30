@@ -55,6 +55,7 @@ data class SlashCommand(
     val isBuiltin: Boolean = false, // a Bionic built-in (module slash command, e.g. /compact); also highlights red
     val resolvedSlashCommandId: String = "", // Bionic module slash commands submit by this id, not as text
     val insert: String = "", // verbatim text a pick drops into the composer instead of "/name"
+    val skillPath: String = "", // Bionic skill SKILL.md path (its resourceId), sent as a resource part on send
 ) {
     fun insertText(): String = insert.ifBlank { "/$name" + if (takesArgs) " " else "" }
 }
@@ -79,32 +80,6 @@ private fun appCommands(harnessId: String?): List<SlashCommand> {
         SlashCommand("clear", description = "Clear the composer draft", action = SlashAction.CLEAR),
     )
 }
-
-private val CLAUDE_COMMANDS = listOf(
-    SlashCommand("compact", description = "Compact the conversation context"),
-    SlashCommand("init", description = "Create a MUSE.md from the codebase"),
-    SlashCommand("review", description = "Review the current changes", takesArgs = true),
-    SlashCommand("plan", description = "Plan before making changes", takesArgs = true),
-    SlashCommand("agents", description = "Manage sub-agents"),
-    SlashCommand("mcp", description = "Manage MCP servers"),
-    SlashCommand("skills", description = "Manage skills"),
-    SlashCommand("cost", description = "Show token usage and cost for this session"),
-    SlashCommand("doctor", description = "Diagnose the installation"),
-    SlashCommand("config", description = "Open settings"),
-    SlashCommand("resume", description = "Resume a previous session"),
-    SlashCommand("export", description = "Export the conversation"),
-    SlashCommand("diff", description = "Show uncommitted changes"),
-    SlashCommand("commit", description = "Commit the current changes"),
-    SlashCommand("test", description = "Run the tests", takesArgs = true),
-    SlashCommand("memory", description = "Edit long-term memory"),
-    SlashCommand("bug", description = "Report a bug"),
-    SlashCommand("insights", description = "Session insights"),
-    SlashCommand("login", description = "Sign in"),
-    SlashCommand("logout", description = "Sign out"),
-    SlashCommand("theme", description = "Change the theme"),
-    SlashCommand("vim", description = "Toggle vim mode"),
-    SlashCommand("terminal-setup", description = "Set up terminal bindings"),
-)
 
 private val PI_COMMANDS = listOf(
     SlashCommand("new", description = "Start a new session", action = SlashAction.NEW),
@@ -218,8 +193,7 @@ fun slashCommandsFor(harnessId: String?, skills: List<SkillInfo> = emptyList(), 
     val harness = when (harnessId) {
         "bionic" -> builtins.map {
             SlashCommand(it.keyword, description = it.description.ifBlank { it.label }, isBuiltin = true, resolvedSlashCommandId = it.resolvedSlashCommandId)
-        } + BIONIC_COMPOSER_ACTIONS + skills.map { SlashCommand(it.name, description = it.description, takesArgs = true, isSkill = true) }
-        "vibe", "claude-ollama" -> CLAUDE_COMMANDS
+        } + BIONIC_COMPOSER_ACTIONS + skills.map { SlashCommand(it.name, description = it.description, takesArgs = true, isSkill = true, skillPath = it.path) }
         "pi" -> PI_COMMANDS
         "aider" -> AIDER_COMMANDS
         "opencode" -> OPENCODE_COMMANDS
@@ -241,6 +215,9 @@ data class SlashToken(val query: String, val start: Int)
  */
 fun slashToken(input: String, cursor: Int): SlashToken? {
     if (cursor == 0 || cursor != input.length) return null
+    // A trailing space ends the token: "/ " (or a picked "/compact ") must close the
+    // menu instead of searching for " " (which matched nearly every command by description).
+    if (input[cursor - 1].isWhitespace()) return null
     var start = cursor - 1
     while (start > 0 && !input[start - 1].isWhitespace()) start--
     if (input[start] != '/') return null
@@ -248,8 +225,8 @@ fun slashToken(input: String, cursor: Int): SlashToken? {
 }
 
 /**
- * Colors every complete `/skill-name` token in the composer red and bold (like Claude's app
- * highlighting a picked skill), so a picked skill reads as "this will load on send" instead of
+ * Colors every complete `/skill-name` token in the composer red and bold (like the Bionic desktop
+ * composer highlighting a picked skill), so a picked skill reads as "this will load on send" instead of
  * plain text. Only exact skill names at a word boundary highlight; a partial "/skill" while
  * typing stays normal until the token is a real skill.
  */
@@ -274,9 +251,33 @@ fun skillVisualTransformation(skills: List<String>): VisualTransformation {
     }
 }
 
+/**
+ * The skills a composer message actually invokes: every whitespace-delimited `/name` token that
+ * exactly matches a skill in [skills] (the tokens [skillVisualTransformation] highlights red).
+ * Returns their SKILL.md paths in order, de-duplicated; blank paths are skipped. These paths ride
+ * the send to the bridge and the driver turns them into Bionic resource parts, so the skill loads.
+ */
+fun skillPathsIn(text: String, skills: List<SkillInfo>): List<String> {
+    if (text.isEmpty() || skills.isEmpty()) return emptyList()
+    val byName = skills.filter { it.path.isNotBlank() }.associateBy { it.name }
+    val out = LinkedHashSet<String>()
+    var i = 0
+    while (i < text.length) {
+        if (text[i] == '/') {
+            var j = i + 1
+            while (j < text.length && !text[j].isWhitespace()) j++
+            byName[text.substring(i + 1, j)]?.let { out.add(it.path) }
+            i = j
+        } else {
+            i++
+        }
+    }
+    return out.toList()
+}
+
 /** Prefix matches first, then substring matches on the name or description; order within each group is preserved. */
 fun filterSlashCommands(commands: List<SlashCommand>, query: String): List<SlashCommand> {
-    val q = query.trimStart('/').lowercase()
+    val q = query.trim().trimStart('/').lowercase()
     if (q.isEmpty()) return commands
     val prefix = commands.filter { it.name.startsWith(q, ignoreCase = true) }
     val rest = commands.filter { it !in prefix && (it.name.contains(q, ignoreCase = true) || it.description.contains(q, ignoreCase = true)) }

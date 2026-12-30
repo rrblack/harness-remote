@@ -83,7 +83,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     val scope = rememberCoroutineScope()
     val harnesses = hello?.harnesses.orEmpty()
     // Bionic first when it is available: it is the harness Kyle starts chats from, and the others
-    // (pi, claude-ollama) are fallbacks.
+    // (pi, aider, ...) are fallbacks.
     var harnessId by remember { mutableStateOf(harnesses.firstOrNull { it.id == "bionic" && it.available }?.id ?: harnesses.firstOrNull { it.available }?.id) }
     var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
     var model by remember { mutableStateOf("") }

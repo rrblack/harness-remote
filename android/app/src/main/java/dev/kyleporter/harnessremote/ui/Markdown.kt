@@ -125,7 +125,7 @@ private val imageRe = Regex("!\\[([^\\]]*)\\]\\(((?:[^()]|\\([^()]*\\))*?)(?:\\s
 // A quoted or placeholder picture (an ![alt](...) example in prose, or ![alt](bionic-attached://<id>.png)
 // copied out of source comments) is not a picture: left as text instead of a failed-image row that
 // reads "alt (could not be shown)".
-private fun looksLikeRealMediaUrl(url: String): Boolean =
+internal fun looksLikeRealMediaUrl(url: String): Boolean =
     url.isNotBlank() && url != "..." && !url.contains('<') && !url.contains('>') && !url.contains('…') &&
     !looksLikePlaceholderMediaId(url)
 
@@ -137,12 +137,12 @@ private fun looksLikeRealMediaUrl(url: String): Boolean =
 // that does not exist. Strip it when it trails a media extension (a real file named `photo (1920x1080).jpg`
 // keeps its name: the suffix there precedes the extension, not follows it).
 private val dimensionSuffixRe = Regex("^(.+\\.(?:png|jpe?g|gif|webp|mp4|mov|webm|mkv))\\s*\\(\\d+[\u00D7x]\\d+\\)$", RegexOption.IGNORE_CASE)
-private fun stripDimensionSuffix(url: String): String = dimensionSuffixRe.matchEntire(url)?.groupValues?.get(1) ?: url
+internal fun stripDimensionSuffix(url: String): String = dimensionSuffixRe.matchEntire(url)?.groupValues?.get(1) ?: url
 
 // A lifted view_images embed (driver emits `![viewed:name](path)`; history lifted before the
 // sentinel existed used the plain `![name](path)`): a local-file embed whose alt is exactly the
 // file's basename. Agent-written embeds keep arbitrary alt text and stay inline pictures.
-private fun isViewedLift(alt: String, url: String): Boolean {
+internal fun isViewedLift(alt: String, url: String): Boolean {
     if (!Regex("^[A-Za-z]:[\\\\/]").containsMatchIn(url) && !url.startsWith("file://", ignoreCase = true)) return false
     val base = url.substringBefore('?').substringBefore('#').substringAfterLast('/').substringAfterLast('\\')
     return alt.trim().equals(base, ignoreCase = true)
@@ -150,7 +150,7 @@ private fun isViewedLift(alt: String, url: String): Boolean {
 
 private val placeholderMediaIdRe = Regex("^(?:id|ids|xxx|foo|bar|baz|abc|def|example|examples|placeholder|token|uuid|guid|sha|hash|test|tmp|temp|sample|your[-_]?id)$", RegexOption.IGNORE_CASE)
 
-private fun looksLikePlaceholderMediaId(url: String): Boolean {
+internal fun looksLikePlaceholderMediaId(url: String): Boolean {
     if (!url.startsWith("bionic-attached://")) return false
     val stem = url.substringAfter("bionic-attached://").substringBefore('/').substringBefore('?').substringBefore('.')
     return stem.length < 6 || placeholderMediaIdRe.matches(stem)
@@ -160,7 +160,7 @@ private val bulletRe = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
 private val headingRe = Regex("^(#{1,6})\\s+(.*)$")
 
 /** Splits a GFM table row on unescaped pipes into trimmed cells; edge pipes are structural and \\| is a literal pipe. Null when the line has no unescaped pipe at all. */
-private fun tableCells(line: String): List<String>? {
+internal fun tableCells(line: String): List<String>? {
     val t = line.trim()
     if (!t.contains('|')) return null
     val parts = t.split(Regex("(?<!\\\\)\\|"))
@@ -173,7 +173,7 @@ private fun tableCells(line: String): List<String>? {
 }
 
 /** A GFM delimiter row: every cell is dashes with optional alignment colons (:---:, ---, :--). */
-private fun isDelimiterRow(cells: List<String>): Boolean = cells.isNotEmpty() && cells.all { it.matches(Regex("^:?-+:?$")) }
+internal fun isDelimiterRow(cells: List<String>): Boolean = cells.isNotEmpty() && cells.all { it.matches(Regex("^:?-+:?$")) }
 
 /** True when line i opens a GFM table: a non-empty pipe row immediately followed by a delimiter row. */
 private fun startsTable(lines: List<String>, i: Int): Boolean {
