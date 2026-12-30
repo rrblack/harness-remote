@@ -656,19 +656,62 @@ function lmsPath() {
 
 const visionModels = new Set();
 
+// Phonon (and any other TTS/embedding extension pack) is not a chat model: LM Studio lists
+// it as a 'loaded' llm, but chat/completions 400s on it. Never offer it as an LLM.
+const isExtensionPack = (m) => m.publisher === 'model-extension-pack';
+
 async function lmStudioModels() {
   const isChat = (m) => !m.type || m.type === 'llm' || m.type === 'vlm';
   try {
     const j = await fetchJson(`${config.lmstudio}/api/v0/models`);
     for (const m of j.data || []) if (m.type === 'vlm') visionModels.add(`${LMSTUDIO}/${m.id}`);
-    return (j.data || []).filter(isChat).map((m) => ({
+    return (j.data || []).filter(isChat).filter((m) => !isExtensionPack(m)).map((m) => ({
       name: m.id, size: 0, family: m.arch || '', vision: m.type === 'vlm',
       params: [m.quantization, m.type === 'vlm' ? 'vision' : '', m.state === 'loaded' ? 'loaded' : ''].filter(Boolean).join(' · '),
     }));
   } catch {
     const j = await fetchJson(`${config.lmstudio}/v1/models`);
-    return (j.data || []).filter((m) => !/embed/i.test(m.id)).map((m) => ({ name: m.id, size: 0, family: '', params: '' }));
+    // /v1/models carries no publisher: exclude by id as a belt-and-braces check.
+    return (j.data || []).filter((m) => !/embed|phonon/i.test(m.id)).map((m) => ({ name: m.id, size: 0, family: '', params: '' }));
   }
+}
+
+// Bionic skills on disk: every SKILL.md under ~/.lmstudio/skills and ~/.claude/skills
+// (the synced ones nest under synced/<uuid>/<name>/). The phone's composer autocomplete lists
+// these so a typed /skill-name is a real Bionic skill, not an invented command. Name and
+// description come from the SKILL.md frontmatter; the folder name wins when frontmatter is absent.
+function skillFrontmatter(text) {
+  const out = {};
+  const m = String(text).match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return out;
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = line.match(/^([A-Za-z_-]+):\s*(.*)$/);
+    if (kv && !(kv[1] in out)) out[kv[1]] = kv[2].trim().replace(/^['"]|['"]$/g, '');
+  }
+  return out;
+}
+function listSkills() {
+  const found = new Map();
+  const walk = (dir, depth) => {
+    if (depth > 5) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p, depth + 1);
+      else if (e.name === 'SKILL.md') {
+        try {
+          const fm = skillFrontmatter(fs.readFileSync(p, 'utf8'));
+          const name = fm.name || path.basename(path.dirname(p));
+          if (!found.has(name)) found.set(name, { name, description: (fm.description || '').slice(0, 140) });
+        } catch { /* unreadable skill: skip it */ }
+      }
+    }
+  };
+  walk(path.join(os.homedir(), '.lmstudio', 'skills'), 0);
+  walk(path.join(os.homedir(), '.claude', 'skills'), 0);
+  return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function listModels() {
@@ -1290,6 +1333,22 @@ function piRecordHandler(s, p) {
         }
         return;
       }
+      case 'side_chat': {
+        // A side chat branched off an entry in this chat. Adopt it as a bridge session (attach
+        // mode, like bionic-side-chat) and show a tappable card under the parent message.
+        const sideChatId = String(o.sideChatId || '');
+        if (!sideChatId) return;
+        let ns = [...sessions.values()].find((x) => { const b = resolveBionicSession(x); return b && b.sessionId === sideChatId; });
+        if (!ns) {
+          try { ns = createBionicSession(null, { project: s.bionicProject, session: sideChatId, title: String(o.title || 'Side chat') }, 'attach'); }
+          catch { return; }
+        }
+        // A restarted driver sweeps every forkPoint in the history; a card the transcript already
+        // has (matched by the side chat's bridge session) must not be pushed a second time.
+        if (s.events.some((ev) => ev.kind === 'sidechat' && ev.sideChat === ns.id)) return;
+        pushEvent(s, { kind: 'sidechat', text: String(o.title || 'Side chat'), sideChat: ns.id, ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts });
+        return;
+      }
       case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
       case 'user_entry': {
         // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
@@ -1391,8 +1450,16 @@ function piRecordHandler(s, p) {
         pushEvent(s, { kind: 'status', text: `Retrying (${o.attempt}/${o.maxAttempts}): ${o.errorMessage || ''}` });
         return;
       case 'compaction_start':
+        streamFlush();
         setActivity('compacting', 'Compacting the conversation');
-        pushEvent(s, { kind: 'status', text: 'Compacting the conversation to fit the context window…' });
+        pushEvent(s, { kind: 'status', text: 'Compacting the conversation…' });
+        return;
+      case 'compaction_end':
+        // Bionic's compaction finished (the redirect entry after the compaction sub-session):
+        // say so, manual /compact and automatic alike. The run itself settles on its own.
+        streamFlush();
+        setActivity(null);
+        pushEvent(s, { kind: 'status', text: 'Compacted — older context was summarized' });
         return;
       case 'extension_ui_request':
         if (['select', 'confirm', 'input', 'editor'].includes(o.method)) {
@@ -1658,7 +1725,7 @@ async function generateSummary(s) {
       // and a cold-load for a summary would be a second model in VRAM (his rule, 2026-12-27).
       base = config.lmstudio;
       const j = await fetchJson(`${config.lmstudio}/api/v0/models`, 5000);
-      const chat = (j.data || []).filter((m) => m.state === 'loaded' && (!m.type || m.type === 'llm' || m.type === 'vlm'));
+      const chat = (j.data || []).filter((m) => m.state === 'loaded' && (!m.type || m.type === 'llm' || m.type === 'vlm') && !isExtensionPack(m));
       model = (chat.find((m) => (m.loaded_context_length || 0) >= 8192) || chat[0] || {}).id;
     }
     if (!model) throw new Error('no summary model: no resident Basalt preset and no loaded LM Studio model');
@@ -2189,6 +2256,10 @@ function watcherStop() {
 
 
 // Runs the driver in a one-shot mode and returns its final {"type":"result"} record.
+// Bionic built-in slash commands per chat, cached 60s: the driver one-shot is fast, but
+// refetching on every chat open for a list that only changes when Bionic's modules do is waste.
+const bionicBuiltinsCache = new Map();
+
 function bionicOneShot(args, timeoutMs = 30000) {
   const h = bionicHarness();
   const driver = (h.args || []).find((a) => /bionic-driver\.mjs$/i.test(a)) || BIONIC_DRIVER;
@@ -2243,7 +2314,7 @@ function createBionicSession(c, msg, mode) {
     const open = bestBionicSession(bionicSessionsOnChat(project, msg.session)
       .filter((x) => x.bionicMode === 'attach' || (x.bionicMode === 'create-in' && x.bionicProject === project)), `${project}\n${msg.session}`);
     if (open) {
-      c.subs.add(open.id);
+      c?.subs.add(open.id);
       const title = String(msg.title || '').trim();
       if (title && !BIONIC_UNNAMED.has(title)) applyBionicName(project, msg.session, title, [open]); // the hub's name is fresh
       if (!procs.get(open.id)) startProcess(open, h, null);
@@ -2265,7 +2336,7 @@ function createBionicSession(c, msg, mode) {
   };
   sessions.set(id, s);
   pushEvent(s, { kind: 'status', text: mode === 'attach' ? 'Attached to a Bionic chat' : 'New Bionic chat' });
-  c.subs.add(id);
+  c?.subs.add(id);
   startProcess(s, h, null); // started now: the history (or the new chat) comes from the driver
   broadcastSessions();
   return s;
@@ -3077,6 +3148,59 @@ async function handle(c, raw) {
       case 'hello': return reply(hello());
       case 'list': return reply({ t: 'sessions', sessions: sortedSummaries() });
       case 'models': return reply({ t: 'models', ...(await listModels()) });
+      case 'skills': return reply({ t: 'skills', skills: listSkills() });
+      case 'bionic-builtins': {
+        // Bionic's real built-in slash commands for this chat: the slashCommands on its
+        // ngModuleDiagnostics (context-compaction-v1 -> /compact, code-review-v1 -> /code-review).
+        // The phone's composer offers these live instead of a hand-written list, so a Bionic
+        // update adding or removing one shows up here without an app change.
+        const project = String(msg.project || ''), session = String(msg.session || '');
+        if (!project || !session) return reply({ t: 'bionic-builtins', builtins: [] });
+        const key = project + '\n' + session;
+        const hit = bionicBuiltinsCache.get(key);
+        if (hit && Date.now() - hit.at < 60000) return reply({ t: 'bionic-builtins', builtins: hit.builtins });
+        let builtins = [];
+        try {
+          const r = await bionicOneShot(['--session-details', project, session], 15000);
+          const seen = new Set();
+          for (const m of (r.details && r.details.ngModuleDiagnostics) || []) {
+            for (const c of m.slashCommands || []) {
+              if (!c.keyword || seen.has(c.keyword)) continue;
+              seen.add(c.keyword);
+              builtins.push({ keyword: c.keyword, label: c.label || c.keyword, description: c.description || '', moduleIdentifier: m.identifier || '', resolvedSlashCommandId: c.resolvedSlashCommandId || '' });
+            }
+          }
+        } catch { /* Bionic down: the composer falls back to skills + app commands */ }
+        bionicBuiltinsCache.set(key, { at: Date.now(), builtins });
+        return reply({ t: 'bionic-builtins', builtins });
+      }
+      case 'bionic-slash-command': {
+        // A Bionic built-in (/compact, /code-review) goes to the driver as a module slash
+        // command, not as chat text: the driver submits runModuleSlashCommand so the owning
+        // module compacts/reviews for real instead of the model improvising a reply.
+        const s = need(msg.id);
+        if (s.harness !== 'bionic') throw new Error('This is not a Bionic chat');
+        const resolvedSlashCommandId = String(msg.resolvedSlashCommandId || '');
+        if (!resolvedSlashCommandId) throw new Error('Missing slash command');
+        const h = harnessList().find((x) => x.id === s.harness);
+        if (!h) throw new Error(`Harness ${s.harness} is no longer configured`);
+        const p = procs.get(s.id) || startProcess(s, h, null);
+        if (!p) throw new Error('Could not start the Bionic driver');
+        const keyword = String(msg.keyword || '').replace(/^\//, '');
+        pushEvent(s, { kind: 'user', text: keyword ? `/${keyword}` : '/command' });
+        rpcWrite(p, { type: 'slash-command', resolvedSlashCommandId });
+        if (s.state !== 'running' && s.state !== 'waiting') setState(s, 'running');
+        s.turns++;
+        return reply({ t: 'ok' });
+      }
+      case 'bionic-archive': {
+        // Archive in Bionic only: the chat and its history stay, just out of the active lists.
+        // The phone leaves the chat; reopening it later finds the same Bionic session again.
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--set-archived', t.project, t.sessionId, 'true']);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok' });
+      }
       case 'lms-start': {
         const output = await startLmStudio();
         return reply({ t: 'models', output, ...(await listModels()) });

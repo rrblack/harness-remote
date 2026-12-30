@@ -11,6 +11,14 @@
     <!-- Handing a downloaded APK to the package installer (the user still confirms every install). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Read-aloud enumerates installed TTS engines to prefer Phonon; without this the
+         Android 11+ visibility filter hides other apps' TTS services. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.tts.TextToSpeechService" />
+        </intent>
+    </queries>
+
     <application
         android:name=".HarnessApp"
         android:allowBackup="false"

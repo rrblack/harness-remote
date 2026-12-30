@@ -1,6 +1,9 @@
 package dev.kyleporter.harnessremote.ui
 
 import android.content.Context
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
@@ -22,6 +25,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import dev.kyleporter.harnessremote.net.paidLabel
 import androidx.compose.runtime.MutableState
+import kotlinx.coroutines.flow.MutableStateFlow
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.focus.FocusRequester
@@ -79,6 +83,7 @@ import kotlin.math.sin
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -110,8 +115,11 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Menu
@@ -163,6 +171,8 @@ import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.BridgeEvent
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.SessionSummary
+import dev.kyleporter.harnessremote.net.BuiltinCommand
+import dev.kyleporter.harnessremote.net.SkillInfo
 import dev.kyleporter.harnessremote.net.Outgoing
 import dev.kyleporter.harnessremote.net.baseName
 import kotlinx.coroutines.delay
@@ -194,6 +204,8 @@ private sealed interface Item {
         /** When the bridge recorded this message (epoch ms); 0 = unknown, hide the stamp. */
         val ts: Long = 0,
     ) : Item
+    /** A side chat branched off this chat: tappable card, like the desktop's Side Chat entry. */
+    data class SideChat(override val key: String, val sideChatId: String, val title: String) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
     data class Note(override val key: String, val text: String, val bad: Boolean) : Item
@@ -324,6 +336,27 @@ private class ItemBuilder(val interactive: Boolean) {
                 asks[e.askId] = out.size
                 out += Item.Ask("a${e.seq}", e.askId, e.method, e.text, e.message, e.options, e.placeholder, null)
             }
+            "sidechat" -> {
+                flush()
+                val card = Item.SideChat("sc${e.seq}", e.sideChat, e.text)
+                // Events arrive in seq order, but a driver restart re-emits every forkPoint in the
+                // history (the sweep): such a card's ts is old, and appending it would park it at the
+                // bottom. Place it under the turn it branched from instead: after the last user or
+                // assistant item at or before the card's time, then past that turn's trailing
+                // tool/thinking rows. Only while no tool or ask is mid-resolution: inserting in the
+                // middle would invalidate the indices those maps point at.
+                if (e.ts > 0 && tools.isEmpty() && asks.isEmpty()) {
+                    var at = -1
+                    for (i in out.size - 1 downTo 0) {
+                        val its = when (val it = out[i]) { is Item.User -> it.ts; is Item.Assistant -> it.ts; else -> 0L }
+                        if (its > 0 && its <= e.ts) { at = i + 1; break }
+                    }
+                    if (at > 0) {
+                        while (at < out.size && (out[at] is Item.Tool || out[at] is Item.Thinking || out[at] is Item.SideChat)) at++
+                        out.add(at, card)
+                    } else out += card
+                } else out += card
+            }
             "review" -> {
                 flush()
                 val r = Item.Review("r${e.seq}", e.verdict, e.text)
@@ -371,8 +404,12 @@ private class ItemsCache {
     fun build(events: List<BridgeEvent>, interactive: Boolean): List<Item> {
         val p = prev
         val b = builder
+        // Full prefix equality, not just the last prefix element: a subscribe merge can change
+        // an earlier element in place (server copy wins for a duplicate seq), and the single
+        // check would then fold only the tail into a stale prefix. n is capped at 4000, so the
+        // compare is cheaper than the rebuild it guards.
         if (p != null && b != null && b.interactive == interactive && events.size >= size &&
-            (size == 0 || p[size - 1] == events[size - 1])) {
+            (size == 0 || events.subList(0, size) == p)) {
             b.runFrom(events, size)
         } else {
             val nb = ItemBuilder(interactive)
@@ -598,6 +635,7 @@ private object TranscriptCache {
                     o.put("title", it.title); o.put("msg", it.message); o.put("opts", JSONArray(it.options))
                     o.put("ph", it.placeholder); o.put("ans", it.answer ?: JSONObject.NULL)
                 }
+                is Item.SideChat -> { o.put("c", "s"); o.put("key", it.key); o.put("id", it.sideChatId); o.put("text", it.title) }
                 is Item.Review -> { o.put("c", "r"); o.put("key", it.key); o.put("verdict", it.verdict); o.put("text", it.text) }
                 is Item.Note -> { o.put("c", "n"); o.put("key", it.key); o.put("text", it.text); o.put("bad", it.bad) }
                 is Item.Output -> { o.put("c", "o"); o.put("key", it.key); o.put("text", it.text); o.put("err", it.err) }
@@ -634,6 +672,7 @@ private object TranscriptCache {
                     message = o.optString("msg"), options = stringList(o, "opts"), placeholder = o.optString("ph"),
                     answer = if (o.isNull("ans")) null else o.optString("ans"),
                 )
+                "s" -> Item.SideChat(key, o.optString("id"), text)
                 "r" -> Item.Review(key, o.optString("verdict"), text)
                 "n" -> Item.Note(key, text, o.optBoolean("bad"))
                 "o" -> Item.Output(key, text, o.optBoolean("err"))
@@ -700,6 +739,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // Save the parsed list when leaving the chat so the next cold open can seed from disk.
     DisposableEffect(id) {
         onDispose {
+            ReadAloud.stop()
             val snapshot = shownNow
             if (snapshot.isNotEmpty()) hub.appScope.launch(Dispatchers.IO) { saveTranscript(diskFile, snapshot) }
         }
@@ -869,6 +909,17 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     LaunchedEffect(id, harness?.id) {
         if (harness?.id == "bionic") runCatching { client.bionicChatStatus(id) }
     }
+    // Bionic skills on the computer, for the composer's / autocomplete and red highlight. Skills
+    // change only when files change, so one fetch per chat open is enough.
+    var skills by remember(id) { mutableStateOf<List<SkillInfo>>(emptyList()) }
+    var builtins by remember(id) { mutableStateOf<List<BuiltinCommand>>(emptyList()) }
+    LaunchedEffect(id, harness?.id) {
+        if (harness?.id == "bionic") {
+            runCatching { skills = client.skills() }
+            val s = sessions.find { it.id == id } ?: sessions.find { id in it.aliases }
+            runCatching { builtins = client.bionicBuiltins(s?.bionicProject.orEmpty(), s?.bionicSession.orEmpty()) }
+        }
+    }
     // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
     LaunchedEffect(error) {
         val e = error ?: return@LaunchedEffect
@@ -1011,14 +1062,34 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         }
     }
 
-    // Tapping a slash command: app commands run at once through the bridge calls that already exist;
-    // harness commands go into the composer for the harness/model to interpret, like typing them on the PC.
-    val onSlashPick: (SlashCommand) -> Unit = { cmd ->
-        if (cmd.action == null) {
-            setInput("/${cmd.name}" + if (cmd.takesArgs) " " else "", cursorToEnd = true)
+    // Tapping a slash command. App commands run at once through the bridge calls that already
+    // exist. Harness commands with no argument go out immediately, so they show in the chat as
+    // a sent message and the run starts; ones that take an argument expand into the composer
+    // (in place of the /token, mid-message included) and wait for the argument. Either way only
+    // the /token is touched: text already typed before it stays.
+    val onSlashPick: (SlashCommand, Int) -> Unit = { cmd, tokenStart ->
+        val prefix = input.substring(0, tokenStart)
+        // Bionic built-ins submit as module slash commands, not chat text (a plain "/compact"
+        // message makes the model improvise instead of compacting).
+        if (cmd.resolvedSlashCommandId.isNotBlank()) {
+            setInput("")
+            act { client.bionicSlashCommand(id, cmd.resolvedSlashCommandId, cmd.name) }
+        } else if (cmd.insert.isNotBlank()) {
+            setInput(prefix + cmd.insert, cursorToEnd = true)
             composerFocus.requestFocus()
+        } else if (cmd.action == null) {
+            if (cmd.takesArgs) {
+                setInput(prefix + cmd.insertText(), cursorToEnd = true)
+                composerFocus.requestFocus()
+            } else {
+                val text = prefix + cmd.insertText()
+                setInput("")
+                // Like the Send button: while busy (and not interactive) interrupt the current run
+                // so the message goes now instead of queueing.
+                act { if (session?.busy == true && !interactive) client.send(id, text, interrupt = true) else client.send(id, text) }
+            }
         } else {
-        setInput("")
+        setInput(prefix)
         when (cmd.action) {
             SlashAction.STOP -> if (session?.busy == true) act { client.stop(id) } else scope.launch { snackbar.showSnackbar("Nothing is running") }
             SlashAction.NEW -> hub.route.value = Route.NewSession
@@ -1030,7 +1101,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 if (project.isBlank() || chat.isBlank()) error = "This chat is not attached to Bionic yet"
                 else act { hub.route.value = Route.Session(client.bionicForkChat(project, chat, "", "").id) }
             }
-            SlashAction.SIDE -> act { hub.route.value = Route.Session(client.bionicSideChat(id).id) }
+            SlashAction.SIDE -> act { hub.openChildSession(id, client.bionicSideChat(id).id) }
             SlashAction.RENAME -> renaming = true
             SlashAction.DELETE -> confirmDelete = true
             SlashAction.HELP -> showSlashHelp = true
@@ -1040,6 +1111,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 )
             }
             SlashAction.CLEAR -> { /* draft already cleared above */ }
+            SlashAction.ARCHIVE -> act { client.bionicArchive(id); hub.route.value = Route.Sessions }
         }
         }
     }
@@ -1123,6 +1195,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         else -> null
     }
     val busy = effectiveSession?.busy == true
+
     // One text line of slack, applied to the status line's own bottom padding while a reply is
     // streaming (1.6.99): it absorbs the pin's one-pass lag so nothing clips, and because it
     // lives inside the last item the list's bottom margin stays exactly what it always was.
@@ -1142,7 +1215,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = { hub.route.value = Route.Sessions }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                    IconButton(onClick = { hub.goBackFromSession() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
                 },
                 title = {
                     Column(Modifier.padding(bottom = 8.dp)) { // room below the Idle/Running chip before the messages start
@@ -1287,6 +1360,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             act { client.bionicQueueRemove(id, u.seq) }
                         },
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
+                        onOpenSideChat = { hub.openChildSession(id, it) },
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
@@ -1315,6 +1389,16 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     containerColor = SurfaceHigh,
                     contentColor = OffWhite,
                 ) { Icon(Icons.Filled.KeyboardArrowDown, "Jump to latest") }
+            }
+            // Slash-command autocomplete floats over the bottom of the message list instead of
+            // sitting in the layout flow: in flow it took the weighted Box's height and collapsed
+            // the chat (and squeezed the composer to a strip once the keyboard was up).
+            val token = slashToken(input, composerSel.selection.end)
+            if (token != null) {
+                val matches = filterSlashCommands(slashCommandsFor(harness?.id, skills, builtins), token.query)
+                if (matches.isNotEmpty()) {
+                    SlashCommandMenu(matches, { cmd -> onSlashPick(cmd, token.start) }, Modifier.align(Alignment.BottomCenter).padding(start = 8.dp, end = 8.dp, bottom = 8.dp))
+                }
             }
             }
             if (!structured && (session?.state == "waiting" || (interactive && session?.busy == true))) {
@@ -1387,15 +1471,6 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
             }
 
-            // Slash-command autocomplete: a bare /token at the cursor end pulls up the harness's
-            // commands and narrows them as more is typed (SlashCommands.kt).
-            val slashQ = slashQuery(input, composerSel.selection.end)
-            if (slashQ != null) {
-                val matches = filterSlashCommands(slashCommandsFor(harness?.id), slashQ).take(8)
-                if (matches.isNotEmpty()) {
-                    SlashCommandMenu(matches, onSlashPick, Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp))
-                }
-            }
             Row(
                 Modifier.fillMaxWidth().background(Surface).navigationBarsPadding().padding(8.dp),
                 verticalAlignment = Alignment.Bottom,
@@ -1417,6 +1492,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 OutlinedTextField(
                     value = composerSel,
                     onValueChange = { composerSel = it; input = it.text },
+                    // A complete /skill-name in the draft highlights red+bold: it is a real
+                    // Bionic skill that will load on send, not plain text.
+                    visualTransformation = if (harness?.id == "bionic" && (skills.isNotEmpty() || builtins.isNotEmpty())) {
+                        skillVisualTransformation(skills.map { it.name } + builtins.map { it.keyword })
+                    } else {
+                        androidx.compose.ui.text.input.VisualTransformation.None
+                    },
                     modifier = Modifier.weight(1f).focusRequester(composerFocus),
                     placeholder = {
                         Text(
@@ -1478,7 +1560,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     }
 
     if (showSlashHelp) {
-        SlashHelpDialog(slashCommandsFor(harness?.id)) { showSlashHelp = false }
+        SlashHelpDialog(slashCommandsFor(harness?.id, skills, builtins)) { showSlashHelp = false }
     }
 
     if (showSettings && session != null && harness != null) {
@@ -1717,8 +1799,199 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
     }
 }
 
+/** Read-aloud for assistant messages via the system TTS engine. One shared engine; pressing
+ *  play on another message stops the current one. Text is stripped of markdown and split into
+ *  utterances under the ~4k char device limit. */
+object ReadAloud {
+    private var tts: TextToSpeech? = null
+    private var ready = false
+    private var pending: Pair<String, String>? = null // (key, cleaned text) waiting for init
+    private var total = 0
+    private var enginePackage: String? = null
+    private var appContext: Context? = null // kept so applyVoice can read the saved voice from onInit
+    val speaking = MutableStateFlow<String?>(null)
+    val engineLabel = MutableStateFlow("") // engine package, or "system default" — shown in the voice picker
+    val voicesReady = MutableStateFlow(false)
+
+    fun toggle(context: Context, key: String, rawText: String) {
+        if (speaking.value == key) { stop(); return }
+        val text = cleanForSpeech(rawText)
+        if (text.isBlank()) return
+        if (tts == null) {
+            pending = key to text
+            initEngine(context)
+            return
+        }
+        if (!ready) { pending = key to text; return }
+        speak(key, text)
+    }
+
+    /** Create the engine (Phonon if installed, else the system default) without speaking. */
+    fun ensureInit(context: Context) {
+        if (tts == null) initEngine(context)
+    }
+
+    private fun initEngine(context: Context) {
+        val app = context.applicationContext
+        appContext = app
+        // Prefer Phonon (either build: package or label contains "phonon"); fall back to
+        // whatever engine the system picked. The old default-engine run spoke Japanese:
+        // no language was ever set, so the device default voice won.
+        val engine = phononEngine(app)
+        enginePackage = engine
+        engineLabel.value = engine ?: "system default"
+        tts = if (engine != null) TextToSpeech(app, { status -> onInit(status) }, engine)
+              else TextToSpeech(app) { status -> onInit(status) }
+    }
+
+    private fun onInit(status: Int) {
+        if (status != TextToSpeech.SUCCESS) { tts = null; pending = null; return }
+        val engine = tts ?: return
+        applyVoice(engine)
+        ready = true
+        voicesReady.value = true
+        pending?.let { (k, t) -> speak(k, t) }
+        pending = null
+    }
+
+    /** The user's saved voice (long-press the speaker icon) wins. Otherwise keep the engine's
+     *  current voice when it is already English — that is the voice Phonon has configured.
+     *  setLanguage() would swap it for the engine's built-in en-US default
+     *  (setLanguage -> getDefaultVoiceForLocale -> setVoice), which read as a generic voice.
+     *  Only force a language when the current voice is not English. */
+    private fun applyVoice(engine: TextToSpeech) {
+        val saved = appContext?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.getString(KEY_VOICE, null)
+        val chosen = saved?.let { name -> engine.voices.firstOrNull { it.name == name } }
+        if (chosen != null) {
+            engine.setVoice(chosen)
+        } else {
+            val current = runCatching { engine.voice }.getOrNull()
+            if (current == null || current.locale.language != "en") {
+                var r = engine.setLanguage(java.util.Locale.US)
+                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    r = engine.setLanguage(java.util.Locale.ENGLISH)
+                }
+                if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
+                    engine.voices.firstOrNull { it.locale.language == "en" }?.let { engine.setVoice(it) }
+                }
+            }
+        }
+        android.util.Log.i("HarnessRemote", "ReadAloud engine=${enginePackage ?: "system default"} voice=${runCatching { engine.voice?.name }.getOrNull()} locale=${runCatching { engine.voice?.locale }.getOrNull()} saved=$saved")
+    }
+
+    fun englishVoices(): List<Voice> =
+        runCatching { tts?.voices?.filter { it.locale.language == "en" }?.sortedBy { it.name } }.getOrNull().orEmpty()
+
+    /** Pick (or clear, with null) the persisted English voice; applies immediately.
+     *  Returns false when the engine refuses the voice (not downloaded / unsupported) so
+     *  the picker can say so instead of dismissing and sounding identical. Only a
+     *  successful pick is persisted — a failed pick must not poison future inits. */
+    fun selectVoice(context: Context, name: String?): Boolean {
+        val engine = tts ?: return false
+        if (name == null) {
+            val r = engine.setLanguage(java.util.Locale.US) // back to the engine's English default
+            val ok = r != TextToSpeech.ERROR && r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
+            android.util.Log.i("HarnessRemote", "ReadAloud pick default setLanguage=$r voice=${runCatching { engine.voice?.name }.getOrNull()}")
+            if (!ok) return false
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_VOICE).apply()
+            return true
+        }
+        val voice = engine.voices.firstOrNull { it.name == name } ?: run {
+            android.util.Log.w("HarnessRemote", "ReadAloud pick: voice not in engine.voices: $name")
+            return false
+        }
+        val r = engine.setVoice(voice)
+        val now = runCatching { engine.voice?.name }.getOrNull()
+        android.util.Log.i("HarnessRemote", "ReadAloud pick $name setVoice=$r now=$now locale=${runCatching { engine.voice?.locale }.getOrNull()}")
+        // Some engines report SUCCESS but keep the old voice; only a pick that actually
+        // changed the active voice counts (this is what made every pick sound identical).
+        if (r != TextToSpeech.SUCCESS || now != name) return false
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_VOICE, name).apply()
+        return true
+    }
+
+    fun savedVoiceName(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_VOICE, null)
+
+    private const val PREFS = "harness_remote"
+    private const val KEY_VOICE = "readAloudVoice"
+
+    private fun phononEngine(context: Context): String? =
+        runCatching { context.packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0) }
+            .getOrDefault(emptyList())
+            .firstOrNull { info ->
+                // Per-entry: one bad label lookup must not discard every engine.
+                runCatching {
+                    info.serviceInfo.packageName.contains("phonon", ignoreCase = true) ||
+                        info.loadLabel(context.packageManager)?.toString().orEmpty().contains("phonon", ignoreCase = true)
+                }.getOrDefault(false)
+            }?.serviceInfo?.packageName
+
+    /** Hear a voice without saving it: speaks a sample with it, then restores the previous voice. */
+    fun audition(context: Context, name: String) {
+        val engine = tts ?: run { ensureInit(context); return }
+        val voice = engine.voices.firstOrNull { it.name == name } ?: return
+        val previous = runCatching { engine.voice?.name }.getOrNull()
+        if (engine.setVoice(voice) != TextToSpeech.SUCCESS) {
+            android.util.Log.w("HarnessRemote", "ReadAloud audition $name: setVoice failed")
+            return
+        }
+        speak("audition", "This is a sample of the voice you picked. Hello, and welcome.") {
+            if (previous != null) engine.voices.firstOrNull { it.name == previous }?.let { engine.setVoice(it) }
+            else engine.setLanguage(java.util.Locale.US)
+        }
+    }
+
+    private fun speak(key: String, text: String, onDone: (() -> Unit)? = null) {
+        val engine = tts ?: return
+        engine.stop()
+        val chunks = chunkText(text)
+        total = chunks.size
+        speaking.value = key
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) {}
+            override fun onDone(utteranceId: String?) {
+                if (utteranceId == "ra-$key-${total - 1}") { speaking.value = null; onDone?.invoke() }
+            }
+            override fun onError(utteranceId: String?) { speaking.value = null }
+        })
+        chunks.forEachIndexed { i, chunk ->
+            engine.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "ra-$key-$i")
+        }
+    }
+
+    fun stop() {
+        tts?.stop()
+        speaking.value = null
+        pending = null
+    }
+
+    fun cleanForSpeech(raw: String): String = raw
+        .lines().filterNot { it.trimStart().startsWith("![") } // image embeds
+        .joinToString("\n")
+        .replace(Regex("```[\\s\\S]*?```"), " code block ")
+        .replace(Regex("\\[[^\\]]*\\]\\([^)]*\\)"), "") // links
+        .replace(Regex("[#>*`~]"), "")
+        .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+        .replace(Regex("`([^`]+)`"), "$1")
+        .trim()
+
+    fun chunkText(text: String): List<String> {
+        val parts = text.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        for (part in parts) {
+            if (sb.isNotEmpty() && sb.length + part.length + 1 > 3000) { out += sb.toString(); sb.setLength(0) }
+            if (sb.isNotEmpty()) sb.append(' ')
+            sb.append(part)
+        }
+        if (sb.isNotEmpty()) out += sb.toString()
+        return out.ifEmpty { listOf(text) }
+    }
+}
+
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
+private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -1808,15 +2081,99 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 if (onlyEmbeds) Box(Modifier.width(18.dp)) else Dot(OffWhite, Modifier.padding(top = 8.dp))
                 Column {
                     SelectionContainer { MarkdownText(shown, onLink = onLink, imageClient = imageClient, imageSessionId = imageSessionId, imageCacheDir = imageCacheDir, onOpenImage = onOpenImage, onOpenVideo = onOpenVideo, onSaveMedia = onSaveMedia, live = assistantLive || shown != textNow) }
+                    val readCtx = LocalContext.current
+                    val isReading by ReadAloud.speaking.collectAsState()
+                    var showVoices by remember { mutableStateOf(false) }
+                    val voicesReady by ReadAloud.voicesReady.collectAsState()
+                    val engineLabel by ReadAloud.engineLabel.collectAsState()
+                    val savedVoice = remember(showVoices, voicesReady) { ReadAloud.savedVoiceName(readCtx) }
                     Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         val stamp = fmtTs(item.ts)
                         if (stamp.isNotEmpty()) Text(stamp, color = Gray, fontSize = 10.sp, modifier = Modifier.padding(end = 2.dp))
+                        val readingThis = isReading == item.key
                         IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
                             Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
                         }
                         IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
                             Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
                         }
+                        // Long-press picks the voice explicitly (setVoice) — the engine's
+                        // initial voice and setLanguage() both land on its built-in default,
+                        // so only an explicit pick guarantees the installed voice is used.
+                        Box(
+                            Modifier.size(30.dp).combinedClickable(
+                                onClick = { ReadAloud.toggle(readCtx, item.key, item.text) },
+                                onLongClick = { ReadAloud.ensureInit(readCtx); showVoices = true },
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Filled.VolumeUp,
+                                if (readingThis) "Stop reading" else "Read aloud",
+                                tint = if (readingThis) Red else Gray, modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    if (showVoices) {
+                        // Custom Dialog + LazyColumn: AlertDialog's text slot does not give
+                        // verticalScroll a bounded height, so a 68-voice list looked
+                        // unscrollable. LazyColumn with an explicit height always scrolls.
+                        var query by remember { mutableStateOf("") }
+                        var pickError by remember { mutableStateOf<String?>(null) }
+                        val allVoices = ReadAloud.englishVoices()
+                        val voices = if (query.isBlank()) allVoices else allVoices.filter {
+                            it.name.contains(query, ignoreCase = true) || it.locale.toLanguageTag().contains(query, ignoreCase = true)
+                        }
+                        Dialog(onDismissRequest = { showVoices = false }) {
+                            Surface(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(24.dp), color = Surface) {
+                                Column(Modifier.padding(20.dp)) {
+                                    Text("Read-aloud voice", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        if (voicesReady) "${engineLabel.ifBlank { "system default" }} · ${allVoices.size} English voice(s)" else "Loading voices…",
+                                        color = Gray, fontSize = 12.sp, modifier = Modifier.padding(top = 4.dp),
+                                    )
+                                    OutlinedTextField(
+                                        value = query, onValueChange = { query = it },
+                                        placeholder = { Text("Filter voices…", fontSize = 14.sp) },
+                                        singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                                    )
+                                    if (pickError != null) Text(pickError!!, color = Red, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
+                                    Row(
+                                        Modifier.fillMaxWidth().clickable {
+                                            pickError = if (ReadAloud.selectVoice(readCtx, null)) null else "Engine default is not available on this engine."
+                                            if (pickError == null) showVoices = false
+                                        }.padding(vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(if (savedVoice == null) "●" else "○", fontSize = 14.sp)
+                                        Spacer(Modifier.width(10.dp))
+                                        Text("Engine default", fontSize = 15.sp)
+                                    }
+                                    LazyColumn(Modifier.fillMaxWidth().height(420.dp)) {
+                                        items(voices) { v ->
+                                            Row(
+                                                Modifier.fillMaxWidth().clickable {
+                                                    pickError = if (ReadAloud.selectVoice(readCtx, v.name)) null else "Engine accepted but did not switch to this voice. Try the ▶ sample to hear what it actually plays."
+                                                    if (pickError == null) showVoices = false
+                                                }.padding(vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text(if (savedVoice == v.name) "●" else "○", fontSize = 14.sp)
+                                                Spacer(Modifier.width(10.dp))
+                                                // Audition: hear this voice without saving it. Restores the previous voice after.
+                                                Text("▶", fontSize = 14.sp, modifier = Modifier.clickable { ReadAloud.audition(readCtx, v.name) }.padding(horizontal = 4.dp, vertical = 2.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(v.name, fontSize = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                                    Text(v.locale.toLanguageTag(), color = Gray, fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TextButton(onClick = { showVoices = false }, modifier = Modifier.align(Alignment.End)) { Text("Done") }
+                                }
+                            }
+                        }
+                    }
                     }
                 }
             }
@@ -1824,6 +2181,22 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift)
         is Item.Tool -> if (!isHiddenViewImages(item)) ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer, onBlockShift = onBlockShift)
+        // Compact single-line chip: the old two-line card took ~48dp per side chat and three of
+        // them crowded out the transcript. One row: small icon, "Side Chat" tag, title, chevron.
+        is Item.SideChat -> Row(
+            Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                .background(Surface, RoundedCornerShape(8.dp))
+                .clickable { onOpenSideChat(item.sideChatId) }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.ChatBubble, "Side chat", tint = Gray, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(7.dp))
+            Text("Side Chat", color = Gray, fontSize = 11.sp)
+            Spacer(Modifier.width(6.dp))
+            Text(item.title, color = OffWhite, fontWeight = FontWeight.Medium, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Open side chat", tint = Gray, modifier = Modifier.size(16.dp).padding(start = 4.dp))
+        }
         is Item.Review -> ReviewLine(item)
         is Item.Output -> {
             // Terminal output streams in place (interactive harnesses): hold its text while

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -234,7 +235,20 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 if (ev.kind == "toolres") progressFlows[id]?.let { it.value = it.value - ev.toolId }
                 val flow = eventFlows[id] ?: return
                 val cur = flow.value
-                if (cur.isEmpty() || ev.seq > cur.last().seq) flow.value = cur + ev
+                if (cur.any { it.seq == ev.seq }) return // duplicate push (re-subscribe / re-replay): already have it
+                // Insert in seq order instead of only appending: a driver catch-up replay can finish
+                // after a newer live event (a send made mid-replay) was already appended, and the old
+                // `ev.seq > cur.last().seq` guard dropped the replayed event for good. Nothing ever
+                // re-subscribed, so the chat then sat behind forever (Cheap Test Call, 1.6.201 report).
+                val idx = cur.indexOfFirst { it.seq > ev.seq }.let { if (it < 0) cur.size else it }
+                flow.value = cur.subList(0, idx) + ev + cur.subList(idx, cur.size)
+                if (idx < cur.size) {
+                    // A hole below the tail: the missing seqs may never arrive live. Pull them from
+                    // the server (subscribe merges as a union, so anything already here is kept)
+                    // from the event just before the hole.
+                    val pred = if (idx == 0) 0L else cur[idx - 1].seq
+                    scope.launch { runCatching { subscribe(id, afterOverride = pred) } }
+                }
             }
             "truncated" -> {
                 // A revert (swirl): the bridge dropped this message and everything after it. Filter the
@@ -310,18 +324,67 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         }
     }
 
-    suspend fun subscribe(id: String) {
-        subscribed.add(id)
-        val flow = eventFlows.getOrPut(id) { MutableStateFlow(emptyList()) }
-        val after = if (id in synced) flow.value.lastOrNull()?.seq ?: 0L else 0L
-        val r = request("subscribe") { put("id", id); put("after", after) }
-        val incoming = parseEvents(r.optJSONArray("events"))
-        activityFlows.getOrPut(id) { MutableStateFlow(null) }.value = parseActivity(r.optJSONObject("activity"))
-        flow.value = (flow.value + incoming).distinctBy { it.seq }.sortedBy { it.seq }
-        synced.add(id)
+    private val subscribeJobs = HashMap<String, Deferred<Unit>>()
+
+    /** [afterOverride] pulls history from an explicit seq (gap repair after an out-of-order live
+     *  event); by default a synced chat asks only for what is newer than its tail. Concurrent
+     *  callers (open retry loop, reconnect, prefetch) join one in-flight request instead of
+     *  racing their own `after` snapshots against each other. */
+    suspend fun subscribe(id: String, afterOverride: Long? = null) {
+        val running = subscribeJobs[id]
+        if (running != null && running.isActive) { running.await(); return }
+        val job = scope.async<Unit> {
+            subscribed.add(id)
+            val flow = eventFlows.getOrPut(id) { MutableStateFlow(emptyList()) }
+            val after = afterOverride ?: if (id in synced) flow.value.lastOrNull()?.seq ?: 0L else 0L
+            val r = request("subscribe") { put("id", id); put("after", after) }
+            val incoming = parseEvents(r.optJSONArray("events"))
+            activityFlows.getOrPut(id) { MutableStateFlow(null) }.value = parseActivity(r.optJSONObject("activity"))
+            // Incoming (server) copy wins for duplicate seqs: it carries later in-place mutations
+            // (e.g. a user_entry entryId pin) that a live copy received before them did not.
+            flow.value = (incoming + flow.value).distinctBy { it.seq }.sortedBy { it.seq }
+            synced.add(id)
+        }
+        subscribeJobs[id] = job
+        try { job.await() } finally { if (subscribeJobs[id] === job) subscribeJobs.remove(id) }
     }
 
     suspend fun models(): ModelCatalog = parseModels(request("models"))
+
+    /** Bionic skills installed on the computer; the composer autocomplete offers them as /skill-name. */
+    /** Bionic's built-in slash commands for one chat (live from Bionic's module diagnostics);
+     *  the composer autocomplete offers them alongside the skills. */
+    suspend fun bionicBuiltins(project: String, session: String): List<BuiltinCommand> {
+        if (project.isBlank() || session.isBlank()) return emptyList()
+        val o = request("bionic-builtins") { put("project", project); put("session", session) }
+        val arr = o.optJSONArray("builtins") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val b = arr.optJSONObject(i) ?: return@mapNotNull null
+            val keyword = b.optString("keyword")
+            if (keyword.isBlank()) null else BuiltinCommand(keyword, b.optString("label"), b.optString("description"), b.optString("moduleIdentifier"), b.optString("resolvedSlashCommandId"))
+        }
+    }
+
+    /** Submit a Bionic built-in slash command (/compact, /code-review) the way the desktop does:
+     *  as a module slash command, not as chat text. */
+    suspend fun bionicSlashCommand(id: String, resolvedSlashCommandId: String, keyword: String) {
+        request("bionic-slash-command") { put("id", id); put("resolvedSlashCommandId", resolvedSlashCommandId); put("keyword", keyword) }
+    }
+
+    /** Archive a Bionic chat (keeps its history; removes it from the active lists). */
+    suspend fun bionicArchive(id: String) {
+        request("bionic-archive") { put("id", id) }
+    }
+
+    suspend fun skills(): List<SkillInfo> {
+        val o = request("skills")
+        val arr = o.optJSONArray("skills") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val s = arr.optJSONObject(i) ?: return@mapNotNull null
+            val name = s.optString("name")
+            if (name.isBlank()) null else SkillInfo(name, s.optString("description"))
+        }
+    }
 
     suspend fun startLmStudio(): ModelCatalog = parseModels(request("lms-start"))
 

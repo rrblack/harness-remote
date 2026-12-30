@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -16,6 +17,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -57,6 +60,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,6 +86,49 @@ import java.util.Date
  * Screen actions live in the top bar, a chat's actions in the dropdown on its ⋮, and results and errors
  * in a snackbar, so the list only ever holds projects and chats.
  */
+/** One row of the chat overview: a top-level chat, or a side chat nested under its parent. */
+private data class OverviewRow(val chat: BionicChat, val isSide: Boolean, val lastChild: Boolean)
+
+/**
+ * A side chat under its parent: a guide rail (vertical line + elbow) in a 28dp gutter, then a
+ * compact card. The rail is drawn behind the whole row (card + its top/bottom padding) on a Box
+ * whose height IS the row's height, so the vertical runs continuously from the parent card
+ * through every child — a fillMaxHeight Box inside a Row in a LazyColumn item collapses to
+ * zero height and the line never draws. The rail stops at mid-height for the last child so
+ * the tree does not dangle.
+ */
+@Composable
+private fun SideChatRow(p: BionicProject, chat: BionicChat, lastChild: Boolean, enabled: Boolean, onOpen: () -> Unit) {
+    Box(
+        Modifier.fillMaxWidth().drawBehind {
+            val cx = 14.dp.toPx()
+            val cy = size.height / 2
+            drawLine(Gray.copy(alpha = 0.55f), Offset(cx, 0f), Offset(cx, if (lastChild) cy else size.height), strokeWidth = 2.dp.toPx())
+            drawLine(Gray.copy(alpha = 0.55f), Offset(cx, cy), Offset(28.dp.toPx(), cy), strokeWidth = 2.dp.toPx())
+        }.padding(top = 8.dp, bottom = 8.dp),
+    ) {
+        Card(Modifier.fillMaxWidth().padding(start = 28.dp), colors = CardDefaults.cardColors(containerColor = Surface)) {
+            Row(
+                Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onOpen),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.padding(start = 12.dp, top = 8.dp, bottom = 8.dp).weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(chat.name, Modifier.weight(1f, fill = false), fontWeight = FontWeight.Medium, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (chat.updatedAt > 0) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(chat.updatedAt)), color = Gray, fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(chatSubtitle(p, chat), color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Gray, modifier = Modifier.padding(end = 8.dp))
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
@@ -135,6 +183,25 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
 
     LaunchedEffect(Unit) { if (hub.bionicCatalog.value == null) refresh() } // cached catalog shows instantly on return
 
+    // Remember where the user was scrolled so coming back from a chat lands on the same rows,
+    // not the top. Lives in the Hub: this screen leaves composition on navigation.
+    // Seed from the saved position so the FIRST frame is already where the user left off; a
+    // LaunchedEffect restore paints one frame at the top before jumping (the back-out flash).
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = hub.overviewScrollProjects?.first ?: 0,
+        initialFirstVisibleItemScrollOffset = hub.overviewScrollProjects?.second ?: 0,
+    )
+    var restoredScroll by remember { mutableStateOf(false) }
+    LaunchedEffect(catalog) {
+        if (!restoredScroll && catalog != null) {
+            restoredScroll = true
+            hub.overviewScrollProjects?.let { (index, offset) -> runCatching { listState.scrollToItem(index, offset) } }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { hub.overviewScrollProjects = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+    }
+
     Scaffold(
         containerColor = Black,
         snackbarHost = { SnackbarHost(snackbar) },
@@ -176,7 +243,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         },
     ) { pad ->
         PullToRefreshBox(isRefreshing = loading, onRefresh = { refresh() }, modifier = Modifier.fillMaxSize().padding(pad)) {
-            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp)) {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 32.dp)) {
                 val c = catalog
                 when {
                     c == null -> item(key = "loading") {
@@ -212,9 +279,27 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                         }
                         val chats = c.sessionsByProject[p.id].orEmpty()
                         if (chats.isEmpty()) item(key = "none:${p.id}") { Text("No chats yet", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp)) }
-                        items(chats, key = { "c:${p.id}:${it.id}" }) { chat ->
+                        // Side chats sit indented under the chat they branched from, linked by
+                        // guide lines; one whose parent is not in this list is a top-level row.
+                        val childOf = { ch: BionicChat -> ch.subSessionType == "sideChat" && ch.parentSessionId.isNotBlank() && chats.any { it.id == ch.parentSessionId } }
+                        val kidsByParent = chats.filter(childOf).groupBy { it.parentSessionId }
+                        val display = chats.filterNot(childOf).flatMap { parentChat ->
+                            val kids = kidsByParent[parentChat.id].orEmpty()
+                            listOf(OverviewRow(parentChat, false, false)) + kids.mapIndexed { i, k -> OverviewRow(k, true, i == kids.lastIndex) }
+                        }
+                        items(display, key = { "c:${p.id}:${it.chat.id}" }) { row ->
+                            if (row.isSide) {
+                                SideChatRow(p, row.chat, row.lastChild, busy == null) {
+                                    open("Opening ${row.chat.name}…") { client.bionicOpen(p.id, row.chat.id, row.chat.name) }
+                                }
+                            } else {
+                                val chat = row.chat
+                                // No bottom gap when children follow: the first child's guide rail
+                                // starts at its row's top, directly under this card, so the line is
+                                // continuous from the parent into the tree.
+                                val hasKids = kidsByParent[chat.id]?.isNotEmpty() == true
                             Card(
-                                Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                Modifier.fillMaxWidth().padding(bottom = if (hasKids) 0.dp else 8.dp),
                                 colors = CardDefaults.cardColors(containerColor = Surface),
                             ) {
                                 Row(Modifier.fillMaxWidth().clickable(enabled = busy == null) {
@@ -253,6 +338,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                                     // The whole card opens the chat; the chevron says so.
                                     Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = Gray, modifier = Modifier.padding(end = 10.dp))
                                 }
+                            }
                             }
                         }
                     }

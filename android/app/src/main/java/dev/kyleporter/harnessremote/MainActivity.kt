@@ -74,9 +74,11 @@ class MainActivity : ComponentActivity() {
                 val client by hub.client.collectAsState()
                 val c = client
                 BackHandler(enabled = route != Route.Servers) {
-                    hub.route.value = when (route) {
-                        is Route.Session, Route.NewSession, Route.Bionic -> Route.Sessions
-                        else -> Route.Servers
+                    when (route) {
+                        // A side chat opened from inside a chat goes back to its parent chat.
+                        is Route.Session -> hub.goBackFromSession()
+                        Route.NewSession, Route.Bionic -> hub.route.value = Route.Sessions
+                        else -> hub.route.value = Route.Servers
                     }
                 }
                 // A crash on the last run wrote its trace to filesDir; show it here so it can be

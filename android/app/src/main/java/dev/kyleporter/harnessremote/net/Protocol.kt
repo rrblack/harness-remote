@@ -152,9 +152,18 @@ data class BridgeEvent(
     val entryId: String = "",
     /** Send id of a user message sent from this phone (empty for other sources / old bridges). */
     val cid: String = "",
+    /** Bridge session id of a side chat branched off this chat (only for kind "sidechat"). */
+    val sideChat: String = "",
 )
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
+
+/** A Bionic skill on disk (SKILL.md under ~/.lmstudio/skills or ~/.claude/skills), as the bridge lists it. */
+data class SkillInfo(val name: String, val description: String)
+
+/** A Bionic built-in slash command for a chat (e.g. /compact, /code-review), as the bridge
+ *  reads it live from that chat's module diagnostics. */
+data class BuiltinCommand(val keyword: String, val label: String, val description: String, val moduleIdentifier: String = "", val resolvedSlashCommandId: String = "")
 
 data class Photo(val data: String, val mimeType: String, val thumb: String)
 
@@ -354,6 +363,7 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     photos = o.optJSONArray("photos").strings(),
     entryId = o.str("entryId"),
     cid = o.str("cid"),
+    sideChat = o.str("sideChat"),
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)
@@ -378,8 +388,10 @@ fun parseListing(o: JSONObject) = DirListing(
 /** A project in the Bionic desktop app, and one of its chats (from bionic-list). */
 data class BionicProject(val id: String, val name: String)
 
-/** [effort] is the chat's reasoning level as Bionic reports it; blank means Bionic's default. */
-data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "", val running: Boolean = false)
+/** [effort] is the chat's reasoning level as Bionic reports it; blank means Bionic's default.
+ *  [parentSessionId] is set for side chats (the Bionic id of the chat they branched from).
+ *  [subSessionType] is "sideChat" for side chats, "generalSubagent" for subagents, "" otherwise. */
+data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "", val running: Boolean = false, val parentSessionId: String = "", val subSessionType: String = "")
 
 /**
  * [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown.
@@ -424,7 +436,7 @@ fun parseBionicList(o: JSONObject): BionicCatalog {
     val byProject = o.optJSONObject("sessionsByProject")
     val chats = projects.associate { p ->
         p.id to byProject?.optJSONArray(p.id).mapObjects {
-            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"), it.optBoolean("running"))
+            BionicChat(it.str("id"), it.str("name").ifBlank { "Untitled chat" }, it.str("model"), it.optLong("updatedAt"), it.str("effort"), it.optBoolean("running"), it.str("parentSessionId"), it.str("subSessionType"))
         }.sortedByDescending { it.updatedAt }
     }
     val reasoning = o.optJSONObject("modelReasoning")?.let { jo ->

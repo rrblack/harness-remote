@@ -20,11 +20,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.kyleporter.harnessremote.net.BuiltinCommand
+import dev.kyleporter.harnessremote.net.SkillInfo
 
 /**
  * Slash commands for the chat composer.
@@ -44,9 +51,15 @@ data class SlashCommand(
     val description: String,
     val takesArgs: Boolean = false, // inserted with a trailing space so the user types the argument
     val action: SlashAction? = null,
-)
+    val isSkill: Boolean = false, // a real Bionic skill (SKILL.md on the computer); picked skills highlight red in the composer
+    val isBuiltin: Boolean = false, // a Bionic built-in (module slash command, e.g. /compact); also highlights red
+    val resolvedSlashCommandId: String = "", // Bionic module slash commands submit by this id, not as text
+    val insert: String = "", // verbatim text a pick drops into the composer instead of "/name"
+) {
+    fun insertText(): String = insert.ifBlank { "/$name" + if (takesArgs) " " else "" }
+}
 
-enum class SlashAction { STOP, NEW, MODEL, EFFORT, FORK, SIDE, RENAME, DELETE, HELP, STATUS, CLEAR }
+enum class SlashAction { STOP, NEW, MODEL, EFFORT, FORK, SIDE, RENAME, DELETE, HELP, STATUS, CLEAR, ARCHIVE }
 
 private fun appCommands(harnessId: String?): List<SlashCommand> {
     val bionic = listOf(
@@ -66,24 +79,6 @@ private fun appCommands(harnessId: String?): List<SlashCommand> {
         SlashCommand("clear", description = "Clear the composer draft", action = SlashAction.CLEAR),
     )
 }
-
-private val BIONIC_COMMANDS = listOf(
-    SlashCommand("compact", description = "Summarize this conversation so far and continue from there"),
-    SlashCommand("plan", description = "Make a plan before changing anything", takesArgs = true),
-    SlashCommand("review", description = "Review the current changes and report issues", takesArgs = true),
-    SlashCommand("think", description = "Think step by step before answering", takesArgs = true),
-    SlashCommand("init", description = "Create project docs (README / AGENTS.md) from the codebase"),
-    SlashCommand("test", description = "Run the project's tests and fix failures"),
-    SlashCommand("diff", description = "Show what has changed"),
-    SlashCommand("commit", description = "Commit the current changes"),
-    SlashCommand("explain", description = "Explain what this code does", takesArgs = true),
-    SlashCommand("fix", description = "Fix the error or bug described", takesArgs = true),
-    SlashCommand("search", description = "Search the web for this", takesArgs = true),
-    SlashCommand("web", description = "Look this up on the web", takesArgs = true),
-    SlashCommand("image", description = "Generate an image from this prompt", takesArgs = true),
-    SlashCommand("skill", usage = "<name>", description = "Invoke a skill by name", takesArgs = true),
-    SlashCommand("delegate", description = "Delegate this to a sub-agent or local model", takesArgs = true),
-)
 
 private val CLAUDE_COMMANDS = listOf(
     SlashCommand("compact", description = "Compact the conversation context"),
@@ -199,10 +194,31 @@ private val GOOSE_COMMANDS = listOf(
     SlashCommand("schedule", description = "Schedule a task", takesArgs = true),
 )
 
-/** App commands first (they always work), then the harness's own; first entry wins on a name clash. */
-fun slashCommandsFor(harnessId: String?): List<SlashCommand> {
+/**
+ * The desktop composer's hard-coded actions, which are not module slash commands: archive
+ * (setSessionArchived), rename and fork (already app commands above, deduped by name), and
+ * install-skill / create-skill, which on the desktop insert a bundled skill document into the
+ * editor. The phone has no draft-document insert, so those two drop editable prompt text into
+ * the composer for the user to finish and send.
+ */
+private val BIONIC_COMPOSER_ACTIONS = listOf(
+    SlashCommand("install-skill", description = "Install a skill from a file, a folder, or a URL", insert = "Install a skill from a file, a folder, or a URL: "),
+    SlashCommand("create-skill", description = "Create reusable guidance to perform certain tasks", insert = "Create a reusable skill for: "),
+    SlashCommand("archive", description = "Archive this chat", action = SlashAction.ARCHIVE),
+)
+
+/**
+ * App commands first (they always work), then the harness's own; first entry wins on a name clash.
+ * Bionic has no invented command list: its entries are the built-ins Bionic itself registers for
+ * this chat ([builtins], read live from its module diagnostics: /compact, /code-review) plus the
+ * skills actually installed on the computer ([skills]), so a picked /skill-name is one Bionic
+ * loads and a picked /compact is one Bionic's compaction module handles.
+ */
+fun slashCommandsFor(harnessId: String?, skills: List<SkillInfo> = emptyList(), builtins: List<BuiltinCommand> = emptyList()): List<SlashCommand> {
     val harness = when (harnessId) {
-        "bionic" -> BIONIC_COMMANDS
+        "bionic" -> builtins.map {
+            SlashCommand(it.keyword, description = it.description.ifBlank { it.label }, isBuiltin = true, resolvedSlashCommandId = it.resolvedSlashCommandId)
+        } + BIONIC_COMPOSER_ACTIONS + skills.map { SlashCommand(it.name, description = it.description, takesArgs = true, isSkill = true) }
         "vibe", "claude-ollama" -> CLAUDE_COMMANDS
         "pi" -> PI_COMMANDS
         "aider" -> AIDER_COMMANDS
@@ -214,15 +230,48 @@ fun slashCommandsFor(harnessId: String?): List<SlashCommand> {
     return (appCommands(harnessId) + harness).distinctBy { it.name }
 }
 
+/** The `/query` token under the cursor: the query after the slash and the index of the slash. */
+data class SlashToken(val query: String, val start: Int)
+
 /**
- * The text after the slash while the composer holds a single `/query` token with the cursor at
- * the end, or null when the menu should be hidden (text before the slash, a space already typed,
- * or the cursor moved back into the word).
+ * The `/query` token at the cursor end of the composer, wherever it sits in the message: the
+ * whitespace-delimited word ending at the cursor, when it starts with `/`. Null when the menu
+ * should be hidden (cursor not at the end, or the word under the cursor is not a `/` token).
+ * Typing "/" in the middle of a message works the same as at the start.
  */
-fun slashQuery(input: String, cursor: Int): String? {
-    if (input.isEmpty() || input[0] != '/' || cursor != input.length) return null
-    if (input.any { it.isWhitespace() }) return null
-    return input.substring(1)
+fun slashToken(input: String, cursor: Int): SlashToken? {
+    if (cursor == 0 || cursor != input.length) return null
+    var start = cursor - 1
+    while (start > 0 && !input[start - 1].isWhitespace()) start--
+    if (input[start] != '/') return null
+    return SlashToken(input.substring(start + 1, cursor), start)
+}
+
+/**
+ * Colors every complete `/skill-name` token in the composer red and bold (like Claude's app
+ * highlighting a picked skill), so a picked skill reads as "this will load on send" instead of
+ * plain text. Only exact skill names at a word boundary highlight; a partial "/skill" while
+ * typing stays normal until the token is a real skill.
+ */
+fun skillVisualTransformation(skills: List<String>): VisualTransformation {
+    val names = skills.toSet()
+    return VisualTransformation { text ->
+        val builder = AnnotatedString.Builder(text.text)
+        var i = 0
+        while (i < text.text.length) {
+            if (text.text[i] == '/') {
+                var j = i + 1
+                while (j < text.text.length && !text.text[j].isWhitespace()) j++
+                if (text.text.substring(i + 1, j) in names) {
+                    builder.addStyle(SpanStyle(color = Red, fontWeight = FontWeight.Bold), i, j)
+                }
+                i = j
+            } else {
+                i++
+            }
+        }
+        TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+    }
 }
 
 /** Prefix matches first, then substring matches on the name or description; order within each group is preserved. */
@@ -239,19 +288,33 @@ fun SlashCommandMenu(commands: List<SlashCommand>, onPick: (SlashCommand) -> Uni
     LazyColumn(
         modifier
             .fillMaxWidth()
-            .heightIn(max = 320.dp)
+            .heightIn(max = 440.dp)
             .background(Surface)
             .border(1.dp, SurfaceHigh, RoundedCornerShape(8.dp))
             .clip(RoundedCornerShape(8.dp))
             .padding(vertical = 4.dp),
     ) {
+        item(key = "header") {
+            Text(
+                "${commands.size} COMMANDS",
+                color = Gray,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
         items(commands, key = { it.name }) { cmd ->
             Row(
                 Modifier.fillMaxWidth().clickable { onPick(cmd) }.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "/${cmd.name}" + if (cmd.usage.isNotBlank()) " ${cmd.usage}" else "",
+                    buildString {
+                        append("/${cmd.name}")
+                        if (cmd.usage.isNotBlank()) append(" ${cmd.usage}")
+                        if (cmd.isSkill) append("  SKILL")
+                        if (cmd.isBuiltin) append("  BUILTIN")
+                    },
                     color = Red,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 14.sp,
@@ -263,7 +326,7 @@ fun SlashCommandMenu(commands: List<SlashCommand>, onPick: (SlashCommand) -> Uni
                     cmd.description,
                     color = Gray,
                     fontSize = 12.sp,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
@@ -281,17 +344,27 @@ fun SlashHelpDialog(commands: List<SlashCommand>, onDismiss: () -> Unit) {
         text = {
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
                 items(commands, key = { it.name }) { cmd ->
-                    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    // Name above, description below at full width: long skill names
+                    // (reverse-engineer-anything) used to squeeze the description into a sliver.
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                         Text(
-                            "/${cmd.name}" + if (cmd.usage.isNotBlank()) " ${cmd.usage}" else "",
+                            buildString {
+                                append("/${cmd.name}")
+                                if (cmd.usage.isNotBlank()) append(" ${cmd.usage}")
+                                if (cmd.isSkill) append("  SKILL")
+                                if (cmd.isBuiltin) append("  BUILTIN")
+                            },
                             color = Red,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
                         )
-                        Spacer(Modifier.width(10.dp))
-                        Text(cmd.description, color = Gray, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            cmd.description,
+                            color = Gray,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 2.dp),
+                        )
                     }
                 }
             }

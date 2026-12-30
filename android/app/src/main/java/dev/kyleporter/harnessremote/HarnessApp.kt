@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 sealed interface Route {
@@ -101,7 +102,38 @@ class Hub(private val app: Application) {
     /** Which home tab (0 Chats, 1 Projects) was open, so going back from a chat lands on the tab it came from. */
     val homeTab = MutableStateFlow(0)
     /** The Bionic project/chat catalog, shared by the Chats flat list and the Projects tab so neither refetches on every visit. */
-    val bionicCatalog = MutableStateFlow<dev.kyleporter.harnessremote.net.BionicCatalog?>(null)
+    // Seeded from the last successful bionic-list (see refreshCatalog): the overview paints
+    // already nested on first frame instead of flat for the ~seconds the live list takes.
+    val bionicCatalog = MutableStateFlow(loadCachedCatalog())
+
+    private fun loadCachedCatalog(): BionicCatalog? = runCatching {
+        val raw = prefs.getString("bionicListCache", null)?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val parsed = parseBionicList(JSONObject(raw))
+        parsed.copy(projects = parsed.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
+    }.getOrNull()
+    /** Where each home tab was scrolled to, as (firstVisibleIndex, offset): saved when the list
+     *  leaves composition and seeded into the fresh LazyListState on return, so opening a chat
+     *  does not reset it to the top (a LaunchedEffect restore paints one frame at the top first).
+     *  One slot per tab: the two lists share no rows, so a shared slot restored the wrong index. */
+    var overviewScrollChats: Pair<Int, Int>? = null
+    var overviewScrollProjects: Pair<Int, Int>? = null
+
+    /** Chats opened from inside another chat (a side chat card, /side): Back returns to the chat
+     *  it was opened from instead of the overview. Empty stack = the overview. Cleared whenever
+     *  the route lands on the overview or the server list. */
+    val sessionBackStack = ArrayDeque<String>()
+
+    /** Open [childId] from inside [parentId] (a side chat), remembering to come back to the parent. */
+    fun openChildSession(parentId: String, childId: String) {
+        if (parentId != childId) sessionBackStack.addLast(parentId)
+        route.value = Route.Session(childId)
+    }
+
+    /** Back out of a chat: to the chat it was opened from, or the overview if there is none. */
+    fun goBackFromSession() {
+        val prev = sessionBackStack.removeLastOrNull()
+        route.value = if (prev != null) Route.Session(prev) else Route.Sessions
+    }
 
     private var catalogRefresh: Deferred<BionicCatalog?>? = null
 
@@ -117,8 +149,10 @@ class Hub(private val app: Application) {
                 if (forceNames) client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", true) }
                 else client.request("bionic-sync-names", timeoutMs = 45_000)
             }
-            val parsed = parseBionicList(client.bionicList())
+            val raw = client.bionicList()
+            val parsed = parseBionicList(raw)
             val catalog = parsed.copy(projects = parsed.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
+            prefs.edit().putString("bionicListCache", raw.toString()).apply()
             bionicCatalog.value = catalog
             catalog
         }
@@ -148,7 +182,10 @@ class Hub(private val app: Application) {
             route.drop(1).collect { r ->
                 when (r) {
                     is Route.Session -> prefs.edit().putString("lastSession", r.id).apply()
-                    Route.Sessions, Route.Servers -> prefs.edit().remove("lastSession").apply()
+                    Route.Sessions, Route.Servers -> {
+                        prefs.edit().remove("lastSession").apply()
+                        sessionBackStack.clear()
+                    }
                     Route.NewSession, Route.Bionic -> {}
                 }
             }

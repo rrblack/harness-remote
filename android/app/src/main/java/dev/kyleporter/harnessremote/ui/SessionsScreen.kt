@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -65,6 +66,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
@@ -77,6 +79,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,7 +127,12 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // tapping a row toggles it and the top bar's delete button removes the selection.
     var selecting by remember { mutableStateOf(false) }
     val selectedRows = remember { mutableStateListOf<ChatRow>() }
-    val listState = rememberLazyListState() // the rows' hold gesture watches it: a scrolling list cancels a hold
+    // Seed from the saved position so the FIRST frame is already where the user left off; a
+    // LaunchedEffect restore paints one frame at the top before jumping (the back-out flash).
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = hub.overviewScrollChats?.first ?: 0,
+        initialFirstVisibleItemScrollOffset = hub.overviewScrollChats?.second ?: 0,
+    ) // the rows' hold gesture watches it: a scrolling list cancels a hold
     var deleteConfirm by remember { mutableStateOf(false) }
 
     fun toggleRow(row: ChatRow) {
@@ -221,6 +230,49 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         sessions.map { ChatRow.Bridge(key = it.id, s = it) } + desktop
     }
     val rows = remember(allRows, chatFilter) { allRows.applyChatFilter(chatFilter, System.currentTimeMillis()) }
+
+    // Side chats sit indented under the chat they branched from (guide-line tree), like the Projects
+    // tab. Parentage comes from the catalog: Desktop rows carry it directly, bridge rows through
+    // their bionicSession. A side chat whose parent is filtered out, or is itself a side chat,
+    // stays top-level.
+    val catalogByBionicId = remember(bionicCatalog) {
+        bionicCatalog?.projects.orEmpty().flatMap { p ->
+            bionicCatalog?.sessionsByProject?.get(p.id).orEmpty().map { it.id to it }
+        }.toMap()
+    }
+    val display = remember(rows, catalogByBionicId) {
+        val bionicIdOf: (ChatRow) -> String = { when (it) { is ChatRow.Bridge -> it.s.bionicSession; is ChatRow.Desktop -> it.chat.id } }
+        val parentOf: (ChatRow) -> String? = { row ->
+            val chat = when (row) {
+                is ChatRow.Desktop -> row.chat
+                is ChatRow.Bridge -> catalogByBionicId[row.s.bionicSession]
+            }
+            chat?.takeIf { it.subSessionType == "sideChat" && it.parentSessionId.isNotBlank() }?.parentSessionId
+        }
+        val present = rows.map { bionicIdOf(it) }.toSet()
+        val candidateTop = rows.filter { val p = parentOf(it); p == null || p !in present }
+        val candidateTopIds = candidateTop.map { bionicIdOf(it) }.toSet()
+        val children = rows.filter { parentOf(it) in candidateTopIds }
+        val childSet = children.toSet()
+        rows.filter { it !in childSet }.flatMap { parent ->
+            val kids = children.filter { parentOf(it) == bionicIdOf(parent) }
+            listOf(ChatDisplayEntry(parent, false, false, kids.isNotEmpty())) +
+                kids.mapIndexed { i, k -> ChatDisplayEntry(k, true, i == kids.lastIndex, false) }
+        }
+    }
+
+    // Remember where the user was scrolled so coming back from a chat lands on the same rows,
+    // not the top. Lives in the Hub: this screen leaves composition on navigation.
+    var restoredScroll by remember { mutableStateOf(false) }
+    LaunchedEffect(rows.isNotEmpty()) {
+        if (!restoredScroll && rows.isNotEmpty()) {
+            restoredScroll = true
+            hub.overviewScrollChats?.let { (index, offset) -> runCatching { listState.scrollToItem(index, offset) } }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { hub.overviewScrollChats = listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+    }
 
     // Preload every bridge chat already in the viewport: their history lands in the event flows
     // before a tap, so opening one paints instantly instead of waiting on the history round trip
@@ -329,6 +381,131 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             // Every chat on the phone and on the PC in one flat list. Desktop-only Bionic
             // chats (never opened through the bridge) join in; tapping one attaches it and opens it.
             // The drawer filters/sorts the merged list above.
+    // One home-list card, top-level or nested under its parent. [modifier] is the card's own
+    // modifier: top-level rows use fillMaxWidth + bottom gap, nested side chats use weight
+    // inside the guide-rail Row.
+    @Composable
+    fun ChatCard(row: ChatRow, modifier: Modifier) {
+        when (row) {
+            is ChatRow.Bridge -> {
+                val s = row.s
+                Card(
+    // Tap opens the chat (or toggles selection while selecting); holding starts
+    // multi-select with this chat checked. Rename and delete live in the menu.
+    modifier.holdGesture(
+        scrollState = listState,
+        onTap = { if (selecting) toggleRow(row) else hub.route.value = Route.Session(s.id) },
+        onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
+        onHoldEnd = {},
+    ),
+    colors = CardDefaults.cardColors(containerColor = Surface),
+) {
+    Column(Modifier.padding(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selecting) {
+                Checkbox(
+                    checked = selectedRows.any { it.key == row.key },
+                    onCheckedChange = { toggleRow(row) },
+                    colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Text(
+                s.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.width(8.dp))
+            StateChip(s.state)
+            Box {
+                IconButton(onClick = { menuFor = s.id }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                }
+                DropdownMenu(expanded = menuFor == s.id, onDismissRequest = { menuFor = null }) {
+                    DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { menuFor = null; renameTarget = s })
+                    DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { menuFor = null; deleteTarget = s })
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            // A paid harness (vibe) names the Claude being billed: "Claude opus · effort high · spends credits · folder".
+            paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
+                ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
+                    .joinToString(" · "),
+            color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (s.state == "waiting" && s.ask.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "Waiting: " + plainText(s.ask).trim().lines().firstOrNull().orEmpty(),
+                Modifier.fillMaxWidth().background(Black).padding(8.dp),
+                fontFamily = Mono, fontSize = 11.sp, color = Amber,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (s.summary.isNotBlank()) {
+            // The AI one-liner about what the chat is about, in place of the old
+            // fragment of the last message (Kyle: the fragment was scuffed).
+            Spacer(Modifier.height(8.dp))
+            Text(
+                s.summary,
+                Modifier.fillMaxWidth(),
+                fontSize = 12.sp, color = OffWhite.copy(alpha = 0.7f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
+            color = Gray, fontSize = 11.sp,
+        )
+    }
+}
+            }
+            is ChatRow.Desktop -> Card(
+                modifier.holdGesture(
+                    scrollState = listState,
+                    onTap = { if (selecting) toggleRow(row) else openDesktop(row.project, row.chat) },
+                    onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
+                    onHoldEnd = {},
+                ),
+                colors = CardDefaults.cardColors(containerColor = Surface),
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (selecting) {
+                            Checkbox(
+                                checked = selectedRows.any { it.key == row.key },
+                                onCheckedChange = { toggleRow(row) },
+                                colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width(8.dp))
+                        StateChip(if (row.chat.running) "running" else "idle")
+                        Box {
+                            IconButton(onClick = { desktopMenuFor = row.chat.id }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
+                            }
+                            DropdownMenu(expanded = desktopMenuFor == row.chat.id, onDismissRequest = { desktopMenuFor = null }) {
+                                DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { desktopMenuFor = null; desktopRename = row.project to row.chat })
+                                DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { desktopMenuFor = null; desktopDelete = row.project to row.chat })
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(row.subtitle, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
+                        color = Gray, fontSize = 11.sp,
+                    )
+                }
+            }
+        }
+    }
+
             Column(Modifier.fillMaxSize().padding(pad)) {
                 TabRow(selectedTabIndex = tab, containerColor = Black, contentColor = OffWhite) {
                     Tab(selected = tab == 0, onClick = { hub.homeTab.value = 0 }, text = { Text("Chats") })
@@ -358,124 +535,28 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 } else {
                     PullToRefreshBox(isRefreshing = refreshing, onRefresh = { refreshChats() }, modifier = Modifier.fillMaxSize()) {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp, 8.dp, 16.dp, 96.dp)) {
-                        items(rows, key = { it.key }) { row ->
-                            when (row) {
-                                is ChatRow.Bridge -> {
-                                    val s = row.s
-                                    Card(
-                        // Tap opens the chat (or toggles selection while selecting); holding starts
-                        // multi-select with this chat checked. Rename and delete live in the menu.
-                        Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
-                            scrollState = listState,
-                            onTap = { if (selecting) toggleRow(row) else hub.route.value = Route.Session(s.id) },
-                            onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
-                            onHoldEnd = {},
-                        ),
-                        colors = CardDefaults.cardColors(containerColor = Surface),
-                    ) {
-                        Column(Modifier.padding(14.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (selecting) {
-                                    Checkbox(
-                                        checked = selectedRows.any { it.key == row.key },
-                                        onCheckedChange = { toggleRow(row) },
-                                        colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
-                                    )
-                                    Spacer(Modifier.width(4.dp))
-                                }
-                                Text(
-                                    s.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                StateChip(s.state)
-                                Box {
-                                    IconButton(onClick = { menuFor = s.id }, modifier = Modifier.size(32.dp)) {
-                                        Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
-                                    }
-                                    DropdownMenu(expanded = menuFor == s.id, onDismissRequest = { menuFor = null }) {
-                                        DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { menuFor = null; renameTarget = s })
-                                        DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { menuFor = null; deleteTarget = s })
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                // A paid harness (vibe) names the Claude being billed: "Claude opus · effort high · spends credits · folder".
-                                paidLabel(harnessById[s.harness], s.model, s.thinking)?.let { "$it · ${baseName(s.cwd)}" }
-                                    ?: listOfNotNull(harnessNames[s.harness] ?: s.harness, s.model.ifBlank { null }?.let { m -> if (s.provider.isNotBlank()) "$m (${providerLabel(s.provider)})" else m }, baseName(s.cwd))
-                                        .joinToString(" · "),
-                                color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
-                            if (s.state == "waiting" && s.ask.isNotBlank()) {
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    "Waiting: " + plainText(s.ask).trim().lines().firstOrNull().orEmpty(),
-                                    Modifier.fillMaxWidth().background(Black).padding(8.dp),
-                                    fontFamily = Mono, fontSize = 11.sp, color = Amber,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (s.summary.isNotBlank()) {
-                                // The AI one-liner about what the chat is about, in place of the old
-                                // fragment of the last message (Kyle: the fragment was scuffed).
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    s.summary,
-                                    Modifier.fillMaxWidth(),
-                                    fontSize = 12.sp, color = OffWhite.copy(alpha = 0.7f),
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(s.updatedAt)),
-                                color = Gray, fontSize = 11.sp,
-                            )
-                        }
-                    }
-                                }
-                                is ChatRow.Desktop -> Card(
-                                    Modifier.fillMaxWidth().padding(bottom = 10.dp).holdGesture(
-                                        scrollState = listState,
-                                        onTap = { if (selecting) toggleRow(row) else openDesktop(row.project, row.chat) },
-                                        onHoldStart = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); startSelecting(row) },
-                                        onHoldEnd = {},
-                                    ),
-                                    colors = CardDefaults.cardColors(containerColor = Surface),
+                        items(display, key = { it.row.key }) { entry ->
+                            val row = entry.row
+                            if (entry.isSide) {
+                                // Guide rail + the same card, indented under its parent. The rail
+                                // is drawn behind the whole row (card + padding) on a Box whose
+                                // height IS the row's height, so the vertical runs continuously
+                                // from the parent card through every child. (A fillMaxHeight Box
+                                // inside a Row in a LazyColumn item collapses to zero height.)
+                                Box(
+                                    Modifier.fillMaxWidth().drawBehind {
+                                        val cx = 14.dp.toPx()
+                                        val cy = size.height / 2
+                                        drawLine(Gray.copy(alpha = 0.55f), Offset(cx, 0f), Offset(cx, if (entry.lastChild) cy else size.height), strokeWidth = 2.dp.toPx())
+                                        drawLine(Gray.copy(alpha = 0.55f), Offset(cx, cy), Offset(28.dp.toPx(), cy), strokeWidth = 2.dp.toPx())
+                                    }.padding(top = 8.dp, bottom = 8.dp),
                                 ) {
-                                    Column(Modifier.padding(14.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            if (selecting) {
-                                                Checkbox(
-                                                    checked = selectedRows.any { it.key == row.key },
-                                                    onCheckedChange = { toggleRow(row) },
-                                                    colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
-                                                )
-                                                Spacer(Modifier.width(4.dp))
-                                            }
-                                            Text(row.title, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                            Spacer(Modifier.width(8.dp))
-                                            StateChip(if (row.chat.running) "running" else "idle")
-                                            Box {
-                                                IconButton(onClick = { desktopMenuFor = row.chat.id }, modifier = Modifier.size(32.dp)) {
-                                                    Icon(Icons.Filled.MoreVert, "Chat options", tint = Gray)
-                                                }
-                                                DropdownMenu(expanded = desktopMenuFor == row.chat.id, onDismissRequest = { desktopMenuFor = null }) {
-                                                    DropdownMenuItem(text = { Text("Rename\u2026") }, onClick = { desktopMenuFor = null; desktopRename = row.project to row.chat })
-                                                    DropdownMenuItem(text = { Text("Delete", color = Red) }, onClick = { desktopMenuFor = null; desktopDelete = row.project to row.chat })
-                                                }
-                                            }
-                                        }
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(row.subtitle, color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        Spacer(Modifier.height(6.dp))
-                                        Text(
-                                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(row.updatedAt)),
-                                            color = Gray, fontSize = 11.sp,
-                                        )
-                                    }
+                                    ChatCard(row, Modifier.fillMaxWidth().padding(start = 28.dp))
                                 }
+                            } else {
+                                // No bottom gap when children follow: the first child's rail
+                                // starts at its row's top, directly under this card.
+                                ChatCard(row, if (entry.hasKids) Modifier.fillMaxWidth() else Modifier.fillMaxWidth().padding(bottom = 10.dp))
                             }
                         }
                     }
@@ -600,6 +681,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
 }
 
 } // end SessionsScreen
+
+/** One rendered home-list entry: a top-level row, or a side chat nested under its parent. */
+private data class ChatDisplayEntry(val row: ChatRow, val isSide: Boolean, val lastChild: Boolean, val hasKids: Boolean)
 
 /** One row of the home list: a bridge session, or a Bionic chat that never ran through the bridge. */
 sealed interface ChatRow {

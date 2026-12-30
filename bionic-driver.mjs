@@ -78,7 +78,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -124,12 +124,13 @@ async function lmsChatModelIds() {
   let ids = null;
   try {
     const r = await fetch(`${lmStudioBase()}/api/v0/models`, { signal: AbortSignal.timeout(3000) });
-    if (r.ok) ids = ((await r.json()).data || []).filter((m) => !m.type || m.type === 'llm' || m.type === 'vlm').map((m) => String(m.id));
+    // Extension packs (Phonon TTS) are listed as llm but are not chat models.
+    if (r.ok) ids = ((await r.json()).data || []).filter((m) => (!m.type || m.type === 'llm' || m.type === 'vlm') && m.publisher !== 'model-extension-pack').map((m) => String(m.id));
   } catch {}
   lmsIdsCache = { at: Date.now(), ids };
   return ids;
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'fork', 'side-chat'].includes(MODE);
@@ -402,6 +403,18 @@ const AGENT = String.raw`(function (ID, BINDING) {
   });
   // allProjects takes a void parameter: undefined, not {}.
   A.launcherSignal = (name, ms) => signalOnce('launcher', name, undefined, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  // Built-in + installed module slash commands for a project. This is a signal, not an RPC:
+  // it pushes the registered modules for the { device, projectIdentifier } scope on subscribe.
+  A.registeredModules = (scope, ms) => signalOnce('sessions', 'registeredModules', scope, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  // The desktop composer's slash autocomplete backend: returns slash-command + skill
+  // suggestions for a query (and, when enabled, workspace file matches).
+  A.sessionResources = (scope, sessionId, ms) => signalOnce('sessions', 'sessionResources', { ...scope, sessionId }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  A.sessionDetails = (scope, sessionId, ms) => signalOnce('sessions', 'sessionDetails', { ...scope, sessionId }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  A.composerSearch = (scope, query, sessionId, ms) => signalOnce('sessions', 'composerSearch', {
+    ...scope, query: query || '', sessionId: sessionId || null,
+    projectEntrySearchEnabled: false, searchWorkspace: false,
+    skillResourceSource: 'session', skillSuggestionsEnabled: true,
+  }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
   // The MCP draft an installMcp/updateMcp elicitation asks about (its state carries the config
   // confirmMCPConfigurationDraft takes). No deviceIdentifier: Bionic's local UI passes none
   // (the field is optional); passing 'local' parsed fine but the backend never emitted for it.
@@ -425,6 +438,8 @@ const AGENT = String.raw`(function (ID, BINDING) {
       effort: (s.inferenceConfig && s.inferenceConfig.reasoningLevel) || '', // '' = Bionic's default
       updatedAt: Number(s.updatedTimestamp) || 0,
       subSessionType: s.subSessionType || '',
+      parentSessionId: s.parentSessionId || '', // side chats branch off this Bionic session id
+      firstSignificantEntryId: s.firstSignificantEntryId || '', // the forkPoint the side chat branched from
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
@@ -775,6 +790,9 @@ async function doAttach() {
   try {
     if (!project) project = resolveProject(CWD);
     const r = await attachAgent();
+    // Continuing a chat the bridge already replayed: catch-up covers only what is newer than its
+    // point, so old forkPoints need the side-chat sweep below.
+    const noReplayAttach = MODE === 'attach' && bionic.replayed;
     if (MODE === 'attach' && !bionic.replayed) await replayHistory();
     else if (MODE === 'create-in' && !bionic.sessionId) await openSession();
     if (bionic.sessionId) {
@@ -791,6 +809,7 @@ async function doAttach() {
         if (since) seen.lastTs = since;
       }
       await resync((n) => `Caught up on ${n} Bionic message${n === 1 ? '' : 's'} from while this chat was not connected:`);
+      if (noReplayAttach) await sideChatSweep();
       knownUser.length = 0; // only for this first catch-up: a later message with the same text is new
       if (bionic.restored) scheduleNameCheck(); // a restarted driver may have missed the name
     }
@@ -1077,7 +1096,7 @@ function liftViewedImages(toolName, text, emit) {
   }
 }
 
-function replayEntries(entries) {
+async function replayEntries(entries) {
   const names = new Map();
   let ci = 0, last = null;
   const text = (kind, t, eTs) => {
@@ -1087,6 +1106,20 @@ function replayEntries(entries) {
   };
   for (const e of entries) {
     noteAttachment(e);
+    await emitSideChats(e);
+    // Compaction history: a completed compaction reads as Compacted on the desktop, so show
+    // the same marker here instead of silently dropping the entries.
+    const src = e.source || {};
+    if (src.type === 'ngModule' && src.ngModule === 'lmstudio/context-compaction-v1') {
+      if (e.type === 'subSessionReference') { compactionActive = true; out({ type: 'compaction_start' }); continue; }
+      if (e.type === 'redirect' && compactionActive) { compactionActive = false; out({ type: 'compaction_end' }); continue; }
+      if (e.type === 'slashCommand') {
+        const label = (e.display || []).map((d) => d.text || '').join('') || 'compact';
+        out({ type: 'user_message', text: '/' + label.trim().toLowerCase().replace(/\s+/g, '-'), entryId: e.id, ts: ts(e) });
+        last = null;
+        continue;
+      }
+    }
     if (e.type !== 'message' || !e.message || e.hidden) continue; // sub-session refs, sync points, ...
     const m = e.message;
     if (m.role === 'user') {
@@ -1142,7 +1175,7 @@ async function replayHistory() {
   if (!run.active) startRun();
   if (hist.truncated) out({ type: 'note', text: `Older history not loaded (most recent ${HISTORY_CAP} entries shown)` });
   else if (hist.stalled) out({ type: 'note', text: `Older history could not be loaded (${hist.entries.length} entries shown)` });
-  replayEntries(hist.entries);
+  await replayEntries(hist.entries);
   bionic.replayed = true;
   out({ type: 'history_loaded' }); // tells the bridge not to replay again if this driver restarts
   settle(false);
@@ -1179,6 +1212,11 @@ function startRun() {
   run.parts.clear();
   out({ type: 'agent_start' });
   out({ type: 'turn_start' });
+  if (preRunBuffer.length) {
+    const buffered = preRunBuffer.splice(0);
+    for (const d of buffered) out({ type: 'message_update', assistantMessageEvent: { type: d.type, delta: d.text }, ...(d.t ? { ts: d.t } : {}) });
+    run.streamed = true; run.callProduced = true;
+  }
 }
 
 // Exactly one agent_settled per run.
@@ -1198,6 +1236,7 @@ function settle(aborted) {
     clearTimeout(t.timer);
   }
   vibeStop();
+  preRunBuffer.length = 0; // deltas for a dead run must not flush into the next one
   run.active = false;
   run.tools.clear();
   run.parts.clear();
@@ -1223,7 +1262,17 @@ function settle(aborted) {
 
 // [t] is the Bionic entry's createdTimestamp, carried so replayed history stamps messages with when
 // they were really sent; live streaming leaves it off and the bridge stamps its own clock.
-const delta = (type, text, t) => { if (text && run.active) { run.streamed = true; run.callProduced = true; out({ type: 'message_update', assistantMessageEvent: { type, delta: text }, ...(t ? { ts: t } : {}) }); } };
+// Deltas that arrive before the run state packet says 'running' (a driver attaching mid-turn)
+// would otherwise be dropped by the run.active gate, and onEntry would then skip the completed
+// entry because the tail already streamed: the phone keeps only the tail. Hold them and flush
+// on startRun, in order.
+const preRunBuffer = [];
+const delta = (type, text, t) => {
+  if (!text) return;
+  if (!run.active) { preRunBuffer.push({ type, text, t }); return; }
+  run.streamed = true; run.callProduced = true;
+  out({ type: 'message_update', assistantMessageEvent: { type, delta: text }, ...(t ? { ts: t } : {}) });
+};
 
 function startTool(uid, name, args) {
   if (!run.active) return;
@@ -1657,13 +1706,16 @@ async function catchUp(since, noteFor) {
   const { missed, truncated } = await missedSince(since);
   const visible = missed.filter((e) => {
     if (e.type === 'stateChange') return true; // attachment ids only; replayEntries emits them, nothing else
+    // A forkPoint that branched side chats: replayEntries emits the Side Chat cards for it.
+    // Dropping these (as non-messages) meant a side chat created while the driver was dead never showed.
+    if (e.type === 'forkPoint') return Array.isArray(e.sideChatSessionIds) && e.sideChatSessionIds.length > 0;
     if (e.type !== 'message' || !e.message || e.hidden || !['user', 'assistant', 'tool'].includes(e.message.role)) return false;
     if (e.message.role !== 'user') return true;
     const t = userText(e.message);
     return !!t && !isOwn(t) && !isKnownUser(t); // sent from the phone: already in the transcript
   });
   if (!visible.length) return 0;
-  const n = visible.filter((e) => e.message.role !== 'tool').length || visible.length;
+  const n = visible.filter((e) => e.message && e.message.role !== 'tool').length || visible.length;
   const wasActive = run.active;
   if (!wasActive) startRun();
   if (noteFor) out({ type: 'note', text: noteFor(n) });
@@ -1673,9 +1725,9 @@ async function catchUp(since, noteFor) {
     // Mid-run: a replayed tool call without its result is still running in Bionic. Track it, so its
     // toolCallFinished closes the card instead of leaving it "running" on the phone.
     const done = new Set();
-    for (const e of visible) if (e.message.role === 'tool') for (const p of e.message.parts || []) if (isToolResult(p)) done.add(toolIdOf(p));
+    for (const e of visible) if (e.message && e.message.role === 'tool') for (const p of e.message.parts || []) if (isToolResult(p)) done.add(toolIdOf(p));
     for (const e of visible) {
-      if (e.message.role !== 'assistant') continue;
+      if (!e.message || e.message.role !== 'assistant') continue;
       for (const p of e.message.parts || []) {
         if (!p || !isToolCall(p)) continue;
         const id = toolIdOf(p);
@@ -1859,8 +1911,61 @@ function onUpdate(u) {
   }
 }
 
+// Compaction markers, so the phone can show what the desktop shows instead of going silent:
+// a subSessionReference from context-compaction-v1 opens a compaction ("Compacting…"), the
+// redirect that follows it closes one ("Compacted"). Both manual /compact and automatic
+// compactions write these entries; a slashCommand entry is a command typed on the PC.
+const compactionNotified = new Set();
+let compactionActive = false; // an end only counts after its start: re-attach catch-up re-delivers the last redirect
+const ownSlashCommands = new Set(); // resolved ids the phone itself submitted: do not echo them back
+function compactionEntry(e) {
+  const src = e.source || {};
+  if (src.type !== 'ngModule' || src.ngModule !== 'lmstudio/context-compaction-v1') return false;
+  if (e.type === 'subSessionReference') {
+    if (!compactionNotified.has(e.id)) { compactionNotified.add(e.id); compactionActive = true; out({ type: 'compaction_start' }); }
+  } else if (e.type === 'redirect') {
+    if (compactionActive && !compactionNotified.has(e.id)) { compactionNotified.add(e.id); compactionActive = false; out({ type: 'compaction_end' }); }
+  } else if (e.type === 'slashCommand') {
+    if (ownSlashCommands.has(e.resolvedSlashCommandId)) { ownSlashCommands.delete(e.resolvedSlashCommandId); return true; }
+    const label = (e.display || []).map((d) => d.text || '').join('') || 'compact';
+    out({ type: 'user_message', text: '/' + label.trim().toLowerCase().replace(/\s+/g, '-'), entryId: e.id });
+    return true;
+  }
+  return false; // some other compaction-module entry: fall through to normal handling
+}
+
+// Re-emit every side chat in the whole history. Only for a driver continuing a chat the bridge
+// already replayed (BIONIC_NO_REPLAY): that replay may predate Side Chat cards, and catch-up only
+// covers entries newer than its point, so older forkPoints would otherwise never reach the phone.
+// The bridge drops any card it already has; the phone places each card under its parent by time.
+async function sideChatSweep() {
+  try {
+    const hist = await loadHistory();
+    for (const e of hist.entries) {
+      if (e && e.type === 'forkPoint' && Array.isArray(e.sideChatSessionIds) && e.sideChatSessionIds.length) await emitSideChats(e);
+    }
+  } catch (e) { debug(`side-chat sweep failed: ${e.message}`); }
+}
+
+// Side chats are recorded on the parent entry that branched (forkPoint.sideChatSessionIds).
+// Tell the phone about each one (with its current title) so it can draw the tappable
+// Side Chat card under the parent message, the way the desktop does.
+async function emitSideChats(e) {
+  if (!Array.isArray(e.sideChatSessionIds) || !e.sideChatSessionIds.length) return;
+  for (const sideChatId of e.sideChatSessionIds) {
+    let title = 'Side chat';
+    try {
+      const n = await agent('sessionName', scope(), sideChatId);
+      if (n && (n.user || n.name || n.suggested)) title = n.user || n.name || n.suggested;
+    } catch {}
+    out({ type: 'side_chat', entryId: e.id, sideChatId, title, ts: ts(e) });
+  }
+}
+
 function onEntry(e) {
   noteAttachment(e); // live attach_file results, before their text arrives
+  if (Array.isArray(e.sideChatSessionIds) && e.sideChatSessionIds.length) queue(() => emitSideChats(e));
+  if (compactionEntry(e)) return;
   if (e.type !== 'message' || !e.message) return;
   const msg = e.message;
   if (msg.role === 'user' && MODE !== 'folder' && !e.hidden) {
@@ -2330,7 +2435,7 @@ const LOOPBACK_PORTS = new Set(['8080', '8188', '7860']); // 7860 = old Forge AP
 // KyleNAS (Kyle-approved 2026-12-29): his TerraMaster at 192.168.1.2. Only the *arr / Seerr API
 // ports over the LAN may be written; every other host/port keeps the GitHub rules unchanged.
 const NAS_HOSTS = new Set(['192.168.1.2']);
-const NAS_PORTS = new Set(['9696', '7878', '8989', '6969', '5055']); // Prowlarr, Radarr, Sonarr, Whisparr, Jellyseerr
+const NAS_PORTS = new Set(['9696', '7878', '8989', '6969', '5055', '6767']); // Prowlarr, Radarr, Sonarr, Whisparr, Jellyseerr, Bazarr
 const NET_HEADS = new Set(['curl', 'wget', 'iwr', 'irm', 'invoke-webrequest', 'invoke-restmethod']);
 const remoteCache = new Map(); // `${dir}\n${remote}` -> { url, at }
 const gitOut = (args) => execFileSync('git', args, { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
@@ -3984,6 +4089,41 @@ function appendAndRun(text, imageParts, mayRecreate, retried = false) {
   });
 }
 
+// A Bionic built-in slash command (/compact, /code-review) is not a text message: the desktop
+// submits it through runModuleSlashCommand so the owning module handles it. Sending "/compact"
+// as a user message instead makes the model improvise a summary and never compacts (seen in the
+// Long Output Test chat, 2026-12-30). While a run is active the command queues the same way.
+async function submitSlashCommand(msg) {
+  const resolvedSlashCommandId = String(msg.resolvedSlashCommandId || '');
+  if (!resolvedSlashCommandId) { out({ type: 'response', success: false, command: 'slash-command', error: 'Missing resolvedSlashCommandId' }); return; }
+  const ok = await ensureAttached();
+  if (!ok) { out({ type: 'response', success: false, command: 'slash-command', error: lastAttachError || 'Bionic is not connected' }); return; }
+  try { await ensureSession(); } catch (e) {
+    out({ type: 'response', success: false, command: 'slash-command', error: `Could not open a Bionic session: ${e.message}` });
+    return;
+  }
+  ownSlashCommands.add(resolvedSlashCommandId);
+  if (run.active) {
+    try {
+      await agent('rpc', 'enqueueModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId, isSteering: false });
+    } catch (e) {
+      out({ type: 'response', success: false, command: 'slash-command', error: `Bionic did not queue the command: ${e.message}` });
+    }
+    return;
+  }
+  startRun();
+  const g = run.gen;
+  agent('rpc', 'runModuleSlashCommand', { ...scope(), sessionId: bionic.sessionId, resolvedSlashCommandId }).then(() => {
+    if (g !== run.gen) return;
+    run.rpcDone = true;
+    run.idleTimer = setTimeout(() => { if (g === run.gen && run.active && lastStatus !== 'running' && lastStatus !== 'retryBackoff') settle(false); }, 1500);
+  }, (e) => {
+    if (g !== run.gen || run.interrupting) return;
+    out({ type: 'response', success: false, command: 'slash-command', error: `Bionic rejected the command: ${e.message}` });
+    settle(false);
+  });
+}
+
 function onAbort() {
   ask = null;
   // Not running: only answer if the bridge still thinks we are (keeps its abort-then-send path from waiting).
@@ -4005,6 +4145,7 @@ function onLine(line) {
   try { msg = JSON.parse(line); } catch { out({ type: 'response', success: false, command: 'parse', error: 'Bad JSON on stdin' }); return; }
   switch (msg.type) {
     case 'prompt': queue(() => sendPrompt(msg)); return;
+    case 'slash-command': queue(() => submitSlashCommand(msg)); return;
     case 'abort':
       // Ordered with prompts, so the bridge's "abort, then prompt" lands as stop-then-send.
       queue(() => { if (run.active) afterSettle = null; abortRun(); });
@@ -4183,6 +4324,33 @@ async function oneShotWork() {
   }
   if (MODE === 'surface') {
     return { surface: await agent('surface') };
+  }
+  if (MODE === 'modules') {
+    // Built-in + installed module slash commands for a project (Bionic's registeredModules).
+    const [projectIdentifier] = MARG;
+    if (!projectIdentifier) throw new Error('Usage: --modules <projectId>');
+    return { modules: await agent('registeredModules', { device, projectIdentifier }, 10000) };
+  }
+  if (MODE === 'set-archived') {
+    const [projectIdentifier, sessionId, flag] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --set-archived <projectId> <sessionId> <true|false>');
+    await agent('rpc', 'setSessionArchived', { device, projectIdentifier, sessionId, isArchived: flag !== 'false' });
+    return { ok: true, archived: flag !== 'false' };
+  }
+  if (MODE === 'session-details') {
+    const [projectIdentifier, sessionId] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --session-details <projectId> <sessionId>');
+    return { details: await agent('sessionDetails', { device, projectIdentifier }, sessionId, 10000) };
+  }
+  if (MODE === 'session-resources') {
+    const [projectIdentifier, sessionId] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --session-resources <projectId> <sessionId>');
+    return { resources: await agent('sessionResources', { device, projectIdentifier }, sessionId, 10000) };
+  }
+  if (MODE === 'composer-search') {
+    const [projectIdentifier, query = '', sessionId = ''] = MARG;
+    if (!projectIdentifier) throw new Error('Usage: --composer-search <projectId> [query] [sessionId]');
+    return { suggestions: await agent('composerSearch', { device, projectIdentifier }, query, sessionId || null, 10000) };
   }
   if (MODE === 'create-project') {
     const [name, folder] = MARG;
