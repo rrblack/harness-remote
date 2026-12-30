@@ -158,6 +158,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -172,6 +173,9 @@ import dev.kyleporter.harnessremote.net.BridgeEvent
 import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.SessionSummary
 import dev.kyleporter.harnessremote.net.BuiltinCommand
+import dev.kyleporter.harnessremote.net.EditedFile
+import dev.kyleporter.harnessremote.net.EditedHunk
+import dev.kyleporter.harnessremote.net.EditedLine
 import dev.kyleporter.harnessremote.net.SkillInfo
 import dev.kyleporter.harnessremote.net.Outgoing
 import dev.kyleporter.harnessremote.net.baseName
@@ -205,6 +209,7 @@ private sealed interface Item {
         val ts: Long = 0,
     ) : Item
     /** A side chat branched off this chat: tappable card, like the desktop's Side Chat entry. */
+    data class EditedFiles(override val key: String, val files: List<EditedFile>, val summary: Boolean = false) : Item
     data class SideChat(override val key: String, val sideChatId: String, val title: String) : Item
     data class Review(override val key: String, val verdict: String, val text: String) : Item
     data class Output(override val key: String, val text: String, val err: Boolean) : Item
@@ -220,6 +225,8 @@ private sealed interface Item {
         val result: String?,
         val isError: Boolean,
         val durationMs: Long,
+        val argsJson: String = "", // tool args as JSON, for the shell Request tab
+        val suppressed: Boolean = false, // an Edited files card replaces this tool block
         val preparing: Boolean = false,
         val review: Item.Review? = null,
     ) : Item
@@ -280,6 +287,14 @@ private class ItemBuilder(val interactive: Boolean) {
     val tools = HashMap<String, Int>()
     val asks = HashMap<String, Int>()
     var bufStart = 0
+    // Index in `out` of the tool item most recently finished by a toolres. The bridge emits an
+    // `edited` event immediately after its toolres, so this identifies the edit to suppress even
+    // when parallel tool calls were created in one batch and their updates land in place.
+    var lastToolres: Int? = null
+    // Index in `out` of this turn's single Edited files card. Every `edited` event in a
+    // turn merges into it (like Bionic's one aggregated card), regardless of interleaved
+    // assistant text or tool blocks; a user message starts a new turn.
+    var turnCardIdx: Int? = null
     fun flush(nextTs: Long? = null) {
         if (buf.isEmpty()) return
         when (bufKind) {
@@ -312,24 +327,62 @@ private class ItemBuilder(val interactive: Boolean) {
                     bufStart = idx + 1
                 }
             }
-            "user" -> { flush(); out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId, e.ts) }
+            "user" -> { flush(); turnCardIdx = null; out += Item.User("u${e.seq}", e.text, e.steer, e.queued, e.thumbs, e.interrupt, e.files, e.fileSizes, e.photos, e.seq, e.entryId, e.ts) }
             "tool" -> {
                 flush()
                 val i = tools[e.toolId]
                 val t = i?.let { out[it] as? Item.Tool }
                 if (i != null && t != null) {
-                    out[i] = t.copy(summary = e.text.ifBlank { t.summary }, preparing = e.preparing)
+                    out[i] = t.copy(summary = e.text.ifBlank { t.summary }, argsJson = e.args.ifBlank { t.argsJson }, preparing = e.preparing)
                 } else {
                     tools[e.toolId] = out.size
-                    out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, e.text, null, false, 0, e.preparing)
+                    out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, e.text, null, false, 0, e.args)
                 }
             }
             "toolres" -> {
                 flush()
                 val i = tools[e.toolId]
                 val t = i?.let { out[it] as? Item.Tool }
-                if (i != null && t != null) out[i] = t.copy(result = e.text, isError = e.isError, durationMs = e.durationMs)
-                else out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, "", e.text, e.isError, e.durationMs)
+                if (i != null && t != null) {
+                    out[i] = t.copy(result = e.text, isError = e.isError, durationMs = e.durationMs)
+                    lastToolres = i
+                } else {
+                    tools[e.toolId] = out.size
+                    out += Item.Tool("t${e.seq}", e.toolId, e.parent.isNotEmpty(), e.tool, "", e.text, e.isError, e.durationMs)
+                    lastToolres = out.lastIndex
+                }
+            }
+            "edited" -> {
+                flush()
+                if (e.editedFiles.isNotEmpty()) {
+                    // The Edited files card replaces the edit tool block: suppress the tool that
+                    // just finished (the one whose toolres arrived last), not whatever happens to
+                    // be the last item — parallel calls update in place, so the last item is
+                    // often a different tool and a last-item scan silently suppresses nothing.
+                    val li = lastToolres
+                    if (li != null && li in out.indices) {
+                        val it = out[li]
+                        if (it is Item.Tool && toolKey(it.name) in EDIT_TOOL_KEYS && !it.suppressed) out[li] = it.copy(suppressed = true)
+                    }
+                    lastToolres = null
+                    // All edits in this turn share one card (one expandable row per file),
+                    // however much assistant text or tool output sits between them.
+                    val cardIdx = turnCardIdx?.takeIf { it in out.indices && out[it] is Item.EditedFiles }
+                    if (cardIdx != null) {
+                        val card = out[cardIdx] as Item.EditedFiles
+                        out[cardIdx] = card.copy(files = mergeEditedFiles(card.files, e.editedFiles))
+                    } else {
+                        out += Item.EditedFiles("ef${e.seq}", e.editedFiles)
+                        turnCardIdx = out.lastIndex
+                    }
+                }
+            }
+            "turnsummary" -> {
+                // Bridge-computed start-of-turn -> end-of-turn diff per file (agent_settled).
+                // Rendered as its own recap card; it replaces nothing and merges with nothing.
+                flush()
+                turnCardIdx = null
+                if (e.editedFiles.isNotEmpty()) out += Item.EditedFiles("ts${e.seq}", e.editedFiles, summary = true)
             }
             "ask" -> {
                 flush()
@@ -543,6 +596,19 @@ private fun toolRunningLabel(name: String): String = when (toolKey(name)) {
 private fun isHiddenViewImages(item: Item.Tool): Boolean =
     !item.isError && toolKey(item.name) in setOf("view_images", "viewimages", "view_image")
 
+private val EDIT_TOOL_KEYS = setOf("edit_file_tool", "replace_file")
+
+/** Merge a fresh Edited files batch into an existing card (same path: sum counts, append hunks). */
+private fun mergeEditedFiles(base: List<EditedFile>, more: List<EditedFile>): List<EditedFile> {
+    val out = base.toMutableList()
+    for (f in more) {
+        val i = out.indexOfFirst { it.path == f.path }
+        if (i >= 0) out[i] = out[i].copy(additions = out[i].additions + f.additions, deletions = out[i].deletions + f.deletions, hunks = out[i].hunks + f.hunks)
+        else out += f
+    }
+    return out
+}
+
 // Parsed transcripts of recently opened chats, so reopening one paints instantly instead of a black
 // flash while the history re-parses. Main-thread only (composition reads, a LaunchedEffect writes);
 // LRU-capped so a long day of chats cannot grow the map without bound. A seed is stale by at most
@@ -625,7 +691,7 @@ private object TranscriptCache {
                 is Item.Tool -> {
                     o.put("c", "t"); o.put("key", it.key); o.put("tid", it.toolId); o.put("nest", it.nested)
                     o.put("name", it.name); o.put("sum", it.summary); o.put("res", it.result ?: JSONObject.NULL)
-                    o.put("err", it.isError); o.put("dur", it.durationMs); o.put("prep", it.preparing)
+                    o.put("err", it.isError); o.put("dur", it.durationMs); o.put("prep", it.preparing); o.put("args", it.argsJson); o.put("sup", it.suppressed)
                     it.review?.let { r ->
                         o.put("rev", JSONObject().put("rkey", r.key).put("verdict", r.verdict).put("text", r.text))
                     }
@@ -636,6 +702,21 @@ private object TranscriptCache {
                     o.put("ph", it.placeholder); o.put("ans", it.answer ?: JSONObject.NULL)
                 }
                 is Item.SideChat -> { o.put("c", "s"); o.put("key", it.key); o.put("id", it.sideChatId); o.put("text", it.title) }
+                is Item.EditedFiles -> {
+                    o.put("c", "ef"); o.put("key", it.key); o.put("summary", it.summary)
+                    val fa = JSONArray()
+                    for (f in it.files) {
+                        val fo = JSONObject().put("path", f.path).put("add", f.additions).put("del", f.deletions)
+                        val ha = JSONArray()
+                        for (h in f.hunks) {
+                            val la = JSONArray()
+                            for (l in h.lines) la.put(JSONObject().put("t", l.type).put("text", l.text).apply { if (l.hl.isNotEmpty()) put("hl", JSONArray(l.hl.map { JSONArray().put(it.first).put(it.second) })) })
+                            ha.put(JSONObject().put("os", h.oldStart).put("ns", h.newStart).put("tr", h.truncated).put("lines", la))
+                        }
+                        fo.put("hunks", ha); fa.put(fo)
+                    }
+                    o.put("files", fa)
+                }
                 is Item.Review -> { o.put("c", "r"); o.put("key", it.key); o.put("verdict", it.verdict); o.put("text", it.text) }
                 is Item.Note -> { o.put("c", "n"); o.put("key", it.key); o.put("text", it.text); o.put("bad", it.bad) }
                 is Item.Output -> { o.put("c", "o"); o.put("key", it.key); o.put("text", it.text); o.put("err", it.err) }
@@ -664,7 +745,7 @@ private object TranscriptCache {
                 "t" -> Item.Tool(
                     key = key, toolId = o.optString("tid"), nested = o.optBoolean("nest"), name = o.optString("name"),
                     summary = o.optString("sum"), result = if (o.isNull("res")) null else o.optString("res"),
-                    isError = o.optBoolean("err"), durationMs = o.optLong("dur"), preparing = o.optBoolean("prep"),
+                    isError = o.optBoolean("err"), durationMs = o.optLong("dur"), argsJson = o.optString("args"), suppressed = o.optBoolean("sup"), preparing = o.optBoolean("prep"),
                     review = o.optJSONObject("rev")?.let { r -> Item.Review(r.optString("rkey"), r.optString("verdict"), r.optString("text")) },
                 )
                 "q" -> Item.Ask(
@@ -673,6 +754,22 @@ private object TranscriptCache {
                     answer = if (o.isNull("ans")) null else o.optString("ans"),
                 )
                 "s" -> Item.SideChat(key, o.optString("id"), text)
+                "ef" -> Item.EditedFiles(key, (0 until (o.optJSONArray("files")?.length() ?: 0)).map { fi ->
+                    val fo = o.optJSONArray("files").getJSONObject(fi)
+                    EditedFile(
+                        path = fo.optString("path"), additions = fo.optInt("add"), deletions = fo.optInt("del"),
+                        hunks = (0 until (fo.optJSONArray("hunks")?.length() ?: 0)).map { hi ->
+                            val ho = fo.optJSONArray("hunks").getJSONObject(hi)
+                            EditedHunk(
+                                oldStart = ho.optInt("os"), newStart = ho.optInt("ns"), truncated = ho.optBoolean("tr"),
+                                lines = (0 until (ho.optJSONArray("lines")?.length() ?: 0)).map { li ->
+                                    val lo = ho.optJSONArray("lines").getJSONObject(li)
+                                    EditedLine(lo.optString("t"), lo.optString("text"), lo.optJSONArray("hl")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { p -> p.optInt(0) to p.optInt(1) } } } ?: emptyList())
+                                },
+                            )
+                        },
+                    )
+                }, o.optBoolean("summary"))
                 "r" -> Item.Review(key, o.optString("verdict"), text)
                 "n" -> Item.Note(key, text, o.optBoolean("bad"))
                 "o" -> Item.Output(key, text, o.optBoolean("err"))
@@ -886,6 +983,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     var showSlashHelp by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) } // the rename dialog, opened by tapping the title
     var forkTarget by remember { mutableStateOf<Item.Assistant?>(null) } // the fork icon opens this dialog first; the fork runs only on confirm
+    var revertTarget by remember { mutableStateOf<Item.User?>(null) } // the undo arrow opens this dialog first; the rewind runs only on confirm
     val snackbar = remember { SnackbarHostState() }
     // The chat's real approval method + effort. Bionic reports them through a driver probe (a node
     // one-shot, seconds), so the dialog seeds from the last probe's cache and refreshes behind it;
@@ -1321,7 +1419,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 }
                 items(items.asReversed(), key = { it.key }) { item ->
                     ItemView(
-                        item,
+                        listState = listState,
+                        item = item,
                         answerable = pendingAsk === item,
                         progress = (item as? Item.Tool)?.let { progress[it.toolId] },
                         thinkingLive = busy && item === items.lastOrNull(),
@@ -1352,7 +1451,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         imageCacheDir = context.cacheDir,
                         onOpenVideo = { _, file -> zoomVideo = file },
                         onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
-                        onRevert = { user -> revertUserMessage(user) },
+                        onRevert = { user -> revertTarget = user },
                         onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
                         onForkReply = { forkTarget = it },
                         onQueueEdit = { u ->
@@ -1736,6 +1835,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             onDismiss = { forkTarget = null },
         )
     }
+    // Undo-arrow confirmation: the rewind deletes everything after the message, so a stray tap
+    // must not fire it. Confirm runs the same revertUserMessage as before.
+    revertTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { revertTarget = null },
+            containerColor = Surface,
+            title = { Text("Resend this message?") },
+            text = { Text("The chat rewinds to just before this message and its text goes back into the box to edit and send again. Everything after it is removed.") },
+            confirmButton = { TextButton(onClick = { revertTarget = null; revertUserMessage(target) }) { Text("Resend", color = Red) } },
+            dismissButton = { TextButton(onClick = { revertTarget = null }) { Text("Cancel") } },
+        )
+    }
 }
 
 /** Confirm before branching a reply into a new chat: same red/black house style as the delete dialogs.
@@ -1995,7 +2106,7 @@ object ReadAloud {
 }
 
 @Composable
-private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
+private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
     when (item) {
         is Item.User -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
             if (item.thumbs.isNotEmpty()) {
@@ -2182,8 +2293,9 @@ private fun ItemView(item: Item, answerable: Boolean, progress: String?, thinkin
                 }
             }
         }
+        is Item.EditedFiles -> EditedFilesBlock(item, listState = listState, onHeightChange = onHeightChange, onBlockShift = onBlockShift)
         is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift)
-        is Item.Tool -> if (!isHiddenViewImages(item)) ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
+        is Item.Tool -> if (!isHiddenViewImages(item) && !item.suppressed) ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer, onBlockShift = onBlockShift)
         // Compact single-line chip: the old two-line card took ~48dp per side chat and three of
         // them crowded out the transcript. One row: small icon, "Side Chat" tag, title, chevron.
@@ -2471,6 +2583,11 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     // Tool results often arrive as ONE long JSON line, so clip by line count AND by
     // character count at level 1; level 2 shows everything.
     val long = !running && (lines.size > TOOL_PREVIEW_LINES || fullText.length > TOOL_PREVIEW_CHARS)
+    // Every tool that carries args opens as Request (the args JSON) / Response (result) tabs,
+    // instead of the summary + deep-view levels. Tools with no recorded args (older history)
+    // fall back to the level model.
+    val isTabTool = item.argsJson.isNotBlank()
+    var shellTab by rememberSaveable(item.key) { mutableStateOf(0) } // 0 = Request, 1 = Response
     val turn by animateFloatAsState(if (level == 0) 0f else 90f, label = "chevron")
     Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp)) {
         // Header tap toggles the row open (level 1) / closed (level 0). The chevron shows
@@ -2491,7 +2608,15 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
         // Tapping the header opens level 1 (live progress while running, command when done);
         // tapping the grey body toggles the deep view (level 1 <-> 2); it never closes the row.
         if (level >= 1) {
-            Column(Modifier.fillMaxWidth().clickable(enabled = !running && level >= 1) { anchor.arm(); level = if (level == 2) 1 else 2; onHeightChange() }) {
+            Column(Modifier.fillMaxWidth().clickable(enabled = !running && !isTabTool && level >= 1) { anchor.arm(); level = if (level == 2) 1 else 2; onHeightChange() }) {
+                if (isTabTool) {
+                    live.review?.let { ReviewLine(it) }
+                    ShellRequestResponse(
+                        argsJson = item.argsJson, running = running, isError = live.isError,
+                        progress = live.progress, response = fullText, tab = shellTab,
+                        onTab = { anchor.arm(); shellTab = it; onHeightChange() },
+                    )
+                } else {
                 if (level == 1 && live.summary.isNotBlank()) {
                     Row(Modifier.padding(start = 18.dp)) {
                         Text("⎿  ", color = Gray, fontFamily = Mono, fontSize = 12.sp)
@@ -2533,6 +2658,270 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
                             fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp,
                         )
                     }
+                }
+                }
+            }
+        }
+    }
+}
+
+private fun prettyJson(raw: String): String = runCatching { org.json.JSONObject(raw).toString(2) }.getOrDefault(raw)
+
+private fun highlightJson(pretty: String): AnnotatedString = buildAnnotatedString {
+    val keyRe = Regex("^(\\s*)\"((?:\\\\.|[^\"])*)\"(\\s*:\\s*)(.*)$")
+    pretty.lineSequence().forEachIndexed { i, line ->
+        if (i > 0) append("\n")
+        val m = keyRe.matchEntire(line)
+        if (m != null) {
+            withStyle(SpanStyle(color = Gray)) { append(m.groupValues[1]) }
+            withStyle(SpanStyle(color = Color(0xFFE8A87C))) { append("\"" + m.groupValues[2] + "\"") }
+            withStyle(SpanStyle(color = Gray)) { append(m.groupValues[3]) }
+            val v = m.groupValues[4]
+            when {
+                v.startsWith("\"") -> withStyle(SpanStyle(color = Green)) { append(v) }
+                v.firstOrNull()?.isDigit() == true || v.startsWith("-") -> withStyle(SpanStyle(color = Color(0xFF7EC8E3))) { append(v) }
+                v in setOf("true", "false", "null") -> withStyle(SpanStyle(color = Color(0xFFC792EA))) { append(v) }
+                else -> withStyle(SpanStyle(color = Gray)) { append(v) }
+            }
+        } else {
+            val t = line.trim()
+            when {
+                t.startsWith("\"") -> withStyle(SpanStyle(color = Green)) { append(line) }
+                t.firstOrNull()?.isDigit() == true -> withStyle(SpanStyle(color = Color(0xFF7EC8E3))) { append(line) }
+                else -> withStyle(SpanStyle(color = Gray)) { append(line) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShellRequestResponse(argsJson: String, running: Boolean, isError: Boolean, progress: String?, response: String, tab: Int, onTab: (Int) -> Unit) {
+    Column(Modifier.padding(start = 18.dp, top = 2.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Request", "Response").forEachIndexed { i, label ->
+                Box(
+                    Modifier.clip(RoundedCornerShape(14.dp)).background(if (tab == i) SurfaceHigh else Color.Transparent)
+                        .clickable { onTab(i) }.padding(horizontal = 14.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) { Text(label, color = if (tab == i) OffWhite else Gray, fontSize = 13.sp, fontWeight = if (tab == i) FontWeight.Medium else FontWeight.Normal) }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        if (tab == 0) {
+            SelectionContainer { Text(highlightJson(prettyJson(argsJson)), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp) }
+        } else {
+            val body = when {
+                running && !progress.isNullOrBlank() -> {
+                    val tail = cleanTerminal(progress).trimEnd().lines()
+                    (if (tail.size > LIVE_LINES) listOf("\u2026 ${tail.size - LIVE_LINES} earlier lines") else emptyList<String>()).plus(tail.takeLast(LIVE_LINES)).joinToString("\n")
+                }
+                running -> "Running\u2026 no output yet"
+                response.isBlank() -> if (isError) "Failed" else "(no output)"
+                else -> response
+            }
+            SelectionContainer { Text(body, color = if (isError) Red.copy(alpha = 0.9f) else Gray, fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp) }
+        }
+    }
+}
+
+// Insert zero-width spaces after path separators so the expanded full path wraps only
+// at segment boundaries, never mid-segment ("proj" / "ects").
+private fun breakAtSeparators(path: String): String {
+    val sb = StringBuilder(path.length + 8)
+    for (c in path) {
+        sb.append(c)
+        if (c == '\\' || c == '/') sb.append('\u200B')
+    }
+    return sb.toString()
+}
+
+// Shortened one-liner for an edited-file row: keep the root (C:\Users\Kyle) and the
+// parent folder + filename, collapse the middle segments to \u2026. Tapping the path
+// reveals the full directory instead.
+private fun middleTruncate(path: String): String {
+    val sep = if ('\\' in path) '\\' else '/'
+    val parts = path.split(sep)
+    if (parts.size <= 5) return path
+    return (parts.take(3) + "\u2026" + parts.takeLast(2)).joinToString(sep.toString())
+}
+
+/** "Edited files" card: one row per changed file (+adds / -dels); tapping a row expands the
+ *  diff with line numbers and green/red row tinting, like the desktop's edit summary. */
+@Composable
+private fun EditedFilesBlock(item: Item.EditedFiles, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Unit = {}) {
+    Surface(Modifier.fillMaxWidth().padding(vertical = 4.dp), color = Surface, shape = RoundedCornerShape(10.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Edited files", color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
+            // Each row owns its anchor on its own animating Column (like ToolBlock): a
+            // card-level anchor on the Surface did not track the row's collapse, so closing
+            // a diff scrolled the screen away from the row instead of holding it in place.
+            item.files.forEach { EditedFileRow(item.key + it.path, it, listState, onHeightChange, onBlockShift) }
+        }
+    }
+}
+
+private val diffKeywords = setOf(
+    "const", "let", "var", "function", "return", "if", "else", "for", "while", "do", "switch", "case", "break", "continue",
+    "import", "export", "from", "default", "class", "extends", "new", "delete", "typeof", "instanceof", "in", "of", "try", "catch",
+    "finally", "throw", "async", "await", "yield", "true", "false", "null", "undefined", "this", "super", "static", "get", "set",
+    "val", "fun", "object", "when", "is", "as", "data", "sealed", "interface", "package", "private", "public", "protected",
+    "internal", "override", "suspend", "type", "enum", "namespace", "declare", "readonly", "abstract", "void",
+)
+private val diffTokenRe = Regex("//.*|/\\*.*?\\*/|/\\*.*|'[^'\\\\]*'|\"[^\"\\\\]*\"|`[^`]*`|\\b0[xX][0-9a-fA-F]+\\b|\\b\\d+(?:\\.\\d+)?\\b|[A-Za-z_$][A-Za-z0-9_$]*|\\s+|.", RegexOption.DOT_MATCHES_ALL)
+
+/** Diff line with Bionic's rainbow code palette: keywords red, variables yellow,
+ *  function/builtin names purple, strings green, numbers orange, operators blue,
+ *  comments muted green-gray, plain punctuation gray. Under the word-highlight
+ *  backgrounds for changed tokens; a range that straddles a token splits it. */
+private fun diffLineAnnotated(line: EditedLine): AnnotatedString {
+    val bg = if (line.type == "add") Green.copy(alpha = 0.35f) else Red.copy(alpha = 0.35f)
+    // KDoc continuation lines (" * ...") are comment text even though they do not
+    // start with // or /*; without this their words highlight as keywords/variables.
+    val isKdocLine = line.text.trimStart().startsWith("* ")
+    val toks = diffTokenRe.findAll(line.text).map { Triple(it.range.first, it.range.last + 1, it.value) }.toList()
+    val isIdent = { s: String -> s.firstOrNull()?.isLetter() == true || s.startsWith("_") || s.startsWith("$") }
+    fun significant(i: Int, step: Int): String? {
+        var j = i + step
+        while (j in toks.indices && toks[j].third.isNotBlank()) j += step
+        return toks.getOrNull(j)?.third
+    }
+    fun syntax(i: Int): Color {
+        val tok = toks[i].third
+        return when {
+            isKdocLine || tok.startsWith("//") || tok.startsWith("/*") -> Color(0xFF6A9955)
+            tok.first() == '\'' || tok.first() == '"' || tok.first() == '`' -> Color(0xFF98C379)
+            tok.first().isDigit() -> Color(0xFFD19A66)
+            tok in diffKeywords -> Color(0xFFE06C75)
+            isIdent(tok) -> if (significant(i, 1) == "(" || significant(i, -1) in setOf("class", "interface", "enum", "type", "extends", "implements", "new")) Color(0xFFC678DD) else Color(0xFFE5C07B)
+            tok.first() in "=<>!+-*/%&|^~?" -> Color(0xFF61AFEF)
+            tok.isNotBlank() -> Color(0xFF808080)
+            else -> OffWhite
+        }
+    }
+    // Merge highlight ranges separated only by whitespace, so adjacent changed words
+    // highlight as one continuous span instead of individual words with gaps.
+    val mergedHl = mutableListOf<Pair<Int, Int>>()
+    for ((hs, he) in line.hl.sortedBy { it.first }) {
+        val last = mergedHl.lastOrNull()
+        if (last != null && hs >= last.second && line.text.substring(last.second, hs).isNotBlank().not()) {
+            mergedHl[mergedHl.lastIndex] = last.first to maxOf(last.second, he)
+        } else mergedHl += hs to he
+    }
+    return buildAnnotatedString {
+        var pos = 0
+        fun emit(s: Int, e: Int, syntax: Color) {
+            var cur = s
+            for ((hs, he) in mergedHl) {
+                val a = maxOf(cur, hs)
+                val b = minOf(e, he)
+                if (a < b) {
+                    if (cur < a) withStyle(SpanStyle(color = syntax)) { append(line.text.substring(cur, a)) }
+                    withStyle(SpanStyle(color = syntax, background = bg)) { append(line.text.substring(a, b)) }
+                    cur = b
+                }
+            }
+            if (cur < e) withStyle(SpanStyle(color = syntax)) { append(line.text.substring(cur, e)) }
+        }
+        for (i in toks.indices) {
+            if (toks[i].first < pos) continue
+            if (toks[i].first > pos) emit(pos, toks[i].first, OffWhite)
+            emit(toks[i].first, toks[i].second, syntax(i))
+            pos = toks[i].second
+        }
+        if (pos < line.text.length) emit(pos, line.text.length, OffWhite)
+    }
+}
+
+@Composable
+private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Unit = {}) {
+    var expanded by rememberSaveable(key) { mutableStateOf(false) }
+    var pathExpanded by rememberSaveable(key) { mutableStateOf(false) }
+    val anchor = rememberBlockAnchor(onBlockShift)
+    val scope = rememberCoroutineScope()
+    var colHeight by remember(key) { mutableIntStateOf(0) }
+    val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
+    // Collapsing at the bottom anchor cannot be compensated: the anchor's negative shift
+    // (scroll toward the list start) is clamped at offset 0, so the header drifts down by
+    // the whole diff height, off-screen. Pre-scroll away from the anchor by the row's
+    // current height first, then collapse: the anchor's shift has room and the header
+    // ends where it started. Expanding needs no pre-scroll (its shift goes the other way).
+    fun collapseDiff() {
+        anchor.arm(); onHeightChange()
+        val ls = listState
+        if (ls != null && expanded && ls.firstVisibleItemIndex == 0 && colHeight > 0) {
+            scope.launch { ls.dispatchRawDelta(colHeight.toFloat()); expanded = false }
+        } else expanded = !expanded
+    }
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).onGloballyPositioned { colHeight = it.size.height }.animateContentSize()) {
+        Row(
+            Modifier.fillMaxWidth().clickable { collapseDiff() }.padding(vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, if (expanded) "Collapse diff" else "Show diff", tint = Gray, modifier = Modifier.size(16.dp).rotate(turn))
+            // Shortened one-liner by default; tapping the path itself reveals the full
+            // directory (the child clickable consumes the tap, so the diff stays closed).
+            // Tapping the chevron / counts toggles the diff as before.
+            Text(
+                if (pathExpanded) breakAtSeparators(file.path) else middleTruncate(file.path),
+                color = OffWhite, fontSize = 12.sp, fontFamily = Mono,
+                maxLines = if (pathExpanded) 6 else 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).clickable {
+                    anchor.arm(); onHeightChange()
+                    val ls = listState
+                    if (ls != null && pathExpanded && ls.firstVisibleItemIndex == 0 && colHeight > 0) {
+                        scope.launch { ls.dispatchRawDelta(colHeight.toFloat()); pathExpanded = false }
+                    } else pathExpanded = !pathExpanded
+                },
+            )
+            Text("+${file.additions}", color = Green, fontSize = 12.sp, fontFamily = Mono)
+            Text("-${file.deletions}", color = Red, fontSize = 12.sp, fontFamily = Mono)
+        }
+        if (expanded) {
+            Column(Modifier.fillMaxWidth().background(Black.copy(alpha = 0.35f), RoundedCornerShape(8.dp)).padding(vertical = 6.dp)) {
+                // Next line number after the previous hunk, per file; the gap before the
+                // next hunk is the skipped (unchanged) range, shown as a Bionic-style bar.
+                var prevEndOld = -1
+                var prevEndNew = -1
+                file.hunks.forEach { hunk ->
+                    // oldStart/newStart mark the first CHANGED line, but the hunk leads with
+                    // context lines. Start the counters before those so every gutter number is
+                    // the line's real number in its file (ctx lines advance both counters).
+                    val beforeCount = hunk.lines.takeWhile { it.type == "ctx" || it.type == "eq" }.count()
+                    val firstNew = (hunk.newStart - beforeCount).coerceAtLeast(1)
+                    val firstOld = (hunk.oldStart - beforeCount).coerceAtLeast(1)
+                    if (prevEndOld >= 0 && hunk.newStart > 0 && hunk.oldStart > 0) {
+                        val skipped = minOf(firstOld - prevEndOld, firstNew - prevEndNew)
+                        if (skipped > 0) {
+                            Surface(Modifier.fillMaxWidth().padding(vertical = 2.dp), color = Gray.copy(alpha = 0.25f), shape = RoundedCornerShape(6.dp)) {
+                                Text("$skipped unmodified line${if (skipped == 1) "" else "s"}", color = OffWhite.copy(alpha = 0.75f), fontSize = 11.sp, fontFamily = Mono, modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                            }
+                        }
+                    }
+                    var newNo = firstNew
+                    var oldNo = firstOld
+                    hunk.lines.forEach { line ->
+                        // Unlocated hunk (both starts 0): blank gutter, not a fake 1, 2, 3.
+                        val num = if (hunk.newStart == 0 && hunk.oldStart == 0) 0 else when (line.type) {
+                            "add" -> newNo.also { newNo++ }
+                            "del" -> oldNo.also { oldNo++ }
+                            else -> newNo.also { newNo++; oldNo++ }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().background(when (line.type) {
+                                "add" -> Green.copy(alpha = 0.14f)
+                                "del" -> Red.copy(alpha = 0.14f)
+                                else -> Color.Transparent
+                            }),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(if (num > 0) num.toString() else "", color = Gray, fontFamily = Mono, fontSize = 11.sp, textAlign = TextAlign.End, modifier = Modifier.width(36.dp).padding(end = 8.dp))
+                            SelectionContainer {
+                                Text(diffLineAnnotated(line), fontFamily = Mono, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    if (hunk.truncated) Text("\u2026 diff truncated", color = Gray, fontFamily = Mono, fontSize = 11.sp, modifier = Modifier.padding(start = 44.dp, top = 2.dp))
+                    prevEndOld = oldNo; prevEndNew = newNo
                 }
             }
         }

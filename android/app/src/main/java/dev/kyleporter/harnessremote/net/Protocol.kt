@@ -154,7 +154,19 @@ data class BridgeEvent(
     val cid: String = "",
     /** Bridge session id of a side chat branched off this chat (only for kind "sidechat"). */
     val sideChat: String = "",
+    /** Tool call arguments as JSON (kind "tool" only), for the Request tab. */
+    val args: String = "",
+    /** Files changed by an edit tool call (only for kind "edited"); the bridge rebuilds the diff. */
+    val editedFiles: List<EditedFile> = emptyList(),
 )
+
+/** One diff line: "ctx" (unchanged), "del" (removed) or "add" (new). `hl` holds char
+ *  ranges [start, end) of the tokens that differ within a partially edited line, for the
+ *  brighter intra-line highlight on top of the row tint. */
+data class EditedLine(val type: String, val text: String, val hl: List<Pair<Int, Int>> = emptyList())
+/** A contiguous changed region; 0 start = the new text could not be located in the file. */
+data class EditedHunk(val oldStart: Int, val newStart: Int, val truncated: Boolean, val lines: List<EditedLine>)
+data class EditedFile(val path: String, val additions: Int, val deletions: Int, val hunks: List<EditedHunk>)
 
 data class ModelInfo(val provider: String, val name: String, val params: String, val vision: Boolean = false)
 
@@ -358,12 +370,30 @@ fun parseEvent(o: JSONObject) = BridgeEvent(
     interrupt = o.optBoolean("interrupt"),
     thumbs = o.optJSONArray("thumbs").strings(),
     parent = o.str("parent"),
-    files = o.optJSONArray("files").strings(),
+    files = o.optJSONArray("files")?.let { if (it.length() > 0 && it.opt(0) is String) it.strings() else emptyList() } ?: emptyList(),
+    // "edited" = one edit call; "turnsummary" = the bridge's start-of-turn -> end-of-turn
+    // diff per file, emitted at agent_settled (client-side summing double-counted overlaps).
+    editedFiles = if (o.str("kind") == "edited" || o.str("kind") == "turnsummary") o.optJSONArray("files").mapObjects(::parseEditedFile) else emptyList(),
     fileSizes = o.optJSONArray("fileSizes").let { a -> if (a == null) emptyList() else (0 until a.length()).map { a.optLong(it) } },
     photos = o.optJSONArray("photos").strings(),
     entryId = o.str("entryId"),
     cid = o.str("cid"),
     sideChat = o.str("sideChat"),
+    args = o.str("args"),
+)
+
+fun parseEditedFile(o: JSONObject) = EditedFile(
+    path = o.str("path"),
+    additions = o.optInt("additions"),
+    deletions = o.optInt("deletions"),
+    hunks = o.optJSONArray("hunks").mapObjects { h ->
+        EditedHunk(
+            oldStart = h.optInt("oldStart"),
+            newStart = h.optInt("newStart"),
+            truncated = h.optBoolean("truncated"),
+            lines = h.optJSONArray("lines").mapObjects { l -> EditedLine(l.str("t"), l.str("text"), l.optJSONArray("hl")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optJSONArray(i)?.let { p -> p.optInt(0) to p.optInt(1) } } } ?: emptyList()) },
+        )
+    },
 )
 
 fun parseEvents(a: JSONArray?) = a.mapObjects(::parseEvent)

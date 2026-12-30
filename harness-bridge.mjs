@@ -1227,6 +1227,344 @@ function toolSummary(args) {
   return text.length > 2000 ? `${text.slice(0, 2000)}…` : text;
 }
 
+// Rebuild a real line diff for an edit_file_tool / replace_file call from the call's own
+// arguments plus the file on disk. The pre-edit file is reconstructed by reverting the
+// edits in reverse order, then a Myers diff (common prefix/suffix trimmed first) between
+// old and new lines gives true changed lines only. The old code counted every line of
+// replace_from / replace_to as deleted/added, over-counting blocks that contained
+// unchanged lines (mobile said +25/-7 where Bionic's diff said +20/-2) and dumping
+// whole replaced blocks as red/green. Works for live calls and history replay alike:
+// Bionic's tool result carries no diff (gap-bar test edit).
+const EDIT_TOOLS = new Set(['edit_file_tool', 'replace_file']);
+const EDIT_CTX = 3, EDIT_MAX_LINES = 240;
+
+function cappedHunks(hunks) {
+  let n = 0;
+  for (const h of hunks) {
+    if (n + h.lines.length > EDIT_MAX_LINES) { h.lines = h.lines.slice(0, Math.max(0, EDIT_MAX_LINES - n)); h.truncated = true; break; }
+    n += h.lines.length;
+  }
+  return hunks;
+}
+
+// Exact minimal diff via Hirschberg's linear-space LCS divide-and-conquer. The
+// function name is kept for callers; the algorithm is LCS-based, not Myers.
+// Splitting a on its midpoint and finding the b-split that maximizes
+// LCS(a[:mid], b[:k]) + LCS(a[mid:], b[k:]) yields a minimal edit script.
+// O(N*M) time, O(M) memory; prefix/suffix trimming in diffLines keeps the
+// middle small for typical edits, and wordHighlight only ever sees short lines.
+// Returns [{t:'eq'|'del'|'add', text}].
+function diffLinesMyers(a, b) {
+  const ops = [];
+  hirschberg(a, 0, a.length, b, 0, b.length, ops);
+  return ops;
+}
+
+// LCS lengths between a[a0:a1] and b[b0:b1] against every prefix of b (forward)
+// or every suffix of b (reverse). Result length is (b1-b0)+1.
+function lcsRow(a, a0, a1, b, b0, b1, reverse) {
+  const m = b1 - b0;
+  let prev = new Int32Array(m + 1);
+  let cur = new Int32Array(m + 1);
+  for (let i = a0; i < a1; i++) {
+    const ai = reverse ? a[a1 - 1 - (i - a0)] : a[i];
+    cur[0] = 0;
+    for (let j = 0; j < m; j++) {
+      const bj = reverse ? b[b1 - 1 - j] : b[b0 + j];
+      cur[j + 1] = ai === bj ? prev[j] + 1 : Math.max(prev[j + 1], cur[j]);
+    }
+    [prev, cur] = [cur, prev];
+  }
+  return prev;
+}
+
+function hirschberg(a, a0, a1, b, b0, b1, ops) {
+  while (a0 < a1 && b0 < b1 && a[a0] === b[b0]) { ops.push({ t: 'eq', text: a[a0] }); a0++; b0++; }
+  if (a0 >= a1) { while (b0 < b1) ops.push({ t: 'add', text: b[b0++] }); return; }
+  if (b0 >= b1) { while (a0 < a1) ops.push({ t: 'del', text: a[a0++] }); return; }
+  const suffix = [];
+  while (a1 > a0 && b1 > b0 && a[a1 - 1] === b[b1 - 1]) { suffix.push({ t: 'eq', text: a[a1 - 1] }); a1--; b1--; }
+  if (a0 >= a1) { while (b0 < b1) ops.push({ t: 'add', text: b[b0++] }); }
+  else if (b0 >= b1) { while (a0 < a1) ops.push({ t: 'del', text: a[a0++] }); }
+  else hirschbergInner(a, a0, a1, b, b0, b1, ops);
+  for (let i = suffix.length - 1; i >= 0; i--) ops.push(suffix[i]);
+}
+
+function hirschbergInner(a, a0, a1, b, b0, b1, ops) {
+  if (a1 - a0 === 1) {
+    // Match the single a line with its first occurrence in b, if any.
+    const idx = b.slice(b0, b1).indexOf(a[a0]);
+    if (idx < 0) {
+      ops.push({ t: 'del', text: a[a0] });
+      for (let j = b0; j < b1; j++) ops.push({ t: 'add', text: b[j] });
+    } else {
+      for (let j = b0; j < b0 + idx; j++) ops.push({ t: 'add', text: b[j] });
+      ops.push({ t: 'eq', text: a[a0] });
+      for (let j = b0 + idx + 1; j < b1; j++) ops.push({ t: 'add', text: b[j] });
+    }
+    return;
+  }
+  const mid = (a0 + a1) >> 1;
+  const fwd = lcsRow(a, a0, mid, b, b0, b1, false);
+  const rev = lcsRow(a, mid, a1, b, b0, b1, true);
+  let best = -1, bestK = 0;
+  for (let k = 0; k <= b1 - b0; k++) {
+    const score = fwd[k] + rev[b1 - b0 - k];
+    if (score > best) { best = score; bestK = k; }
+  }
+  hirschberg(a, a0, mid, b, b0, b0 + bestK, ops);
+  hirschberg(a, mid, a1, b, b0 + bestK, b1, ops);
+}
+
+// Full line diff with common prefix/suffix trimmed so the LCS search only runs
+// on the changed middle. Returns ops or null (caller falls back to the naive block dump).
+function diffLines(oldLines, newLines) {
+  const N = oldLines.length, M = newLines.length;
+  let p = 0;
+  while (p < N && p < M && oldLines[p] === newLines[p]) p++;
+  let s = 0;
+  while (s < N - p && s < M - p && oldLines[N - 1 - s] === newLines[M - 1 - s]) s++;
+  const midOld = oldLines.slice(p, N - s), midNew = newLines.slice(p, M - s);
+  const midOps = diffLinesMyers(midOld, midNew);
+  if (midOps == null) return null;
+  return [...oldLines.slice(0, p).map((text) => ({ t: 'eq', text })), ...midOps, ...oldLines.slice(N - s).map((text) => ({ t: 'eq', text }))];
+}
+
+// Group diff ops into hunks: maximal runs of changes expanded by EDIT_CTX equal lines,
+// merged when expansions touch. oldStart/newStart = line number (1-based) of the first
+// changed op in each file, which is what the phone's renderer expects.
+function hunksFromOps(ops) {
+  const regions = [];
+  ops.forEach((op, i) => {
+    if (op.t === 'eq') return;
+    const start = Math.max(0, i - EDIT_CTX), end = Math.min(ops.length - 1, i + EDIT_CTX);
+    const last = regions[regions.length - 1];
+    if (last && start <= last[1] + 1) last[1] = Math.max(last[1], end);
+    else regions.push([start, end]);
+  });
+  if (!regions.length) return [];
+  const oldIdx = new Array(ops.length), newIdx = new Array(ops.length);
+  let oi = 0, ni = 0;
+  ops.forEach((op, i) => { oldIdx[i] = oi; newIdx[i] = ni; if (op.t !== 'add') oi++; if (op.t !== 'del') ni++; });
+  const hunks = regions.map(([start, end]) => {
+    const ci = ops.slice(start, end + 1).findIndex((op) => op.t !== 'eq') + start;
+    return {
+      oldStart: oldIdx[ci] + 1,
+      newStart: newIdx[ci] + 1,
+      lines: ops.slice(start, end + 1).map((op) => ({ t: op.t, text: op.text })),
+    };
+  });
+  // Intra-line word highlighting: pair del/add lines within each change run and mark the
+  // tokens that actually differ, so a partially edited line highlights only the changed
+  // words on top of the row tint (like Bionic's diff).
+  for (const hunk of hunks) {
+    let run = [];
+    const flush = () => {
+      const dels = run.filter((l) => l.t === 'del');
+      const adds = run.filter((l) => l.t === 'add');
+      // Pair del/add lines by position (zip), exactly like Bionic's diff: the i-th removed
+      // line is word-diffed against the i-th added line. Leftover dels/adds (counts differ)
+      // stay unpaired and get no word highlight. Best-overlap pairing was tried and rejected:
+      // it re-pairs lines Bionic keeps apart (e.g. a dropped line vs the following return),
+      // so the phone's highlights diverged from Bionic's.
+      const pairs = Math.min(dels.length, adds.length);
+      for (let i = 0; i < pairs; i++) {
+        const hl = wordHighlight(dels[i].text, adds[i].text);
+        if (hl) { if (hl.del.length) dels[i].hl = hl.del; if (hl.add.length) adds[i].hl = hl.add; }
+      }
+      run = [];
+    };
+    for (const line of hunk.lines) {
+      if (line.t === 'eq' || line.t === 'ctx') flush();
+      else run.push(line);
+    }
+    flush();
+  }
+  return hunks;
+}
+
+// Split a line into tokens (word runs, whitespace runs, single punctuation chars), each
+// with its char offsets, for intra-line word highlighting.
+function tokenizeLine(text) {
+  const toks = [];
+  const re = /[A-Za-z0-9_]+|\s+|./g;
+  let m;
+  while ((m = re.exec(text)) !== null) toks.push({ text: m[0], start: m.index, end: m.index + m[0].length });
+  return toks;
+}
+
+// Char ranges [start,end) that differ between two paired del/add lines, via a token-level
+// Myers diff. Returns {del: ranges, add: ranges} or null when highlighting doesn't apply.
+function wordHighlight(oldText, newText) {
+  const a = tokenizeLine(oldText), b = tokenizeLine(newText);
+  if (!a.length || !b.length || a.length > 200 || b.length > 200) return null;
+  const ops = diffLinesMyers(a.map((t) => t.text), b.map((t) => t.text));
+  if (!ops) return null;
+  const del = [], add = [];
+  let ai = 0, bi = 0;
+  for (const op of ops) {
+    if (op.t === 'del') { del.push([a[ai].start, a[ai].end]); ai++; }
+    else if (op.t === 'add') { add.push([b[bi].start, b[bi].end]); bi++; }
+    else { ai++; bi++; }
+  }
+  return (del.length || add.length) ? { del, add } : null;
+}
+
+// Reconstruct the file as it was before `edits` by reverting them in reverse order.
+// Validated by re-applying forward: the result must reproduce the file on disk exactly.
+// Returns the old content, or null if any revert / validation fails. The fast path takes
+// the first occurrence of each block; when a block's text appears more than once (common
+// in generated boilerplate), that pick can be the wrong one and validation fails, so fall
+// back to a backtracking search over occurrences instead of giving up (and dumping the
+// whole block naively, which inflated +N/-N counts).
+function reconstructBefore(current, edits) {
+  const norm = (s) => s.replace(/\r\n?/g, '\n');
+  const pairs = [];
+  for (const e of edits) {
+    if (!e || typeof e.replace_from !== 'string' || typeof e.replace_to !== 'string') return null;
+    pairs.push([norm(e.replace_from), norm(e.replace_to)]);
+  }
+  const forwardOk = (old) => {
+    let fwd = old;
+    for (const [from, to] of pairs) {
+      const idx = fwd.indexOf(from);
+      if (idx < 0) return false;
+      fwd = fwd.slice(0, idx) + to + fwd.slice(idx + from.length);
+    }
+    return fwd === current;
+  };
+  let old = current, ok = true;
+  for (let i = pairs.length - 1; i >= 0; i--) {
+    const idx = old.indexOf(pairs[i][1]);
+    if (idx < 0) { ok = false; break; }
+    old = old.slice(0, idx) + pairs[i][0] + old.slice(idx + pairs[i][1].length);
+  }
+  if (ok && forwardOk(old)) return old;
+  // Backtrack over occurrences: revert pairs in reverse, trying every occurrence of
+  // replace_to, then re-apply forward (also over occurrences) to confirm the candidate.
+  let budget = 20000;
+  const forwardSearch = (text, i) => {
+    if (i >= pairs.length) return text === current;
+    if (--budget < 0) return false;
+    let start = 0;
+    while (true) {
+      const idx = text.indexOf(pairs[i][0], start);
+      if (idx < 0) return false;
+      if (forwardSearch(text.slice(0, idx) + pairs[i][1] + text.slice(idx + pairs[i][0].length), i + 1)) return true;
+      start = idx + 1;
+    }
+  };
+  const revertSearch = (i, text) => {
+    if (i < 0) return forwardSearch(text, 0) ? text : null;
+    if (--budget < 0) return null;
+    let start = 0;
+    while (true) {
+      const idx = text.indexOf(pairs[i][1], start);
+      if (idx < 0) return null;
+      const r = revertSearch(i - 1, text.slice(0, idx) + pairs[i][0] + text.slice(idx + pairs[i][1].length));
+      if (r != null) return r;
+      start = idx + 1;
+    }
+  };
+  return revertSearch(pairs.length - 1, current);
+}
+
+// Fallback when reconstruction / diff fails: the old naive block dump (every line of
+// replace_from counts as deleted, every line of replace_to as added).
+function buildEditedFilesNaive(args, usedPath, fileLines) {
+  let additions = 0, deletions = 0;
+  const hunks = [];
+  for (const edit of args.edits) {
+    if (!edit || typeof edit.replace_from !== 'string' || typeof edit.replace_to !== 'string') continue;
+    const oldLines = edit.replace_from.split('\n'), newLines = edit.replace_to.split('\n');
+    additions += newLines.length; deletions += oldLines.length;
+    let newStart = 0, oldStart = 0, before = [], after = [];
+    if (fileLines) {
+      const idx = fileLines.findIndex((_, i) => fileLines.slice(i, i + newLines.length).join('\n') === edit.replace_to);
+      if (idx >= 0) {
+        newStart = idx + 1;
+        oldStart = idx + 1;
+        before = fileLines.slice(Math.max(0, idx - EDIT_CTX), idx).map((text) => ({ t: 'ctx', text }));
+        after = fileLines.slice(idx + newLines.length, idx + newLines.length + EDIT_CTX).map((text) => ({ t: 'ctx', text }));
+      }
+    }
+    hunks.push({
+      oldStart, newStart,
+      lines: [...before, ...oldLines.map((text) => ({ t: 'del', text })), ...newLines.map((text) => ({ t: 'add', text })), ...after],
+    });
+  }
+  if (additions + deletions === 0) return [];
+  return [{ path: usedPath, additions, deletions, hunks: cappedHunks(hunks) }];
+}
+
+function buildEditedFiles(args, baseDir) {
+  if (!args || typeof args.path !== 'string' || !args.path) return [];
+  let current = null, usedPath = args.path;
+  // Relative paths are relative to the session's working directory, not the bridge's cwd.
+  // Record the resolved path that actually read, so the phone can show the full directory
+  // instead of a bare filename when the tool got a relative path.
+  for (const p of [...(baseDir ? [path.resolve(baseDir, args.path)] : []), args.path, path.resolve(args.path)]) {
+    try { current = fs.readFileSync(p, 'utf8'); usedPath = p; break; } catch {}
+  }
+  if (current != null) current = current.replace(/\r\n?/g, '\n'); // CRLF files would never match replace_to
+  const fileLines = current == null ? null : current.split('\n');
+  if (Array.isArray(args.edits) && args.edits.length) {
+    const before = fileLines ? reconstructBefore(current, args.edits) : null;
+    const ops = before ? diffLines(before.split('\n'), fileLines) : null;
+    if (ops) {
+      const additions = ops.filter((op) => op.t === 'add').length;
+      const deletions = ops.filter((op) => op.t === 'del').length;
+      if (additions + deletions === 0) return [];
+      return [{ path: usedPath, additions, deletions, hunks: cappedHunks(hunksFromOps(ops)) }];
+    }
+    return buildEditedFilesNaive(args, usedPath, fileLines);
+  }
+  if (typeof args.new_content === 'string') {
+    const lines = args.new_content.split('\n');
+    return [{ path: usedPath, additions: lines.length, deletions: 0, hunks: cappedHunks([{ oldStart: 0, newStart: 1, lines: lines.map((text) => ({ t: 'add', text })) }]) }];
+  }
+  return [];
+}
+
+// End-of-turn Edited files summary: one diff per file from its state before the turn's
+// first edit to its state on disk now, reconstructed by reverting ALL of the turn's edits
+// for that file in reverse. Summing the per-edit cards double-counts when edits overlap
+// (the same block rewritten twice), which is why the phone said +129/-104 where the
+// turn-level diff is +67/-42. Paths that cannot be reconstructed exactly (external
+// changes since, or a whole-file replace_file) are skipped rather than guessed.
+function buildTurnSummary(turnEdits, baseDir) {
+  const groups = new Map(); // resolved path -> { usedPath, edits: [] }
+  for (const args of turnEdits) {
+    if (!args || typeof args.path !== 'string' || !args.path || !Array.isArray(args.edits) || !args.edits.length) continue;
+    let usedPath = args.path;
+    for (const p of [...(baseDir ? [path.resolve(baseDir, args.path)] : []), args.path, path.resolve(args.path)]) {
+      try { fs.accessSync(p); usedPath = p; break; } catch {}
+    }
+    const key = path.resolve(usedPath);
+    const g = groups.get(key) ?? { usedPath, edits: [] };
+    g.edits.push(...args.edits);
+    groups.set(key, g);
+  }
+  const files = [];
+  for (const { usedPath, edits } of groups.values()) {
+    let current = null;
+    for (const p of [usedPath, path.resolve(usedPath)]) {
+      try { current = fs.readFileSync(p, 'utf8'); break; } catch {}
+    }
+    if (current == null) continue;
+    current = current.replace(/\r\n?/g, '\n');
+    const before = reconstructBefore(current, edits);
+    if (!before) continue;
+    const ops = diffLines(before.split('\n'), current.split('\n'));
+    if (!ops) continue;
+    const additions = ops.filter((op) => op.t === 'add').length;
+    const deletions = ops.filter((op) => op.t === 'del').length;
+    if (additions + deletions === 0) continue;
+    files.push({ path: usedPath, additions, deletions, hunks: cappedHunks(hunksFromOps(ops)) });
+  }
+  return files;
+}
+
 function contentText(result) {
   return ((result && result.content) || []).filter((c) => c && c.type === 'text').map((c) => c.text).join('\n');
 }
@@ -1251,6 +1589,7 @@ function toolResultText(result) {
 }
 
 // Driver records that carry chat content (not lifecycle or errors).
+// TEST MARKER: highlight-pairing verification round-trip, second pass.
 const BIONIC_SYNC_RECORDS = new Set(['message_update', 'tool_execution_start', 'tool_execution_update', 'tool_execution_end', 'user_message', 'history_loaded', 'attachment']);
 
 // Turns pi's RPC event stream into transcript events.
@@ -1258,6 +1597,8 @@ function piRecordHandler(s, p) {
   p.stream = { kind: null, text: '', ts: 0 };
   p.asks = new Map();
   p.progress = new Map();
+  p.editArgs = new Map(); // toolCallId -> edit tool args, for the Edited files diff on end
+  p.turnEdits = []; // edit args of the current turn, for the end-of-turn summary diff
   // Live tool output (cumulative, stdout and stderr) goes to viewers only; the final result is stored.
   const sendProgress = () => {
     p.progressTimer = null;
@@ -1305,6 +1646,7 @@ function piRecordHandler(s, p) {
     if (s.harness === 'bionic' && BIONIC_SYNC_RECORDS.has(o.type)) s.bionicSyncedAt = Date.now();
     switch (o.type) {
       case 'agent_start':
+        p.turnEdits = [];
         // A new turn with no open question means any earlier question was settled elsewhere: stop "waiting".
         if (s.state !== 'waiting' || !p.asks.size) setState(s, 'running');
         setActivity('waiting', waitingLabel());
@@ -1349,7 +1691,7 @@ function piRecordHandler(s, p) {
         pushEvent(s, { kind: 'sidechat', text: String(o.title || 'Side chat'), sideChat: ns.id, ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts });
         return;
       }
-      case 'user_message': streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
+      case 'user_message': p.turnEdits = []; streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
       case 'user_entry': {
         // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
         // and the driver suppresses its echo. Pin the Bionic entry id onto the newest user event that has
@@ -1375,10 +1717,17 @@ function piRecordHandler(s, p) {
         else if (s.title !== name) { s.title = name; broadcastSessions(); scheduleSave(); markTranscript(s); }
         return;
       }
-      case 'agent_settled':
+      case 'agent_settled': {
         setActivity(null);
         calls.clear();
         streamFlush();
+        // End-of-turn Edited files summary: a single start-of-turn -> now diff per file,
+        // so overlapping rewrites count once (see buildTurnSummary).
+        if (p.turnEdits.length) {
+          const summaryFiles = buildTurnSummary(p.turnEdits, s.cwd);
+          if (summaryFiles.length) pushEvent(s, { kind: 'turnsummary', files: summaryFiles, ts: o.ts });
+        }
+        p.turnEdits = [];
         if (o.aborted) pushEvent(s, { kind: 'status', text: 'Interrupted' });
         p.asks.clear();
         setState(s, 'idle');
@@ -1389,7 +1738,7 @@ function piRecordHandler(s, p) {
           setState(s, 'running');
         } else if (p.restartWhenIdle) quietKill(p);
         maybeSummarize(s);
-        return;
+        return; }
       case 'message_update': {
         const e = o.assistantMessageEvent || {};
         if (e.type === 'text_delta') {
@@ -1424,9 +1773,14 @@ function piRecordHandler(s, p) {
         return;
       }
       case 'tool_execution_start':
+        if (EDIT_TOOLS.has(o.toolName) && o.args) p.editArgs.set(o.toolCallId, o.args);
         if (!o.parentToolCallId) { p.lastTool = o.toolName; p.openTool = { id: o.toolCallId, name: o.toolName }; setActivity('running', `Running ${o.toolName}`); }
         streamFlush();
-        pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), parent: o.parentToolCallId || undefined, ts: o.ts });
+        // Full args as JSON for the phone's Request tab (shell commands); capped so a huge
+        // script argument cannot bloat every event replay.
+        let argsJson = '';
+        try { const j = JSON.stringify(o.args ?? {}); argsJson = j.length > 8000 ? `${j.slice(0, 8000)}…` : j; } catch {}
+        pushEvent(s, { kind: 'tool', toolId: o.toolCallId, tool: o.toolName, text: toolSummary(o.args), args: argsJson, parent: o.parentToolCallId || undefined, ts: o.ts });
         // The arguments preview streamed while the call was written is not output: clear it, so the card
         // says "Running… no output yet" until real output (tool_execution_update) arrives.
         p.progress.delete(o.toolCallId);
@@ -1444,6 +1798,13 @@ function piRecordHandler(s, p) {
         p.progress.delete(o.toolCallId);
         streamFlush();
         pushEvent(s, { kind: 'toolres', toolId: o.toolCallId, tool: o.toolName, isError: !!o.isError, durationMs: o.durationMs || 0, text: toolResultText(o.result), ts: o.ts });
+        const editArgs = p.editArgs.get(o.toolCallId);
+        p.editArgs.delete(o.toolCallId);
+        if (editArgs && !o.isError) {
+          const files = buildEditedFiles(editArgs, s.cwd);
+          if (files.length) pushEvent(s, { kind: 'edited', files, ts: o.ts });
+          if (Array.isArray(editArgs.edits) && editArgs.edits.length) p.turnEdits.push(editArgs);
+        }
         return;
       case 'auto_retry_start':
         setActivity('retry', `Retrying (${o.attempt}/${o.maxAttempts})`);
@@ -4663,3 +5024,13 @@ dialog .row{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 </script>
 </body>
 </html>`;
+
+// DUMMY TEST FUNCTION (temporary, for diff-highlight verification)
+function dummyWidgetConfig() {
+  const widgetName = 'gamma-panel';
+  const maxRetries = 4;
+  const timeoutMs = 3500;
+  const enabled = true;
+  const label = 'Hello again from dummy';
+  return { widgetName, maxRetries, timeoutMs, enabled, label };
+}

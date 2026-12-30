@@ -56,14 +56,29 @@ suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mi
     val safeName = name.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").trim().ifEmpty { "download" }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-            put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        // A same-named file already in Downloads (e.g. a previous build of this APK) makes
+        // MediaProvider fail the insert with "Failed to build unique file" instead of
+        // uniquifying. Clear the old row first; retry with an explicit unique name as
+        // a fallback if the insert still refuses.
+        deleteExistingDownloads(resolver, safeName)
+        var nameToUse = safeName
+        var inserted: Uri? = null
+        var attempt = 0
+        while (inserted == null && attempt < 5) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, nameToUse)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            try {
+                inserted = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            } catch (e: Exception) {
+                nameToUse = uniquifyName(safeName, attempt + 1)
+                attempt++
+            }
         }
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw java.io.IOException("Android would not create the file in Downloads")
+        val uri = inserted ?: throw java.io.IOException("Android would not create the file in Downloads")
         try {
             val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("Could not write to Downloads")
             out.use { o -> sourceFile.inputStream().use { it.copyTo(o, 256 * 1024) } }
@@ -76,6 +91,27 @@ suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mi
     } else {
         saveToDownloadsLegacy(context, safeName, sourceFile, mime)
     }
+}
+
+/** Delete any MediaStore Downloads rows already filed under [name], so a fresh insert
+ *  does not collide with them (see saveToDownloads). */
+private fun deleteExistingDownloads(resolver: android.content.ContentResolver, name: String) {
+    val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND (${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
+    resolver.query(
+        MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf(MediaStore.MediaColumns._ID),
+        selection, arrayOf(name, "Download/", "Download"), null,
+    )?.use { c ->
+        val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+        while (c.moveToNext()) {
+            runCatching { resolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(idCol)), null, null) }
+        }
+    }
+}
+
+private fun uniquifyName(name: String, n: Int): String {
+    val base = name.substringBeforeLast('.', name)
+    val ext = name.substringAfterLast('.', "").let { if (it.isEmpty() || it == name) "" else ".$it" }
+    return "$base ($n)$ext"
 }
 
 @Suppress("DEPRECATION")
