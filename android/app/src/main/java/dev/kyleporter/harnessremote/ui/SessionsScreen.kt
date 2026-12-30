@@ -7,11 +7,13 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
@@ -71,6 +73,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberDrawerState
@@ -84,6 +87,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -102,6 +106,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
@@ -404,7 +409,17 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                         ) { (sel, count) ->
                             Text(if (sel) "$count selected" else client.server.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
-                        AnimatedVisibility(visible = !selecting, enter = fadeIn(tween(160, delayMillis = 90)), exit = fadeOut(tween(90))) {
+                        // Expand/shrink with the fade: a bare fade puts the second line straight
+                        // into the Column, so the title (vertically centred in the bar) hopped
+                        // half a line the moment the mode changed (the other half of the end
+                        // jolt). Animating height makes the title glide instead.
+                        AnimatedVisibility(
+                            visible = !selecting,
+                            enter = fadeIn(tween(160, delayMillis = 90)) +
+                                expandVertically(tween(160, delayMillis = 90), expandFrom = Alignment.Top),
+                            exit = fadeOut(tween(90)) +
+                                shrinkVertically(tween(90), shrinkTowards = Alignment.Top),
+                        ) {
                             ConnLine(conn, hello?.version)
                         }
                     }
@@ -516,11 +531,24 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 exit = fadeOut(tween(140)) + shrinkHorizontally(tween(160)),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = if (selecting) checked else boxChecked.value,
-                        onCheckedChange = { toggleRow(row) },
-                        colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
-                    )
+                    // Fixed 32dp slot: the title row's own height (the 3-dot IconButton, 32dp).
+                    // Material's Checkbox enforces a 48dp minimum touch target, which made every
+                    // card 16dp taller only while the box was laid out; shrinkHorizontally only
+                    // animates width, so the moment the exit finished the box node was removed
+                    // and every card dropped 16dp in a single frame (the deselect jolt, Kyle
+                    // 2026-12-31). The row itself is the tap/hold target, so the box does not
+                    // need the extra touch padding. With the slot pinned to 32dp the card height
+                    // never changes: only the box slides sideways and fades.
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                        Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                            Checkbox(
+                                checked = if (selecting) checked else boxChecked.value,
+                                onCheckedChange = { toggleRow(row) },
+                                modifier = Modifier.size(24.dp),
+                                colors = CheckboxDefaults.colors(checkedColor = Red, uncheckedColor = Gray, checkmarkColor = OffWhite),
+                            )
+                        }
+                    }
                     Spacer(Modifier.width(4.dp))
                 }
             }
