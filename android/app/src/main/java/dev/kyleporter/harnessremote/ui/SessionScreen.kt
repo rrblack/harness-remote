@@ -1776,6 +1776,10 @@ private fun shareDownloaded(context: android.content.Context, file: java.io.File
 
 @Composable
 private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = null, onCancel: () -> Unit) {
+    // The yellow status line only appears if the message is still unsent after 2s.
+    // Instant sends made it flash for a frame or two, and there's no time to cancel anyway.
+    var showStatus by remember(msg.cid) { mutableStateOf(false) }
+    LaunchedEffect(msg.cid) { delay(2000); showStatus = true }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         if (msg.files.isNotEmpty()) {
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(bottom = 4.dp)) {
@@ -1789,7 +1793,7 @@ private fun UnsentBubble(msg: Outgoing, connected: Boolean, upload: Float? = nul
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             color = OffWhite.copy(alpha = 0.6f), fontSize = 15.sp,
         )
-        Text(
+        if (showStatus) Text(
             // Cancel is available the whole time a message is in flight (Kyle, 14:54): the label
             // is tappable in every state and always says so, so "sending…" is not a dead end.
             if (upload != null) "uploading ${(upload * 100).toInt()}% \u00b7 tap to cancel" else if (connected) "sending… \u00b7 tap to cancel" else "not sent yet · goes out when the connection is back · tap to cancel",
