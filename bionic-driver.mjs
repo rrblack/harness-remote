@@ -1693,7 +1693,9 @@ async function catchUp(since, noteFor) {
   if (!wasActive) startRun();
   if (noteFor) out({ type: 'note', text: noteFor(n) });
   if (truncated) out({ type: 'note', text: `Only the latest ${HISTORY_CAP} chat entries from that time are shown; the full chat is in the Bionic app.` });
-  replayEntries(visible);
+  // Must finish while this run is still active: text/thinking deltas are buffered (preRunBuffer) and then
+  // dropped once the run settles, so an unawaited replay left a catch-up showing only tool rows.
+  await replayEntries(visible);
   if (wasActive) {
     // Mid-run: a replayed tool call without its result is still running in Bionic. Track it, so its
     // toolCallFinished closes the card instead of leaving it "running" on the phone.
