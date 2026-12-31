@@ -1839,6 +1839,10 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Red, unfocusedBorderColor = SurfaceHigh),
                 )
                 val canSend = (input.isNotBlank() || photos.isNotEmpty() || files.isNotEmpty()) && conn !is ConnState.Failed
+                // The bolt slot is ALWAYS present (a same-size spacer when it is not applicable): composing
+                // the button only while busy moved the text field's right edge, and with it the red focused
+                // border box, every time the chat went busy/idle or text appeared (Kyle 20:30: "the red box
+                // will move depending on if the red text is there... shouldn't be moving based on the chat").
                 if (busy && !interactive && canSend && conn == ConnState.Connected) {
                     IconButton(
                         onClick = {
@@ -1863,6 +1867,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             }
                         },
                     ) { Text("⚡", fontSize = 20.sp) }
+                } else {
+                    Spacer(Modifier.size(48.dp)) // same box as the bolt IconButton: the field's width never changes
                 }
                 IconButton(
                     enabled = canSend,
@@ -3027,7 +3033,10 @@ private fun EditedFilesBlock(item: Item.EditedFiles, listState: androidx.compose
             // Each row owns its anchor on its own animating Column (like ToolBlock): a
             // card-level anchor on the Surface did not track the row's collapse, so closing
             // a diff scrolled the screen away from the row instead of holding it in place.
-            item.files.forEach { EditedFileRow(item.key + it.path, it, listState, onHeightChange, listTopRoot) }
+            // lazyKey: the Edited-files card's own Lazy item key. BlockAnchor.arm() re-anchors on the row
+            // ABOVE the tapped block's Lazy item; the per-row key below is not a Lazy item key, so passing
+            // it left the lookup empty and diff rows opened without moving the chat under the finger.
+            item.files.forEach { EditedFileRow(item.key + it.path, it, listState, onHeightChange, listTopRoot, lazyKey = item.key) }
         }
     }
 }
@@ -3232,10 +3241,10 @@ internal fun diffLineAnnotated(line: EditedLine, startsInBlock: Boolean = false)
 }
 
 @Composable
-private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, listTopRoot: FloatArray? = null) {
+private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, listTopRoot: FloatArray? = null, lazyKey: Any? = null) {
     var expanded by rememberSaveable(key) { mutableStateOf(false) }
     var pathExpanded by rememberSaveable(key) { mutableStateOf(false) }
-    val anchor = rememberBlockAnchor(listState, key, listTopRoot)
+    val anchor = rememberBlockAnchor(listState, lazyKey ?: key, listTopRoot)
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     fun collapseDiff() {
         anchor.arm(); onHeightChange()
