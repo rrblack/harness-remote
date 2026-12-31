@@ -9,12 +9,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.82';
+const VERSION = '1.5.83';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -270,7 +270,9 @@ function localUrl(value, defaultPort) {
 //   {providerUrl} is its OpenAI-compatible base (ends in /v1), {providerRoot} the host root, {providerKey} its API key (a local dummy when the provider needs none).
 // "{modelArgs}" as a whole arg is replaced by modelArgs when a model is chosen, removed otherwise; "{thinkingArgs}" expands the harness's thinkingArgs (default --thinking <level>).
 // mode "turn": one process per message, stdin closed unless stdin: 'pipe'. mode "interactive": one long-lived process, messages go to stdin.
-// mode "rpc": one long-lived process speaking pi's JSONL RPC records (see piRecordHandler).
+// mode "rpc": one long-lived process speaking pi's JSONL RPC records (see piRecordHandler). The built-in OpenCode
+// preset also reports mode "rpc" (for the app's structured UI) but carries native: 'opencode' and is driven over
+// OpenCode 2.x's HTTP + SSE API instead (see the native OpenCode section below); custom harnesses cannot set native.
 // backends: per provider overrides (modelArgs, thinkingArgs, args, continueArgs, env, modelEnv, piProvider). The first one is the default.
 // openaiCompat: a backend used for every provider the harness has no explicit backend for (LM Studio, Ollama and every "providers" entry); it is how a preset opts into OpenAI-compatible providers.
 // output: optional structured-output adapter for mode "turn" (see turnAdapter / README): { format: "jsonl", fallback, rules: [{ match, path, emit }], endOn }.
@@ -278,19 +280,8 @@ function localUrl(value, defaultPort) {
 const LMSTUDIO = 'lmstudio';
 const OLLAMA = 'ollama';
 const BUILTIN_PROVIDERS = [LMSTUDIO, OLLAMA];
-
-// OpenAI-compatible inline provider config for OpenCode (OPENCODE_CONFIG_CONTENT): declares the chosen provider and model in memory, no opencode.json edit.
-const OPENCODE_INLINE = JSON.stringify({
-  providers: {
-    __PROVIDER__: {
-      name: '__PROVIDER__',
-      env: ['HARNESS_REMOTE_PROVIDER_KEY'],
-      package: '@opencode/ai/providers/openai-compatible',
-      settings: { baseURL: '__PROVIDER_URL__' },
-      models: { __MODEL__: { name: '__MODEL__' } },
-    },
-  },
-}).replace('__PROVIDER_URL__', '{providerUrl}').replaceAll('__PROVIDER__', '{provider}').replace('__MODEL__', '{model}');
+// Effort levels the native OpenCode harness offers (they become model variants -> reasoning_effort on the provider request).
+const OC_EFFORTS = ['low', 'medium', 'high'];
 
 // Goose's OpenAI-compatible provider pointed at whichever provider the phone picked.
 const GOOSE_OPENAI = {
@@ -301,30 +292,15 @@ const PRESETS = [
   {
     id: 'opencode',
     name: 'OpenCode',
-    description: 'opencode run with live JSON events (text, thinking, tool calls). Auto-approves tools (--auto). Continues the last OpenCode session in the folder. Every provider is wired inline (OPENCODE_CONFIG_CONTENT); no opencode.json needed.',
-    mode: 'turn',
+    description: 'Native OpenCode (2.x): live thinking and text, tool cards with output and edited files, approval cards from OpenCode permissions and questions, stop, queue, in-place model and effort. The bridge runs OpenCode as a private local server (opencode serve) in an isolated data folder of its own; every provider is wired inline, no opencode.json needed.',
+    // mode rpc = the app shows the full structured UI (approval cards, permissions, reviewer); native: opencode speaks OpenCode 2.x HTTP + SSE instead of pi RPC records.
+    mode: 'rpc',
+    native: 'opencode',
     command: 'opencode',
-    args: ['run', '--auto', '--format', 'json', '{modelArgs}', '{prompt}'],
-    continueArgs: ['run', '--auto', '--format', 'json', '--continue', '{modelArgs}', '{prompt}'],
-    modelArgs: ['--model', '{provider}/{model}'],
-    output: {
-      format: 'jsonl',
-      fallback: 'out',
-      rules: [
-        { match: 'text', emit: { kind: 'text', text: 'part.text' } },
-        { match: 'reasoning', emit: { kind: 'think', text: 'part.text' } },
-        { match: 'tool_use', emit: [
-          { kind: 'tool', toolId: 'part.callID', tool: 'part.tool', text: 'part.state.title|part.state.input.command|part.tool', args: 'part.state.input' },
-          { kind: 'toolres', toolId: 'part.callID', tool: 'part.tool', text: 'part.state.output', isError: 'nonzero:part.state.metadata.exit' },
-        ] },
-        { match: 'error', emit: { kind: 'err', text: 'error.data.message|error.name' } },
-      ],
-      // opencode can print its final step_finish and then keep running; end the turn once it has had time to exit.
-      endOn: { match: 'step_finish', field: 'part.reason', equals: 'stop', afterMs: 4000 },
-    },
-    openaiCompat: {
-      env: { HARNESS_REMOTE_PROVIDER_KEY: '{providerKey}', OPENCODE_CONFIG_CONTENT: OPENCODE_INLINE },
-    },
+    effort: true,
+    effortLevels: OC_EFFORTS,
+    requiresModel: true,
+    openaiCompat: {},
   },
   {
     id: 'crush',
@@ -542,6 +518,7 @@ function harnessList() {
     if (!def || typeof def !== 'object' || Array.isArray(def)) { harnessLogOnce('Harness definition skipped: not an object'); continue; }
     const base = typeof def.id === 'string' ? byId.get(def.id) : null;
     const merged = { ...(base || {}), ...def };
+    if (!base) delete merged.native; // only the built-in OpenCode preset may use the native HTTP/SSE adapter
     if (def.models && !def.backends && !(base && base.backends)) delete merged.backends;
     if (def.backends && !def.models && base && base.models) delete merged.models;
     const err = harnessDefError(merged);
@@ -598,8 +575,61 @@ function resolveLaunch(file, args) {
   return [process.execPath, [target, ...args]];
 }
 
+// ---- OpenCode CLI discovery (native harness)
+// The native OpenCode harness needs the 2.x CLI (package @opencode/cli, or the CLI bundled with the OpenCode
+// desktop app). Older 1.x `opencode` builds speak a different API, so they are reported as too old, never used.
+const ocVersionCache = new Map(); // resolved file -> { at, ok, version, reason }
+function ocDesktopCliPaths() {
+  const out = [];
+  if (IS_WIN) {
+    const local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+    out.push(path.join(local, 'Programs', 'ai.opencode.desktop', 'opencode-cli.exe'));
+  } else if (process.platform === 'darwin') {
+    out.push('/Applications/OpenCode.app/Contents/MacOS/opencode-cli');
+  }
+  return out;
+}
+function ocCliInfo(file) {
+  const hit = ocVersionCache.get(file);
+  if (hit && Date.now() - hit.at < 300000) return hit;
+  let info;
+  try {
+    const [bin, args] = resolveLaunch(file, ['--version']);
+    const out = execFileSync(bin, args, { timeout: 8000, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const line = String(out).trim().split(/\r?\n/)[0] || '';
+    const m = /(\d+)\.(\d+)/.exec(line);
+    const major = m ? Number(m[1]) : 0;
+    info = major >= 2
+      ? { at: Date.now(), ok: true, version: line.slice(0, 40) }
+      : { at: Date.now(), ok: false, version: line.slice(0, 40), reason: `found OpenCode ${m ? `${m[1]}.${m[2]}` : '(unknown version)'} at ${file}; the native OpenCode harness needs OpenCode 2.x (npm i -g @opencode/cli, or the OpenCode desktop app)` };
+  } catch (e) {
+    info = { at: Date.now(), ok: false, reason: `${file} --version failed: ${String((e && (e.message || e.code)) || e).slice(0, 120)}` };
+  }
+  ocVersionCache.set(file, info);
+  return info;
+}
+// First OpenCode 2.x CLI among `opencode` on PATH and the desktop app's bundled CLI; else the reason none is usable.
+function ocResolveCli() {
+  const cands = [];
+  const onPath = which('opencode');
+  if (onPath) cands.push(onPath);
+  for (const p of ocDesktopCliPaths()) { try { if (fs.statSync(p).isFile() && !cands.includes(p)) cands.push(p); } catch {} }
+  let firstReason = null;
+  for (const file of cands) {
+    const info = ocCliInfo(file);
+    if (info.ok) return { file, version: info.version };
+    if (!firstReason) firstReason = info.reason;
+  }
+  return { file: null, reason: firstReason || 'opencode was not found on PATH (install OpenCode 2.x: npm i -g @opencode/cli, or the OpenCode desktop app)' };
+}
+
 function unavailableReason(h) {
   if (h.defError) return `Harness definition is invalid: ${h.defError}`;
+  if (h.native === 'opencode') {
+    const cli = ocResolveCli();
+    if (!cli.file) return cli.reason;
+    return null;
+  }
   const file = which(h.command);
   if (!file) return `${h.command} was not found on PATH`;
   if (h.pty && IS_WIN) return 'Needs a terminal (PTY), which the bridge does not support on Windows yet';
@@ -1389,7 +1419,8 @@ function piPermissionExtension() {
   return file;
 }
 
-function rpcWrite(p, obj) {
+function rpcWrite(p, obj, meta) {
+  if (p.oc) { ocWrite(p, obj, meta); return; } // native OpenCode: the same controls go to the OpenCode server API
   try { p.child.stdin.write(JSON.stringify(obj) + '\n'); } catch {}
 }
 
@@ -2182,6 +2213,968 @@ function answerAsk(s, askId, msg) {
   if (!p.asks.size && s.state === 'waiting') setState(s, 'running');
 }
 
+// ---------------------------------------------------------------- native OpenCode (OpenCode 2.x server API)
+//
+// OpenCode 2.x (`opencode serve`, package @opencode/cli or the CLI bundled with the OpenCode desktop app) speaks
+// an HTTP API plus an SSE event stream (/api/event). The bridge runs one private server per bridge session as a
+// child process, with its own XDG data folder (<config dir>/opencode/sessions/<id>) and an inline config
+// (OPENCODE_CONFIG_CONTENT): the provider picked on the phone as an OpenAI-compatible provider, the chosen
+// model (with low/medium/high reasoning variants), and the permission rules for ask/auto. The result matches
+// pi/bionic: live thinking and text, tool cards with output and edited files, approval cards
+// (permission.asked), question cards (form.created), stop, queue, model/effort switching and undo. The server
+// is stopped after a couple of idle minutes and restarted on the next message (same OpenCode session id; its
+// history lives in that chat's data folder).
+
+const OC_ROOT = path.join(path.dirname(configPath), 'opencode');
+const OC_IDLE_KILL_MS = Math.max(30000, Number(config.opencodeIdleKillMs) || 120000);
+const OC_START_TIMEOUT_MS = 25000;
+const OC_REVIEW_TIMEOUT_MS = 45000;
+const OC_READ_ONLY_TOOLS = new Set(['read', 'glob', 'grep', 'question', 'skill', 'todowrite']);
+const OC_SIDECARS_FILE = path.join(OC_ROOT, 'sidecars.json');
+const ocSidecarsRuntime = new Map(); // pid -> { pid, sessionId, at }
+
+function ocSessionDir(id) { return path.join(OC_ROOT, 'sessions', String(id)); }
+
+function ocCap(text, max) {
+  const t = String(text ?? '');
+  return t.length > max ? `${t.slice(0, max)}\n… (${t.length - max} more characters)` : t;
+}
+
+// OpenCode model reference for the session's chosen provider/model, plus the effort level as model variant.
+function ocModelRef(s) {
+  const variant = OC_EFFORTS.includes(s.thinking) ? s.thinking : '';
+  return { id: s.model, providerID: s.provider, ...(variant ? { variant } : {}) };
+}
+
+// OPENCODE_CONFIG_CONTENT for the sidecar: the phone's provider declared as an OpenAI-compatible OpenCode
+// provider with just the chosen model, and the permission rules that make ask mode ask the phone.
+function ocConfig(s) {
+  const prov = providerInfo(s.provider) || providerInfo(LMSTUDIO);
+  const permissions = s.permissions === 'auto'
+    ? [{ action: '*', resource: '*', effect: 'allow' }]
+    : [
+      ...['read', 'glob', 'grep', 'question', 'skill', 'todowrite'].map((action) => ({ action, resource: '*', effect: 'allow' })),
+      ...['edit', 'shell', 'webfetch', 'websearch', 'subagent', 'external_directory'].map((action) => ({ action, resource: '*', effect: 'ask' })),
+    ];
+  return {
+    providers: {
+      [prov.id]: {
+        name: prov.label,
+        env: ['HARNESS_REMOTE_OC_KEY'],
+        package: '@opencode/ai/providers/openai-compatible',
+        settings: { baseURL: prov.v1, apiKey: prov.key },
+        models: {
+          [s.model]: {
+            name: s.model,
+            capabilities: { tools: true, input: ['text', 'image'], output: ['text'], reasoning: { supported: true, effort: [...OC_EFFORTS] } },
+          },
+        },
+      },
+    },
+    permissions,
+  };
+}
+
+function ocSaveSidecars() {
+  try {
+    fs.mkdirSync(OC_ROOT, { recursive: true });
+    const data = {};
+    for (const [pid, rec] of ocSidecarsRuntime) data[pid] = rec;
+    saveJson(OC_SIDECARS_FILE, data);
+  } catch {}
+}
+
+// Sidecar servers left behind by a previous bridge process (restart-bridge stops the bridge, not its children).
+function ocPruneOrphans() {
+  let data;
+  try { data = JSON.parse(fs.readFileSync(OC_SIDECARS_FILE, 'utf8')); } catch { return; }
+  const pids = Object.keys(data || {}).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  if (!pids.length) return;
+  let killed = 0;
+  for (const pid of pids) {
+    try {
+      // Only kill it when the process is really an opencode server: a stale pid may belong to anything.
+      let name = '';
+      if (IS_WIN) {
+        const out = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/NH', '/FO', 'CSV'], { timeout: 8000, windowsHide: true, encoding: 'utf8' });
+        const m = /^"([^"]+)"/.exec(String(out).trim());
+        name = m ? m[1].toLowerCase() : '';
+      } else {
+        try { name = String(execFileSync('ps', ['-p', String(pid), '-o', 'comm='], { timeout: 5000, encoding: 'utf8' })).trim().toLowerCase(); } catch {}
+      }
+      if (!name.includes('opencode')) continue;
+      if (IS_WIN) execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { timeout: 8000, windowsHide: true, stdio: 'ignore' });
+      else process.kill(pid, 'SIGTERM');
+      killed++;
+    } catch {}
+  }
+  try { fs.unlinkSync(OC_SIDECARS_FILE); } catch {}
+  if (killed) console.log(`OpenCode: stopped ${killed} leftover server${killed === 1 ? '' : 's'} from the previous bridge run`);
+}
+
+async function ocFetch(p, method, apiPath, body, timeoutMs = 20000) {
+  const oc = p.oc;
+  const r = await fetch(oc.base + apiPath, {
+    method,
+    headers: { authorization: oc.auth, 'content-type': 'application/json', 'x-opencode-directory': oc.cwd },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await r.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!r.ok) {
+    const detail = data && typeof data === 'object' ? (data.message || data._tag || JSON.stringify(data)) : text;
+    const err = new Error(String(detail || `HTTP ${r.status}`).slice(0, 400));
+    err.status = r.status;
+    throw err;
+  }
+  return data;
+}
+
+function ocError(p, e, prefix) {
+  const s = p.oc && p.oc.sess;
+  const msg = (e && e.message) || String(e);
+  console.error(`${prefix}: ${(e && e.stack) || e}`);
+  if (s && sessions.has(s.id)) pushEvent(s, { kind: 'err', text: `${prefix}: ${msg}\n` });
+}
+
+function ocSetActivity(s, phase, label) {
+  if (s.activity && s.activity.phase === phase && s.activity.label === label) return;
+  s.activity = phase ? { phase, label, chars: 0, since: Date.now() } : null;
+  broadcastActivity(s);
+}
+
+function ocFlushStream(s, p) {
+  const oc = p.oc;
+  clearTimeout(oc.streamTimer);
+  oc.streamTimer = null;
+  const st = oc.stream;
+  if (st && st.text && st.kind) pushEvent(s, { kind: st.kind, text: st.text });
+  oc.stream = { kind: null, text: '', key: '' };
+}
+
+function ocAppendStream(s, p, kind, delta, msgId, ordinal) {
+  if (!delta) return;
+  const oc = p.oc;
+  const key = `${kind}:${msgId}:${ordinal}`;
+  if (oc.stream.kind !== kind || oc.stream.key !== key) ocFlushStream(s, p);
+  oc.stream.kind = kind;
+  oc.stream.key = key;
+  oc.stream.text += delta;
+  oc.acc.set(key, (oc.acc.get(key) || '') + delta);
+  if (!oc.streamTimer) oc.streamTimer = setTimeout(() => { oc.streamTimer = null; ocFlushStream(s, p); }, FLUSH_MS);
+}
+
+// A block ended with its full text: emit whatever the deltas did not already cover (one clean copy only).
+function ocEndedStream(s, p, kind, msgId, ordinal, full) {
+  const oc = p.oc;
+  const text = String(full ?? '');
+  const key = `${kind}:${msgId}:${ordinal}`;
+  const emitted = oc.acc.get(key) || '';
+  if (text && !(emitted && text.startsWith(emitted))) {
+    // No deltas for this block (a provider that does not stream): emit the full text once.
+    if (!emitted) ocAppendStream(s, p, kind, text, msgId, ordinal);
+  } else if (text && text.length > emitted.length) {
+    ocAppendStream(s, p, kind, text.slice(emitted.length), msgId, ordinal);
+  }
+  if (oc.stream.kind === kind) ocFlushStream(s, p);
+}
+
+function ocToolText(d) {
+  const parts = Array.isArray(d && d.content) ? d.content : [];
+  const text = parts.map((c) => (c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join('\n');
+  return ocCap(text, 4000);
+}
+
+// Turn OpenCode's edit metadata (unified diffs per file) into the phone's Edited files card data.
+function ocEditedFiles(meta) {
+  const files = Array.isArray(meta && meta.files) ? meta.files : [];
+  const out = [];
+  for (const f of files) {
+    if (!f || typeof f !== 'object' || typeof f.patch !== 'string') continue;
+    const hunks = [];
+    let cur = null;
+    for (const raw of f.patch.split(/\r?\n/)) {
+      const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+      if (h) { cur = { oldStart: Number(h[1]), newStart: Number(h[2]), lines: [] }; hunks.push(cur); continue; }
+      if (!cur) continue; // file headers (Index:, ===, ---, +++) come before the first hunk
+      if (raw.startsWith('+')) cur.lines.push({ t: 'add', text: raw.slice(1) });
+      else if (raw.startsWith('-')) cur.lines.push({ t: 'del', text: raw.slice(1) });
+      else if (raw.startsWith(' ')) cur.lines.push({ t: 'eq', text: raw.slice(1) });
+    }
+    const additions = Number.isFinite(Number(f.additions)) ? Number(f.additions) : hunks.reduce((n, h) => n + h.lines.filter((l) => l.t === 'add').length, 0);
+    const deletions = Number.isFinite(Number(f.deletions)) ? Number(f.deletions) : hunks.reduce((n, h) => n + h.lines.filter((l) => l.t === 'del').length, 0);
+    if (!hunks.length && !additions && !deletions) continue;
+    out.push({ path: String(f.file || f.path || 'file'), additions, deletions, hunks });
+  }
+  return out;
+}
+
+// Reviewer for OpenCode tool calls: the same cautious second opinion pi gets, asked of the configured reviewer
+// model before an approval card is shown. It can only add a warning to the card (OpenCode itself decides what
+// needs a permission); a failed reviewer never blocks.
+async function ocReview(s, p, toolName, input) {
+  if (!s.review || OC_READ_ONLY_TOOLS.has(toolName)) return null;
+  const info = providerInfo(s.reviewProvider || s.provider) || providerInfo(s.provider);
+  const model = s.reviewModel || s.model;
+  if (!info || !model) return null;
+  const lastUser = [...s.events].reverse().find((e) => e.kind === 'user');
+  const request = String((lastUser && lastUser.text) || '').slice(-2000);
+  const shell = IS_WIN ? 'Git Bash on Windows' : 'bash';
+  const system = 'You review tool calls from a coding agent BEFORE they run on the user\'s own computer. Look for real mistakes: ' +
+    'paths that do not match what the user asked for; deleting, moving or overwriting more than intended; shell pitfalls ' +
+    '(PowerShell automatic variables such as $home, $input, $args, $host, $error that cannot or should not be assigned; ' +
+    'variables that may be empty; missing quotes around paths with spaces; scripts that keep going after an error before a destructive step); ' +
+    'installing or uninstalling the wrong thing; changes outside the project folder that the user did not ask for. ' +
+    'Ignore style. Reply with ONLY a JSON object: {"verdict":"ok"|"concern","reason":"one short sentence"}. ' +
+    'Use "concern" only for problems that could cause damage or clearly do the wrong thing.';
+  const callText = (toolName === 'write' || toolName === 'edit') && input && typeof input.path === 'string'
+    ? input.path + '\n' + String(input.content ?? input.newString ?? JSON.stringify(input)).slice(0, 4000)
+    : toolSummary(input);
+  const user = `User's request:\n${request || '(unknown)'}\n\nWorking folder: ${s.cwd}\nShell: ${shell}\nTool: ${toolName}\n\nTool call:\n${String(callText).slice(0, 6000)}`;
+  try {
+    const res = await fetch(`${info.v1}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + info.key },
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 2000, stream: false, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+      signal: AbortSignal.timeout(OC_REVIEW_TIMEOUT_MS),
+    });
+    if (!res.ok) return { verdict: 'error', reason: `Reviewer request failed (HTTP ${res.status})` };
+    const j = await res.json();
+    const text = String((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '')
+      .replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*<\/think>/i, '');
+    const m = text.match(/\{[^{}]*"verdict"[^{}]*\}/);
+    if (!m) return { verdict: 'error', reason: 'Reviewer gave no verdict' };
+    const v = JSON.parse(m[0]);
+    return { verdict: v.verdict === 'concern' ? 'concern' : 'ok', reason: String(v.reason || '').trim().slice(0, 400) };
+  } catch (e) {
+    const timedOut = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+    return { verdict: 'error', reason: 'Reviewer unavailable: ' + (timedOut ? 'timed out' : (e && e.message) || e) };
+  }
+}
+
+function ocPermissionText(d) {
+  const action = String(d.action || 'tool');
+  const resources = Array.isArray(d.resources) ? d.resources.map(String) : [];
+  const meta = d.metadata && typeof d.metadata === 'object' ? d.metadata : {};
+  let heading;
+  let detail = resources.join('\n');
+  if (action === 'shell') { heading = 'Run this command?'; detail = resources.join('\n') || String(meta.command || ''); }
+  else if (action === 'edit') { heading = 'Apply these file changes?'; detail = resources.join(', ') || (Array.isArray(meta.files) ? meta.files.map((f) => String((f && f.file) || '')).filter(Boolean).join(', ') : ''); }
+  else if (action === 'external_directory') heading = '⚠ Access a folder outside the project?';
+  else if (action === 'webfetch') heading = 'Open this URL?';
+  else if (action === 'websearch') heading = 'Search the web?';
+  else if (action === 'subagent') heading = 'Run a subagent?';
+  else heading = `Allow OpenCode to ${action}?`;
+  const extra = [];
+  if (meta.command && !detail.includes(String(meta.command))) extra.push(String(meta.command));
+  if (meta.filepath) extra.push(String(meta.filepath));
+  if (Array.isArray(meta.files)) for (const f of meta.files) if (f && typeof f.patch === 'string' && f.patch) extra.push(ocCap(f.patch, 2500));
+  if (d.message) extra.push(String(d.message));
+  return { text: [heading, detail].filter(Boolean).join('\n'), message: extra.join('\n\n').slice(0, 6000) };
+}
+
+async function ocPermissionAsked(s, p, d) {
+  const oc = p.oc;
+  const askId = String(d.id || '');
+  if (!askId || oc.closed) return;
+  const gen = oc.gen;
+  const callID = d.source && d.source.id ? String(d.source.id) : '';
+  const rp = callID ? oc.reviews.get(callID) : null;
+  let rv = null;
+  if (rp) { try { rv = await rp; } catch { rv = null; } }
+  if (oc.closed || gen !== oc.gen || p.ocAsks.has(askId) || procs.get(s.id) !== p) return;
+  const { text, message } = ocPermissionText(d);
+  const lines = [message];
+  if (rv && rv.verdict === 'concern') lines.unshift(`⚠ Reviewer: ${rv.reason}`);
+  else if (rv && rv.verdict === 'ok' && rv.reason) lines.push(`Reviewer: OK. ${rv.reason}`);
+  p.asks.set(askId, 'select');
+  p.ocAsks.set(askId, { kind: 'permission', id: askId, callID });
+  pushEvent(s, { kind: 'ask', askId, method: 'select', text, message: lines.filter(Boolean).join('\n\n').slice(0, 6000), options: ['Allow once', 'Always allow', 'No'] });
+  if (procs.get(s.id) === p) setState(s, 'waiting');
+}
+
+// One OpenCode form field -> the phone's ask card shape.
+function ocFormFieldAsk(form, field, index, total) {
+  const title = String(field.title || form.title || 'Question');
+  const desc = String(field.description || '');
+  const text = [title, desc].filter(Boolean).join('\n');
+  const opts = Array.isArray(field.options) ? field.options.filter((o) => o && (o.label || o.value)) : [];
+  const labels = opts.map((o) => String(o.label || o.value));
+  const base = { text, placeholder: String(field.placeholder || (typeof field.default === 'string' || typeof field.default === 'number' ? field.default : '') || ''), options: [], optionFreeForm: [], message: '' };
+  if (field.type === 'boolean') return { ...base, method: 'confirm' };
+  if ((field.type === 'string' || field.type === undefined) && opts.length && !field.multiple) {
+    const ff = opts.map(() => '');
+    const options = [...labels];
+    if (field.custom) { options.push('Other (type your own)'); ff.push(base.placeholder || 'Type your answer'); }
+    return { ...base, method: 'select', options, optionFreeForm: ff, message: total > 1 ? `Question ${index + 1} of ${total}` : '' };
+  }
+  if (field.type === 'multiselect' || field.multiple) {
+    return { ...base, method: 'input', message: [labels.length ? `One or more of: ${labels.join(', ')} (separate with commas)` : '', total > 1 ? `Question ${index + 1} of ${total}` : ''].filter(Boolean).join('\n'), placeholder: Array.isArray(field.default) ? field.default.join(', ') : base.placeholder };
+  }
+  return { ...base, method: 'input', message: [labels.length ? `Options: ${labels.join(', ')}` : '', total > 1 ? `Question ${index + 1} of ${total}` : ''].filter(Boolean).join('\n') };
+}
+
+function ocAskFormField(s, p, formId, index) {
+  const rec = p.oc.forms.get(formId);
+  if (!rec) return;
+  const fields = rec.form.fields || [];
+  const field = fields[index];
+  if (!field) return;
+  const askId = index === 0 ? formId : `${formId}#${index}`;
+  const a = ocFormFieldAsk(rec.form, field, index, fields.length);
+  p.asks.set(askId, a.method);
+  p.ocAsks.set(askId, { kind: 'form', formId, index });
+  pushEvent(s, {
+    kind: 'ask', askId, method: a.method, text: a.text, message: a.message, options: a.options,
+    ...(a.placeholder ? { placeholder: a.placeholder } : {}),
+    ...(a.optionFreeForm.some((x) => x) ? { optionFreeForm: a.optionFreeForm } : {}),
+  });
+  setState(s, 'waiting');
+}
+
+// The phone's answer (as answerAsk builds it) -> one OpenCode form field value.
+function ocFormValueFor(field, obj) {
+  const opts = Array.isArray(field.options) ? field.options.filter((o) => o && (o.label || o.value)) : [];
+  const mapLabel = (v) => { const o = opts.find((x) => String(x.label || x.value) === String(v)); return o ? (o.value !== undefined ? o.value : String(o.label)) : v; };
+  const value = String(obj.value ?? '');
+  if (field.type === 'boolean') return obj.confirmed === true;
+  if ((field.type === 'string' || field.type === undefined) && opts.length && !field.multiple) {
+    if (value === 'Other (type your own)') return String(obj.freeForm ?? '').trim() || value;
+    return mapLabel(value);
+  }
+  const raw = (obj.freeForm != null && String(obj.freeForm).trim() && !value ? String(obj.freeForm) : value).trim();
+  if (field.type === 'multiselect' || field.multiple) return raw.split(',').map((x) => x.trim()).filter(Boolean).map(mapLabel);
+  if (field.type === 'number' || field.type === 'integer') {
+    const n = Number(raw);
+    return raw !== '' && Number.isFinite(n) ? n : raw;
+  }
+  return raw;
+}
+
+// Translate the bridge's rpcWrite controls for a native OpenCode process (same calls pi gets).
+function ocWrite(p, obj, meta) {
+  const oc = p.oc;
+  if (!oc) return;
+  ocTouch(p);
+  if (obj.type === 'abort') oc.aborting = true;
+  const run = async () => {
+    await oc.ready;
+    const s = oc.sess;
+    if (!oc.readyOk || !sessions.has(s.id) || procs.get(s.id) !== p) return;
+    ocTouch(p);
+    if (obj.type === 'prompt') return ocSendPrompt(s, p, obj, meta);
+    if (obj.type === 'abort') {
+      try { await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/interrupt`, {}, 15000); } catch (e) { if (e.status !== 404) ocError(p, e, 'OpenCode did not stop'); }
+      return;
+    }
+    if (obj.type === 'extension_ui_response') return ocAnswer(s, p, obj);
+    if (obj.type === 'set_thinking_level') return ocSwitchModel(s, p);
+    if (obj.type === 'revert-message') return ocRevert(s, p, obj);
+  };
+  oc.chain = (oc.chain || Promise.resolve()).then(run).catch((e) => ocError(p, e, 'OpenCode request failed'));
+}
+
+async function ocSendPrompt(s, p, obj, meta) {
+  const oc = p.oc;
+  const seq = typeof meta === 'number' ? meta : (meta && meta.seq) || 0; // bridge user event seq (pins the OpenCode message id)
+  const files = [];
+  for (const [i, img] of (Array.isArray(obj.images) ? obj.images : []).entries()) {
+    if (!img || typeof img.data !== 'string' || !/^image\/(jpeg|png|webp)$/.test(String(img.mimeType || ''))) continue;
+    const ext = img.mimeType === 'image/png' ? 'png' : img.mimeType === 'image/webp' ? 'webp' : 'jpg';
+    files.push({ uri: `data:${img.mimeType};base64,${img.data}`, name: `photo-${i + 1}.${ext}` });
+  }
+  const body = { text: String(obj.message ?? ''), ...(files.length ? { files } : {}), ...(obj.queued ? { delivery: 'queue' } : {}) };
+  let res;
+  try {
+    res = await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/prompt`, body, 30000);
+  } catch (e) {
+    ocError(p, e, 'OpenCode did not accept the message');
+    if (!oc.running && s.state === 'running') setState(s, 'idle');
+    return;
+  }
+  const msgId = res && res.data && res.data.id ? String(res.data.id) : '';
+  if (!msgId) return;
+  if (seq) {
+    const ev = s.events.find((e) => e.seq === seq && e.kind === 'user');
+    if (ev && !ev.entryId) { ev.entryId = msgId; broadcastEventUpdate(s, ev); scheduleSave(); markTranscript(s); }
+    if (obj.queued) oc.queued.set(msgId, seq);
+  }
+}
+
+async function ocSwitchModel(s, p) {
+  const oc = p.oc;
+  if (!oc.sessionId) return;
+  const ref = ocModelRef(s);
+  if (!ref.id || !ref.providerID) return;
+  try { await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/model`, { model: ref }); } catch (e) { ocError(p, e, 'OpenCode did not switch the model'); }
+}
+
+async function ocRevert(s, p, obj) {
+  const oc = p.oc;
+  const messageID = String(obj.entryId || '').trim();
+  if (!messageID || !oc.sessionId) return;
+  try {
+    await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/revert/stage`, { messageID });
+    await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/revert/commit`, {});
+  } catch (e) {
+    pushEvent(s, { kind: 'status', text: `OpenCode could not roll back its history: ${e.message}` });
+  }
+}
+
+// The phone answered an OpenCode permission or form ask (answerAsk -> rpcWrite extension_ui_response).
+function ocAnswer(s, p, obj) {
+  const oc = p.oc;
+  const info = p.ocAsks.get(obj.id);
+  if (!info) return undefined;
+  if (info.kind === 'permission') {
+    const v = String(obj.value ?? '');
+    const decision = obj.cancelled || obj.confirmed === false ? 'reject' : /always/i.test(v) ? 'always' : /^(no\b|deny|reject)/i.test(v) ? 'reject' : 'once';
+    return ocFetch(p, 'POST', `/api/session/${oc.sessionId}/permission/${info.id}/reply`, { decision }).catch((e) => ocError(p, e, 'OpenCode did not accept the permission answer'));
+  }
+  if (info.kind === 'form') {
+    const rec = oc.forms.get(info.formId);
+    if (!rec) return undefined;
+    if (obj.cancelled) {
+      oc.forms.delete(info.formId);
+      return ocFetch(p, 'DELETE', `/api/session/${oc.sessionId}/form/${info.formId}`).catch(() => {});
+    }
+    const fields = rec.form.fields || [];
+    const field = fields[info.index];
+    if (!field) return undefined;
+    rec.answers[field.key || `f${info.index}`] = ocFormValueFor(field, obj);
+    if (info.index + 1 < fields.length) { ocAskFormField(s, p, info.formId, info.index + 1); return undefined; }
+    oc.forms.delete(info.formId);
+    return ocFetch(p, 'POST', `/api/session/${oc.sessionId}/form/${info.formId}/reply`, { answer: rec.answers }).catch((e) => ocError(p, e, 'OpenCode did not accept the answer'));
+  }
+  return undefined;
+}
+
+function ocTouch(p) {
+  const oc = p.oc;
+  if (!oc) return;
+  oc.lastActivity = Date.now();
+  if (oc.idleTimer) { clearTimeout(oc.idleTimer); oc.idleTimer = null; }
+}
+
+function ocScheduleIdleKill(s, p) {
+  clearTimeout(p.oc.idleTimer);
+  p.oc.idleTimer = setTimeout(() => {
+    p.oc.idleTimer = null;
+    if (procs.get(s.id) !== p || p.oc.running || s.state === 'running' || s.state === 'waiting' || p.ocAsks.size || p.afterAbort) return;
+    ocQuietKill(p);
+  }, OC_IDLE_KILL_MS);
+  if (p.oc.idleTimer.unref) p.oc.idleTimer.unref();
+}
+
+function ocQuietKill(p) {
+  p.quiet = true;
+  p.stopped = true;
+  ocStopChild(p);
+}
+
+function ocStopChild(p) {
+  const oc = p.oc;
+  if (!oc) return;
+  oc.closed = true;
+  clearTimeout(oc.idleTimer); oc.idleTimer = null;
+  clearTimeout(oc.streamTimer); oc.streamTimer = null;
+  try { if (oc.sseCtl) oc.sseCtl.abort(); } catch {}
+  const child = p.child;
+  if (!child || !child.pid || child.exitCode !== null) return;
+  try {
+    if (IS_WIN) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => { try { child.kill(); } catch {} });
+    else child.kill('SIGTERM');
+  } catch { try { child.kill(); } catch {} }
+}
+
+// The sidecar process closed: clean up, settle a turn that died with it unless it was a deliberate stop.
+function ocClose(s, p, code, signal) {
+  const oc = p.oc;
+  if (!oc) return;
+  const wasOpen = !oc.closed;
+  oc.closed = true;
+  clearTimeout(oc.idleTimer); oc.idleTimer = null;
+  clearTimeout(oc.streamTimer); oc.streamTimer = null;
+  try { if (oc.sseCtl) oc.sseCtl.abort(); } catch {}
+  if (p.child && p.child.pid) { ocSidecarsRuntime.delete(p.child.pid); ocSaveSidecars(); }
+  if (procs.get(s.id) === p) procs.delete(s.id);
+  // A deleted chat's data folder is wiped once its server is gone (Windows keeps its files locked while it runs).
+  const wipe = () => { if (!oc.wipeOnClose) return; try { fs.rmSync(ocSessionDir(s.id), { recursive: true, force: true }); } catch {} setTimeout(() => { try { fs.rmSync(ocSessionDir(s.id), { recursive: true, force: true }); } catch {} }, 800); };
+  if (!wasOpen || !oc.readyOk) { wipe(); return; } // startup failure path reports itself
+  const running = oc.running;
+  oc.running = false;
+  if (!sessions.has(s.id)) { wipe(); return; }
+  ocFlushStream(s, p);
+  ocSetActivity(s, null);
+  for (const [askId] of [...p.ocAsks]) {
+    p.ocAsks.delete(askId); p.asks.delete(askId);
+    const last = [...s.events].reverse().find((e) => e.askId === askId && (e.kind === 'ask' || e.kind === 'answer'));
+    if (last && last.kind === 'ask') pushEvent(s, { kind: 'answer', askId, text: 'No longer waiting for an answer' });
+  }
+  if (running && !p.quiet && !p.stopped) pushEvent(s, { kind: 'err', text: `OpenCode server exited (${code ?? signal ?? 'closed'})${oc.stderrTail ? `: ${oc.stderrTail.slice(-300)}` : ''}\n` });
+  if (s.state === 'running' || s.state === 'waiting') setState(s, 'idle');
+  if (running && !p.quiet && !p.stopped) maybeSummarize(s);
+  wipe();
+}
+
+function ocSettle(s, p, outcome) {
+  const oc = p.oc;
+  if (!oc.running && !p.afterAbort) {
+    if (s.state === 'running') setState(s, 'idle');
+    return;
+  }
+  oc.running = false;
+  oc.aborting = false;
+  oc.gen++;
+  ocFlushStream(s, p);
+  ocSetActivity(s, null);
+  for (const [id, t] of oc.openTools) pushEvent(s, { kind: 'toolres', toolId: id, tool: t.name, isError: false, text: 'Finished (no output recorded)' });
+  oc.openTools.clear();
+  oc.reviews.clear();
+  oc.acc.clear();
+  // Questions and permission cards of a finished run can no longer be answered.
+  for (const [askId] of [...p.ocAsks]) {
+    p.ocAsks.delete(askId); p.asks.delete(askId);
+    const last = [...s.events].reverse().find((e) => e.askId === askId && (e.kind === 'ask' || e.kind === 'answer'));
+    if (last && last.kind === 'ask') pushEvent(s, { kind: 'answer', askId, text: outcome === 'interrupted' ? 'Cancelled' : 'No longer waiting for an answer' });
+  }
+  if (outcome === 'interrupted') pushEvent(s, { kind: 'status', text: 'Interrupted' });
+  setState(s, 'idle');
+  if (p.restartWhenIdle) { p.restartWhenIdle = false; ocQuietKill(p); return; }
+  if (p.afterAbort) {
+    // The lightning send waited for the abort: run it now, through the same queue as other controls.
+    const next = p.afterAbort;
+    p.afterAbort = null;
+    ocTouch(p);
+    oc.chain = (oc.chain || Promise.resolve()).then(async () => {
+      if (!oc.readyOk || procs.get(s.id) !== p) return;
+      await ocSendPrompt(s, p, { type: 'prompt', ...next }, null);
+    }).catch((e) => ocError(p, e, 'OpenCode request failed'));
+    setState(s, 'running');
+    return;
+  }
+  ocScheduleIdleKill(s, p);
+  maybeSummarize(s);
+}
+
+// After an event-stream reconnect: if the run finished while we were disconnected, settle from the message log.
+async function ocCheckSettled(s, p) {
+  const oc = p.oc;
+  if (!oc.running || !oc.sessionId || oc.closed) return;
+  try {
+    const res = await ocFetch(p, 'GET', `/api/session/${oc.sessionId}/message`, undefined, 8000);
+    const list = Array.isArray(res && res.data) ? res.data : [];
+    const newest = list[0];
+    if (newest && newest.type === 'idle') ocSettle(s, p, newest.outcome === 'interrupted' ? 'interrupted' : 'succeeded');
+    else if (newest && newest.type === 'model-switched') {
+      const second = list[1];
+      if (second && second.type === 'idle') ocSettle(s, p, second.outcome === 'interrupted' ? 'interrupted' : 'succeeded');
+    }
+  } catch {}
+}
+
+function ocStartEvents(s, p) {
+  const oc = p.oc;
+  const run = async () => {
+    if (oc.closed) return;
+    const ctl = new AbortController();
+    oc.sseCtl = ctl;
+    try {
+      const r = await fetch(oc.base + '/api/event', { headers: { authorization: oc.auth, accept: 'text/event-stream', 'x-opencode-directory': oc.cwd }, signal: ctl.signal });
+      if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
+      const dec = new TextDecoder();
+      let buf = '';
+      for await (const chunk of r.body) {
+        buf += dec.decode(chunk, { stream: true });
+        let i;
+        while ((i = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          const data = block.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).join('\n');
+          if (!data) continue;
+          let ev;
+          try { ev = JSON.parse(data); } catch { continue; }
+          try { if (ev && ev.type) ocEvent(s, p, ev); } catch (e) { console.error('OpenCode event:', e); }
+        }
+      }
+    } catch (e) {
+      if (!ctl.signal.aborted && !oc.closed) console.error(`OpenCode event stream: ${e.message}`);
+    }
+    if (!oc.closed && procs.get(s.id) === p) {
+      setTimeout(() => {
+        if (oc.closed || procs.get(s.id) !== p) return;
+        ocCheckSettled(s, p).finally(() => ocStartEvents(s, p));
+      }, 1500);
+    }
+  };
+  run();
+}
+
+function ocEvent(s, p, ev) {
+  const oc = p.oc;
+  const d = ev.data || {};
+  if (d.sessionID && oc.sessionId && d.sessionID !== oc.sessionId) return;
+  ocTouch(p);
+  switch (ev.type) {
+    case 'session.execution.started':
+      oc.aborting = false;
+      oc.running = true;
+      oc.gen++;
+      if (s.state !== 'running') setState(s, 'running');
+      ocSetActivity(s, 'waiting', `Waiting for ${s.model || 'the model'}`);
+      return;
+    case 'session.step.started': {
+      oc.running = true;
+      const m = d.model || {};
+      if (m.id && (m.id !== s.model || (m.providerID && m.providerID !== s.provider))) {
+        s.model = String(m.id);
+        if (m.providerID) s.provider = String(m.providerID);
+        broadcastSessions();
+        scheduleSave();
+      }
+      ocSetActivity(s, 'waiting', `Waiting for ${s.model || 'the model'}`);
+      return;
+    }
+    case 'session.step.first-token':
+      return;
+    case 'session.reasoning.started':
+      if (oc.stream.kind && oc.stream.kind !== 'think') ocFlushStream(s, p);
+      ocSetActivity(s, 'thinking', 'Thinking');
+      return;
+    case 'session.reasoning.delta':
+      ocSetActivity(s, 'thinking', 'Thinking');
+      ocAppendStream(s, p, 'think', String(d.delta || ''), String(d.assistantMessageID || ''), Number(d.ordinal) || 0);
+      return;
+    case 'session.reasoning.ended':
+      ocEndedStream(s, p, 'think', String(d.assistantMessageID || ''), Number(d.ordinal) || 0, d.text);
+      return;
+    case 'session.text.started':
+      if (oc.stream.kind && oc.stream.kind !== 'text') ocFlushStream(s, p);
+      ocSetActivity(s, 'writing', 'Writing');
+      return;
+    case 'session.text.delta':
+      ocSetActivity(s, 'writing', 'Writing');
+      ocAppendStream(s, p, 'text', String(d.delta || ''), String(d.assistantMessageID || ''), Number(d.ordinal) || 0);
+      return;
+    case 'session.text.ended':
+      ocEndedStream(s, p, 'text', String(d.assistantMessageID || ''), Number(d.ordinal) || 0, d.text);
+      return;
+    case 'session.tool.input.started': {
+      ocFlushStream(s, p);
+      const id = String(d.id || '');
+      if (!id) return;
+      const name = String(d.name || 'tool');
+      oc.toolNames.set(id, name);
+      ocSetActivity(s, 'calling', `Preparing ${name}`);
+      pushEvent(s, { kind: 'tool', toolId: id, tool: name, text: '', preparing: true });
+      return;
+    }
+    case 'session.tool.input.ended':
+      return;
+    case 'session.tool.called': {
+      const id = String(d.id || '');
+      if (!id) return;
+      const name = oc.toolNames.get(id) || 'tool';
+      const input = d.input && typeof d.input === 'object' ? d.input : {};
+      oc.openTools.set(id, { name, at: Date.now() });
+      ocSetActivity(s, 'running', `Running ${name}`);
+      broadcastProgress(s, id, '');
+      pushEvent(s, { kind: 'tool', toolId: id, tool: name, text: toolSummary(input), args: argsToJson(input) });
+      if (s.review && s.model && !OC_READ_ONLY_TOOLS.has(name)) {
+        const promise = ocReview(s, p, name, input).then((r) => {
+          if (r && sessions.has(s.id) && procs.get(s.id) === p) pushEvent(s, { kind: 'review', verdict: r.verdict, text: r.reason || '' });
+          return r;
+        }).catch(() => null);
+        oc.reviews.set(id, promise);
+      }
+      return;
+    }
+    case 'session.tool.progress':
+      return;
+    case 'session.tool.success': {
+      const id = String(d.id || '');
+      const open = oc.openTools.get(id);
+      oc.openTools.delete(id);
+      const name = oc.toolNames.get(id) || (open && open.name) || 'tool';
+      const at = open && open.at ? open.at : 0;
+      ocSetActivity(s, 'waiting', `Waiting for ${s.model || 'the model'}`);
+      pushEvent(s, { kind: 'toolres', toolId: id, tool: name, isError: false, ...(at ? { durationMs: Date.now() - at } : {}), text: ocToolText(d) });
+      const edited = ocEditedFiles(d.metadata);
+      if (edited.length) pushEvent(s, { kind: 'edited', files: edited });
+      return;
+    }
+    case 'session.tool.failed': {
+      const id = String(d.id || '');
+      const open = oc.openTools.get(id);
+      oc.openTools.delete(id);
+      const name = oc.toolNames.get(id) || (open && open.name) || 'tool';
+      const at = open && open.at ? open.at : 0;
+      const err = d.error || {};
+      const content = ocToolText(d);
+      const msg = String(err.message || err.type || 'Tool failed');
+      ocSetActivity(s, 'waiting', `Waiting for ${s.model || 'the model'}`);
+      pushEvent(s, { kind: 'toolres', toolId: id, tool: name, isError: true, ...(at ? { durationMs: Date.now() - at } : {}), text: ocCap(content ? `${msg}\n${content}` : msg, 4000) });
+      return;
+    }
+    case 'session.step.ended':
+      if (d.finish === 'tool-calls') ocSetActivity(s, 'waiting', `Waiting for ${s.model || 'the model'}`);
+      return;
+    case 'session.step.failed': {
+      const err = d.error || {};
+      if (err.type === 'aborted' || oc.aborting) return; // the Interrupted note covers it
+      pushEvent(s, { kind: 'err', text: `Model error: ${err.message || err.type || 'step failed'}\n` });
+      return;
+    }
+    case 'session.execution.succeeded':
+      ocSettle(s, p, 'succeeded');
+      return;
+    case 'session.execution.interrupted':
+      ocSettle(s, p, 'interrupted');
+      return;
+    case 'session.execution.failed': {
+      const err = d.error || {};
+      pushEvent(s, { kind: 'err', text: `Model error: ${err.message || err.type || 'run failed'}\n` });
+      ocSettle(s, p, 'failed');
+      return;
+    }
+    case 'session.idle':
+      ocSettle(s, p, 'idle');
+      return;
+    case 'session.renamed': {
+      const title = String(d.title || '').trim().slice(0, 120);
+      if (!title) return;
+      const h = p.harness || {};
+      const def = `${h.name || h.id || 'OpenCode'} · ${path.basename(s.cwd)}`;
+      if (s.title === def) { s.title = title; broadcastSessions(); scheduleSave(); markTranscript(s); }
+      return;
+    }
+    case 'session.model.selected': {
+      const m = d.model || {};
+      if (m.id && m.providerID && (m.id !== s.model || m.providerID !== s.provider)) {
+        s.model = String(m.id);
+        s.provider = String(m.providerID);
+        broadcastSessions();
+        scheduleSave();
+      }
+      return;
+    }
+    case 'session.inbox.delivered': {
+      // A message queued while the previous turn ran is starting now: drop its "queued" label.
+      const inboxID = String(d.inboxID || '');
+      const seq = oc.queued.get(inboxID);
+      if (seq == null) return;
+      oc.queued.delete(inboxID);
+      const ev = s.events.find((e) => e.seq === seq);
+      if (ev && ev.queued) { ev.queued = false; broadcastEventUpdate(s, ev); scheduleSave(); markTranscript(s); }
+      return;
+    }
+    case 'session.inbox.cancelled': {
+      const inboxID = String(d.inboxID || '');
+      const seq = oc.queued.get(inboxID);
+      if (seq == null) return;
+      oc.queued.delete(inboxID);
+      const ev = s.events.find((e) => e.seq === seq);
+      if (ev && ev.queued) { ev.queued = false; broadcastEventUpdate(s, ev); scheduleSave(); }
+      return;
+    }
+    case 'permission.asked':
+      ocPermissionAsked(s, p, d).catch((e) => console.error('OpenCode permission:', e));
+      return;
+    case 'permission.replied': {
+      const requestID = String(d.requestID || d.id || '');
+      if (!requestID) return;
+      p.ocAsks.delete(requestID);
+      p.asks.delete(requestID);
+      const last = [...s.events].reverse().find((e) => e.askId === requestID && (e.kind === 'ask' || e.kind === 'answer'));
+      if (last && last.kind === 'ask') pushEvent(s, { kind: 'answer', askId: requestID, text: `Answered in OpenCode (${String(d.reply || 'replied')})` });
+      if (!p.asks.size && s.state === 'waiting' && oc.running) setState(s, 'running');
+      return;
+    }
+    case 'form.created': {
+      const form = d.form;
+      if (!form || !form.id || !Array.isArray(form.fields) || !form.fields.length) return;
+      oc.forms.set(String(form.id), { form, answers: {} });
+      ocAskFormField(s, p, String(form.id), 0);
+      return;
+    }
+    case 'form.replied': {
+      const formId = String(d.id || '');
+      if (!formId) return;
+      oc.forms.delete(formId);
+      for (const [askId, info] of [...p.ocAsks]) if (info.kind === 'form' && info.formId === formId) { p.ocAsks.delete(askId); p.asks.delete(askId); }
+      const last = [...s.events].reverse().find((e) => e.askId === formId && (e.kind === 'ask' || e.kind === 'answer'));
+      if (last && last.kind === 'ask') pushEvent(s, { kind: 'answer', askId: formId, text: 'Answered in OpenCode' });
+      if (!p.asks.size && s.state === 'waiting' && oc.running) setState(s, 'running');
+      return;
+    }
+    case 'form.cancelled': {
+      const formId = String(d.id || '');
+      if (!formId) return;
+      oc.forms.delete(formId);
+      for (const [askId, info] of [...p.ocAsks]) {
+        if (info.kind !== 'form' || info.formId !== formId) continue;
+        p.ocAsks.delete(askId); p.asks.delete(askId);
+        const last = [...s.events].reverse().find((e) => e.askId === askId && (e.kind === 'ask' || e.kind === 'answer'));
+        if (last && last.kind === 'ask') pushEvent(s, { kind: 'answer', askId, text: 'Cancelled' });
+      }
+      if (!p.asks.size && s.state === 'waiting' && oc.running) setState(s, 'running');
+      return;
+    }
+    default:
+  }
+}
+
+async function ocBoot(p) {
+  const s = p.oc.sess;
+  const oc = p.oc;
+  if (oc.sessionId) {
+    let exists = false;
+    try { await ocFetch(p, 'GET', `/api/session/${oc.sessionId}`); exists = true; } catch {}
+    if (exists) {
+      // Resumed session: make sure it uses the model/effort this bridge session carries now.
+      try { await ocFetch(p, 'POST', `/api/session/${oc.sessionId}/model`, { model: ocModelRef(s) }); } catch {}
+    } else {
+      oc.sessionId = '';
+      s.ocSessionId = '';
+      scheduleSave();
+    }
+  }
+  if (!oc.sessionId) {
+    let created;
+    try {
+      const res = await ocFetch(p, 'POST', '/api/session', { location: { directory: oc.cwd }, model: ocModelRef(s) });
+      created = res && res.data;
+    } catch (e) {
+      ocError(p, e, 'OpenCode could not create a session');
+      return false;
+    }
+    if (!created || !created.id) {
+      pushEvent(s, { kind: 'err', text: 'OpenCode did not return a session id\n' });
+      return false;
+    }
+    oc.sessionId = String(created.id);
+    s.ocSessionId = oc.sessionId;
+    scheduleSave();
+  }
+  ocStartEvents(s, p);
+  return true;
+}
+
+// A native OpenCode "process" for procs: a private `opencode serve` sidecar plus its SSE event stream.
+function ocStart(s, harness, prompt) {
+  if (procs.has(s.id)) return procs.get(s.id);
+  const h = withBackend(harness, s.provider);
+  if (!s.model || !s.provider) {
+    pushEvent(s, { kind: 'err', text: 'OpenCode needs a model: pick one in this chat\'s settings (Model) and send again.\n' });
+    setState(s, 'idle');
+    return null;
+  }
+  const cli = ocResolveCli();
+  if (!cli.file) {
+    pushEvent(s, { kind: 'err', text: `${cli.reason}\n` });
+    setState(s, 'idle');
+    return null;
+  }
+  let cmd, args;
+  try {
+    [cmd, args] = resolveLaunch(cli.file, ['serve', '--hostname', '127.0.0.1', '--port', '0']);
+  } catch (e) {
+    pushEvent(s, { kind: 'err', text: `Could not start OpenCode: ${e.message}\n` });
+    setState(s, 'idle');
+    return null;
+  }
+  const dir = ocSessionDir(s.id);
+  const env = buildEnv(h, { model: s.model, provider: s.provider, providerUrl: (providerInfo(s.provider) || {}).v1 || '', providerKey: (providerInfo(s.provider) || {}).key || '', cwd: s.cwd });
+  env.XDG_CONFIG_HOME = path.join(OC_ROOT, 'config');
+  env.XDG_DATA_HOME = path.join(dir, 'data');
+  env.XDG_STATE_HOME = path.join(dir, 'state');
+  env.XDG_CACHE_HOME = path.join(OC_ROOT, 'cache');
+  env.OPENCODE_DISABLE_AUTOUPDATE = 'true';
+  env.HARNESS_REMOTE_OC_KEY = (providerInfo(s.provider) || {}).key || 'local-key';
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify(ocConfig(s));
+  try {
+    for (const d of [path.join(OC_ROOT, 'config'), path.join(OC_ROOT, 'cache'), path.join(dir, 'data'), path.join(dir, 'state')]) fs.mkdirSync(d, { recursive: true });
+  } catch {}
+  let child;
+  try {
+    child = spawn(cmd, args, { cwd: s.cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  } catch (e) {
+    pushEvent(s, { kind: 'err', text: `Failed to start OpenCode: ${e.message}\n` });
+    setState(s, 'idle');
+    return null;
+  }
+  const oc = {
+    sess: s, cwd: s.cwd, base: '', auth: '', sessionId: s.ocSessionId || '', readyOk: false, closed: false, gen: 0,
+    stream: { kind: null, text: '', key: '' }, streamTimer: null, acc: new Map(),
+    toolNames: new Map(), openTools: new Map(), reviews: new Map(), forms: new Map(), queued: new Map(),
+    sseCtl: null, aborting: false, running: false, idleTimer: null, lastActivity: Date.now(), stderrTail: '', chain: Promise.resolve(),
+  };
+  let resolveReady;
+  oc.ready = new Promise((r) => { resolveReady = r; });
+  const p = { child, harness: h, rpc: true, oc, asks: new Map(), ocAsks: new Map() };
+  procs.set(s.id, p);
+  if (child.pid) {
+    ocSidecarsRuntime.set(child.pid, { pid: child.pid, sessionId: s.id, at: Date.now() });
+    ocSaveSidecars();
+  }
+  let outBuf = '';
+  let handshakeDone = false;
+  let port = 0;
+  let password = '';
+  const fail = (msg) => {
+    if (handshakeDone) return;
+    handshakeDone = true;
+    oc.failed = true;
+    oc.readyOk = false;
+    if (procs.get(s.id) === p) procs.delete(s.id);
+    if (sessions.has(s.id)) {
+      pushEvent(s, { kind: 'err', text: `${msg}\n` });
+      if (s.state === 'running' || s.state === 'waiting') setState(s, 'idle');
+    }
+    resolveReady(false);
+    ocStopChild(p);
+  };
+  const startTimer = setTimeout(() => fail(`OpenCode server did not start within ${Math.round(OC_START_TIMEOUT_MS / 1000)}s${oc.stderrTail ? ` (${oc.stderrTail.slice(-300)})` : ''}. The native OpenCode harness needs the OpenCode 2.x CLI (npm i -g @opencode/cli, or the desktop app).`), OC_START_TIMEOUT_MS);
+  if (startTimer.unref) startTimer.unref();
+  const maybeReady = () => {
+    if (handshakeDone || !port || !password) return;
+    handshakeDone = true;
+    clearTimeout(startTimer);
+    oc.base = `http://127.0.0.1:${port}`;
+    oc.auth = 'Basic ' + Buffer.from('opencode:' + password).toString('base64');
+    ocBoot(p).then((ok) => {
+      if (!ok) { oc.readyOk = false; if (procs.get(s.id) === p) procs.delete(s.id); ocStopChild(p); }
+      else oc.readyOk = true;
+      resolveReady(oc.readyOk);
+    }).catch((e) => { ocError(p, e, 'OpenCode start failed'); oc.readyOk = false; ocStopChild(p); resolveReady(false); });
+  };
+  child.stdout.on('data', (chunk) => {
+    outBuf += chunk.toString('utf8');
+    let i;
+    while ((i = outBuf.indexOf('\n')) >= 0) {
+      const line = outBuf.slice(0, i).trim();
+      outBuf = outBuf.slice(i + 1);
+      if (!line) continue;
+      let m;
+      if ((m = /^server listening on http:\/\/127\.0\.0\.1:(\d+)/.exec(line))) { port = Number(m[1]); maybeReady(); }
+      else if ((m = /^server password (\S+)/.exec(line))) { password = m[1]; maybeReady(); }
+      else if (/^opencode server listening/.test(line)) fail('OpenCode 1.x server detected; the native OpenCode harness needs OpenCode 2.x (npm i -g @opencode/cli, or the desktop app).');
+    }
+  });
+  child.stderr.on('data', (chunk) => { oc.stderrTail = (oc.stderrTail + chunk.toString('utf8')).slice(-2000); });
+  child.on('error', (e) => fail(`OpenCode failed to start: ${e.message}`));
+  child.on('close', (code, signal) => {
+    clearTimeout(startTimer);
+    if (!handshakeDone) fail(`OpenCode server exited before it was ready (${code ?? signal ?? 'closed'})${oc.stderrTail ? `: ${oc.stderrTail.slice(-300)}` : ''}`);
+    ocClose(s, p, code, signal);
+  });
+  return p;
+}
+
+setImmediate(() => { try { ocPruneOrphans(); } catch (e) { console.error(`OpenCode orphan cleanup: ${e.message}`); } });
+
 // ---------------------------------------------------------------- sessions
 
 const sessions = new Map();
@@ -2247,8 +3240,8 @@ const procs = new Map();
 let saveTimer = null;
 function writeSessions() {
     const data = [...sessions.values()].map((s) => {
-      const { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, archived } = s;
-      return { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, summary, summaryAt, summaryTurns, archived: !!archived, viewedPaths: [...(s.viewedPaths ?? [])] };
+      const { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, ocSessionId, summary, summaryAt, summaryTurns, archived } = s;
+      return { id, title, harness, cwd, model, provider, thinking, permissions, review, reviewModel, reviewProvider, createdAt, updatedAt, turns, state, seq, events, bionicMode, bionicProject, bionicSession, bionicReplayed, bionicSyncedAt, ...(ocSessionId ? { ocSessionId } : {}), summary, summaryAt, summaryTurns, archived: !!archived, viewedPaths: [...(s.viewedPaths ?? [])] };
     });
   try { saveJson(sessionsPath, data, 0o600); } catch (e) { console.error('save failed:', e.message); }
 }
@@ -2465,14 +3458,16 @@ function createSession({ harness, cwd, model, provider, title, permissions, revi
   const prov = providerInfo(backend);
   const via = prov ? ` (${prov.label})` : '';
   pushEvent(s, { kind: 'status', text: `Session created: ${h.name || h.id} in ${dir}${model ? ` with ${model}${via}` : ''}` });
-  if (h.mode === 'interactive') startProcess(s, h, null);
+  // interactive harnesses need their one long-lived process at once; a native OpenCode chat starts its private
+  // server now too, so its first boot (about 5 s on a brand-new data folder) happens while the user types.
+  if (h.mode === 'interactive' || h.native === 'opencode') startProcess(s, h, null);
   broadcastSessions();
   return s;
 }
 
 // ---------------------------------------------------------------- structured output for turn-mode harnesses
 
-// A harness definition opts in with `output: { format: "jsonl", ... }` (PRESETS.opencode is the built-in example).
+// A harness definition opts in with `output: { format: "jsonl", ... }` (see harnesses.example.json for a working shape).
 // Each stdout line is JSON; output.rules map a record to transcript events with dot paths ("a.b.c", "a|b" tries alternatives):
 //   { match: "text", path: "type", emit: { kind: "text", text: "part.text" } }
 //   emit kinds: text, think, tool (toolId, tool, text, args), toolres (toolId, tool, text, isError), err, status, out.
@@ -2589,6 +3584,7 @@ function adapterLineHandler(s, p, h) {
 }
 
 function startProcess(s, harness, prompt) {
+  if (harness && harness.native === 'opencode') return ocStart(s, harness, prompt);
   const h = withBackend(harness, s.provider);
   const prov = providerInfo(s.provider) || { v1: '', root: '', key: '' };
   const vars = { prompt: prompt ?? '', model: s.model, provider: s.provider || '', providerUrl: prov.v1, providerRoot: prov.root, providerKey: prov.key, thinking: s.thinking || '', session: s.id, cwd: s.cwd, ollama: config.ollama, lmstudio: config.lmstudio };
@@ -3564,7 +4560,7 @@ function sendToSession(s, text, images = [], thumbs = [], interrupt = false, fil
     pushEvent(s, ev);
     // The driver stores the queued item under this event's seq: queue ops match by id, not text,
     // because an image-only send shows "" here but "See the attached image." in the driver.
-    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, qid: ev.seq, ...imgs, ...sk } : { type: 'prompt', message, ...imgs, ...sk });
+    rpcWrite(p, busy ? { type: 'prompt', message, queued: true, qid: ev.seq, ...imgs, ...sk } : { type: 'prompt', message, ...imgs, ...sk }, ev.seq);
     if (!busy) setState(s, 'running');
     s.turns++;
     return;
@@ -3709,6 +4705,10 @@ function stopSession(s, signal = 'SIGINT') {
 }
 
 function deleteSession(s) {
+  // The isolated OpenCode data folder goes with the chat; while its server is still alive the wipe waits for the process to exit (Windows locks its files).
+  const ocProc = procs.get(s.id);
+  if (ocProc && ocProc.oc) ocProc.oc.wipeOnClose = true;
+  else { try { fs.rmSync(ocSessionDir(s.id), { recursive: true, force: true }); } catch {} }
   stopSession(s, 'SIGTERM');
   try { fs.unlinkSync(controlPath(s)); } catch {}
   dropBionicSessionInMap(s.id);

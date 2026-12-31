@@ -42,8 +42,10 @@ Leave the window open while you use the app. It prints the pairing code:
 ```
 Harness Bridge 1.2.0 listening on http://0.0.0.0:8787
 Harnesses:
+  ✓ Bionic
   ✓ Pi
-  ✗ OpenCode  (opencode was not found on PATH)
+  ✓ OpenCode
+  ✗ Crush  (crush was not found on PATH)
 Reachable at:
   http://192.168.1.20:8787  (wlan0)
   http://100.88.12.4:8787   (tailscale0, Tailscale)
@@ -89,25 +91,15 @@ Every released version is published as a GitHub release with its APK attached (`
 
 Each harness has a **mode**:
 
-- **turn** (Aider, OpenCode, Goose, Codex): every message runs the harness once in the session's folder, using its own continue/resume flag so the conversation carries on.
-- **interactive** (Ollama chat, Shell): one long-lived PTY process; messages and keys go to it as keystrokes.
+- **rpc** (Pi, Bionic, OpenCode): the bridge holds one long-lived worker per session and speaks its event protocol, so the app shows live thinking, streaming text, tool cards and approval cards. Pi and the Bionic driver speak pi's JSONL RPC records over stdio; OpenCode uses its own native 2.x server API (see OpenCode notes).
+- **turn** (Crush, Goose, Aider, Qwen Code, Cline, Kilo, OpenHands, custom harnesses): every message runs the harness once in the session's folder, using its own continue/resume flag so the conversation carries on.
+- **interactive**: one long-lived process fed on stdin (no built-in preset ships in this mode).
 
 Transcripts are kept by the bridge in `~/.harness-remote/sessions.json`, so you can close the app and pick up where you left off.
 
 ### Built-in presets
 
-| id | Runs | LM Studio | Ollama |
-|---|---|---|---|
-| `pi` | RPC mode, one long-lived process per session | `--provider lmstudio --model <id>` | `--provider ollama --model <tag>` |
-| `aider` | `aider --message …` (+ `--restore-chat-history`) | `--model lm_studio/<id>` | `--model ollama_chat/<tag>` |
-| `opencode` | `opencode run …` (+ `--continue`) | `--model lmstudio/<id>` | `--model ollama/<tag>` |
-| `codex` | `codex exec --oss --sandbox workspace-write …` | `-m <id>` | `-m <tag>` |
-| `goose` | `goose run …` (+ `--resume`) | n/a | `GOOSE_PROVIDER=ollama GOOSE_MODEL=<tag>` |
-| `ollama-chat` | `ollama run <tag>` in a PTY | n/a | positional |
-| `shell` | your login shell in a PTY | n/a. **Disabled by default** |
-| `bionic` | drives the Bionic desktop app over its debug port ([Bionic](#bionic)) | Bionic's own model | n/a |
-
-Presets whose command isn't installed show up greyed out, with the reason.
+The current built-in list lives in the [Harnesses](#harnesses) table below (Bionic, Pi and native OpenCode in `rpc` mode; Crush, Goose, Aider, Qwen Code, Cline CLI, Kilo Code CLI and OpenHands CLI in `turn` mode). Presets whose command isn't installed, or whose OpenCode is older than 2.x, show up greyed out with the reason.
 
 ### Pi notes
 
@@ -117,6 +109,19 @@ Presets whose command isn't installed show up greyed out, with the reason.
 - **Approvals** appear in a panel fixed above the message box, with per-tool and per-session allowances. Read, grep, find and ls never ask.
 - **Pi models:** pi only uses models in `~/.pi/agent/models.json`; the bridge adds the model you picked under an `lmstudio`/`ollama` provider if missing. Each phone session maps to its own pi session.
 - Local models usually need a bigger context window than the default for agent work.
+
+### OpenCode notes (native, 2.x)
+
+- **Needs OpenCode 2.x**: the `@opencode/cli` package (`npm i -g @opencode/cli`) or the CLI bundled with the OpenCode desktop app (found automatically on Windows at `%LOCALAPPDATA%\Programs\ai.opencode.desktop\opencode-cli.exe`). An older 1.x `opencode` on PATH is reported as too old instead of being half-supported; the old 1.x `opencode run` JSONL mode is gone from the preset (it is now just an example of a custom harness with an `output` adapter).
+- **How it runs**: one private `opencode serve --hostname 127.0.0.1 --port 0` child process per bridge session, stopped after two idle minutes (`opencodeIdleKillMs`, default 120000) and started again on the next message, resuming the same OpenCode session. Its data lives in `<config dir>/opencode/sessions/<session id>/` (so it is not mixed with the chats in your own OpenCode app, and deleting the phone chat removes the folder). Server processes left behind by a crash are cleaned up the next time the bridge starts.
+- **Everything the phone knows**: live thinking and text deltas, tool cards (preparing -> args -> result, with duration), the Edited files card parsed from OpenCode's own diffs, OpenCode's generated chat title, model errors.
+- **Approvals**: with Permissions set to Ask, OpenCode's permission system asks the phone for edits, shell commands, web fetches/searches, subagents and folders outside the project (read/glob/grep/questions/skill/todo stay silent). The card offers **Allow once**, **Always allow** and **No**; No shows up as a declined tool call and the agent carries on. With Auto, everything is allowed (OpenCode `permissions` allow-all).
+- **Questions**: OpenCode's `question` tool (and any other OpenCode form) becomes a normal ask card (choices, free text, or one card per field for multi-question forms).
+- **Sending**: a message sent while it works is queued (delivered after the current turn; the queued label clears when it starts). **⚡ Send now** interrupts the running turn and sends right after. Stop interrupts too.
+- **Model and effort**: the model picked in the phone is wired into the private server's inline config (`OPENCODE_CONFIG_CONTENT`); switching model restarts the server with the same OpenCode session. Effort levels low/medium/high are declared as OpenCode model variants, which become `reasoning_effort` on the provider request.
+- **Reviewer**: same second-opinion prompt as Pi, run on the configured reviewer model before an approval card appears; a concern prefixes the card with a warning. It cannot block a call OpenCode itself has allowed (Auto mode only annotates the tool card).
+- **Undo**: the swirl on a user message truncates the phone transcript and rolls OpenCode's own history back to before that message (stage + commit revert).
+- **Not covered**: the guard's System32 hard deny and delete scan belong to the Pi/Bionic guard, not OpenCode; OpenCode enforces only its own permission rules. Chat history is not shared with the OpenCode desktop app.
 
 ### In a chat
 
@@ -193,7 +198,8 @@ Bionic's models run on the LM Studio runtime, so any model its server lists also
     "nanogpt": { "label": "NanoGPT proxy", "url": "http://127.0.0.1:8789/v1", "apiKey": "…" }
   },
   "harnessesFile": "harnesses.json", // optional; default is harnesses.json next to config.json
-  "harnesses": []                    // overrides of presets and custom harnesses (see below)
+  "harnesses": [],                   // overrides of presets and custom harnesses (see below)
+  "opencodeIdleKillMs": 120000       // optional; how long an idle OpenCode chat keeps its private server alive
 }
 ```
 
@@ -201,13 +207,13 @@ Bionic's models run on the LM Studio runtime, so any model its server lists also
 
 ### Harnesses
 
-Built-in presets (interfaces checked 2026-12-31 against each tool's current docs; only Pi and Bionic are installed on this PC, the rest are wired from their docs and honestly show as "was not found on PATH" until installed):
+Built-in presets (interfaces checked 2026-12-31: Bionic, Pi and OpenCode were exercised against the real tools here; the turn-mode presets below were checked against each tool's current docs and CLI help only, since those tools are not installed on this PC, and honestly show as "was not found on PATH" until installed):
 
 | id | Mode | How it runs | Providers | Continuation |
 |---|---|---|---|---|
 | `bionic` | rpc | Bionic desktop app through `bionic-driver.mjs` | Bionic's own | per Bionic chat |
 | `pi` | rpc | `pi --mode rpc` (live thinking, tool calls, approval cards, reviewer) | LM Studio, Ollama, any `providers` entry (added to `~/.pi/agent/models.json`) | `--session-id` |
-| `opencode` | turn + JSONL adapter | `opencode run --auto --format json` | all: declared inline through `OPENCODE_CONFIG_CONTENT` | `--continue` |
+| `opencode` | rpc (native) | private `opencode serve` (OpenCode 2.x) per chat + `/api/event` SSE: streaming, tool cards, edited files, approval + question cards, stop, queue, undo, reviewer (see OpenCode notes) | all: declared inline through `OPENCODE_CONFIG_CONTENT` | OpenCode session id per chat (stored as `ocSessionId`) |
 | `crush` | turn | `crush run --quiet --yolo` (plain text) | all as `provider/model`; define the providers once in your Crush config under the same ids | `--continue` |
 | `goose` | turn | `goose run --quiet --name harness-remote-<id> --with-builtin developer --text` | Ollama native; LM Studio and every `providers` entry via `GOOSE_PROVIDER=openai` + `OPENAI_HOST` | `--resume` |
 | `aider` | turn | `aider --message … --yes-always` | `lm_studio/…`, `ollama_chat/…`, others as `openai/…` + `OPENAI_API_BASE` | `--restore-chat-history` |
@@ -262,9 +268,9 @@ Add a `harnesses.json` next to `config.json` (or set `"harnessesFile"`), or put 
 
 Placeholders: `{prompt}` `{model}` `{provider}` `{session}` `{cwd}` `{ollama}` `{lmstudio}` `{providerUrl}` (provider base ending in `/v1`) `{providerRoot}` (host root) `{providerKey}` (provider API key, or a dummy for keyless local servers). `{modelArgs}` expands to the backend's `modelArgs` when a model is chosen; `{thinkingArgs}` expands to `thinkingArgs` when an effort level is set. Arguments go straight to the process with no shell in between. `backends` are per-provider overrides; `openaiCompat` is used for every provider without an explicit backend (LM Studio, Ollama and all `providers` entries), which is how a harness opts into OpenAI-compatible providers. A plain `"models": ["lmstudio"]` also works for a harness that needs no per-provider flags. `env` is always applied; `modelEnv` only when a model is chosen.
 
-`mode: "rpc"` expects the JSONL records Pi uses (`agent_start`, `message_update` text/thinking/toolcall deltas, `tool_execution_start/update/end`, `agent_settled`, `extension_ui_request`); only Pi and the Bionic driver speak that today. That is the only mode with live token streaming, tool call cards and approval questions. `turn` harnesses stream their stdout (plain text, or the mapped events of an `output` adapter) and then end their turn; `interactive` is one long-lived process fed on stdin.
+`mode: "rpc"` is the structured mode in the app (live tokens, tool cards, approval cards, reviewer toggle). Pi and the Bionic driver speak pi's JSONL records (`agent_start`, `message_update` text/thinking/toolcall deltas, `tool_execution_start/update/end`, `agent_settled`, `extension_ui_request`); the built-in OpenCode harness reports `rpc` too but is driven natively over OpenCode 2.x's HTTP + SSE API, which a custom harness definition cannot select. Custom harnesses are `turn` (stdout, plain text or the mapped events of an `output` adapter) or `interactive` (one long-lived process fed on stdin).
 
-Output adapter paths are dot paths into each JSON line (`"part.state.output"`); `a|b` tries alternatives; `emit` may be one object or a list. Kinds: `text`, `think`, `tool` (`toolId`, `tool`, `text` summary, `args` as JSON), `toolres` (`toolId`, `tool`, `text`, `isError` as a boolean, `"truthy:<path>"` or `"nonzero:<path>"`), `err`, `status`, `out`. `match` is compared with `rule.path` (default `"type"`); `equals` (a value or a list) compares a nested path instead. `endOn` ends the turn if the process is still alive `afterMs` after a terminal record, for CLIs that print a final event and then linger (OpenCode does). See `harnesses.example.json` for a runnable-shaped example.
+Output adapter paths are dot paths into each JSON line (`"part.state.output"`); `a|b` tries alternatives; `emit` may be one object or a list. Kinds: `text`, `think`, `tool` (`toolId`, `tool`, `text` summary, `args` as JSON), `toolres` (`toolId`, `tool`, `text`, `isError` as a boolean, `"truthy:<path>"` or `"nonzero:<path>"`), `err`, `status`, `out`. `match` is compared with `rule.path` (default `"type"`); `equals` (a value or a list) compares a nested path instead. `endOn` ends the turn if the process is still alive `afterMs` after a terminal record, for CLIs that print a final event and then linger. See `harnesses.example.json` for a runnable-shaped example.
 
 ## Security
 
@@ -296,14 +302,15 @@ JSON over a WebSocket at `/ws` (`Authorization: Bearer <token>`). Requests carry
 | `bionic-set-model {id, model, effort?}` | starts a new chat with the model (Bionic can't change it in place) |
 | `ls {path}` · `create {...}` · `subscribe {id, after}` · `send {id, text, images?, files?, interrupt?, cid?}` · `set-model` · `set-effort` · `set-review` · `stdin` · `stop` · `restart` · `rename` · `delete` · `answer {id, askId, value}` | as per app behavior |
 
-Event kinds: `user`, `out`, `err`, `status`, `exit`, and for RPC harnesses (plus turn harnesses with an `output` adapter) `think`, `text`, `tool`, `toolres`; `ask`, `answer`, `review` come from RPC harnesses. The bridge pushes `{t:"sessions"}` on every state change. HTTP: `GET /` (browser page), `/health`, `/file?path=`, `/photo`, `POST /upload` (chunked), `POST /pair {code}`.
+Event kinds: `user`, `out`, `err`, `status`, `exit`, and for RPC harnesses (plus turn harnesses with an `output` adapter) `think`, `text`, `tool`, `toolres`; `ask`, `answer`, `review` come from RPC harnesses (Pi, Bionic, OpenCode native, which also emits `edited`). The bridge pushes `{t:"sessions"}` on every state change. HTTP: `GET /` (browser page), `/health`, `/file?path=`, `/photo`, `POST /upload` (chunked), `POST /pair {code}`.
 
 ## Limitations
 
 - Output is cleaned text, not a full terminal emulator.
-- "Connect to any harness" means any CLI that can run one prompt non-interactively: turn-mode harnesses get their stdout shown (plain text, or structured events when an `output` adapter is configured). Only RPC harnesses (Pi, Bionic) stream tokens, show tool cards and ask approval questions. Turn-mode harnesses therefore run with their own auto-approve flags (e.g. `--yolo`, `--auto`, `--yes-always`), outside the bridge's approval cards.
+- "Connect to any harness" means any CLI that can run one prompt non-interactively: turn-mode harnesses get their stdout shown (plain text, or structured events when an `output` adapter is configured). Only the three built-in `rpc` harnesses (Pi, Bionic, OpenCode) stream tokens, show tool cards and ask approval questions natively. Turn-mode harnesses therefore run with their own auto-approve flags (e.g. `--yolo`, `--auto`, `--yes-always`), outside the bridge's approval cards.
 - "Needs input" is a heuristic (quiet 1.5 s + prompt-looking line).
-- Turn-mode harnesses with folder-scoped resume (`opencode`, `crush`, `qwen`, `kilo`) share history between two sessions on the same folder.
+- Turn-mode harnesses with folder-scoped resume (`crush`, `qwen`, `kilo`) share history between two sessions on the same folder.
+- OpenCode native limits: needs OpenCode 2.x; each phone chat has its own OpenCode data folder (not your desktop app's chat list); the Reviewer only warns on OpenCode approval cards and cannot veto Auto-mode tool calls; OpenCode's own permission rules are the only guard inside it (the Pi/Bionic guard's System32 and delete rules do not apply to it).
 - Session continuation for `cline` and `openhands` is not wired (their CLIs need a captured session id).
 - The companion APK 1.6.218+ shows model chips for extra `providers`; older APKs can still pick those providers and type the model name by hand.
 - Interactive PTY presets are not shipped; a custom `interactive` harness needs a Unix PTY (not available on Windows).
