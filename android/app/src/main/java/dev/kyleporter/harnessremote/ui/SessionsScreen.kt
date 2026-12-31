@@ -192,18 +192,24 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     // reuses a sync from the last minute unless forced (the Refresh button).
     fun syncBionicNames(force: Boolean = false) {
         if (!bionic || conn != ConnState.Connected) return
-        scope.launch { runCatching { client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", force) } } }
+        scope.launch { runCatchingCancellable { client.request("bionic-sync-names", timeoutMs = 45_000) { put("force", force) } } }
     }
-    fun loadBionicCatalog() {
+    // [notify] surfaces a failed catalog read (pull-to-refresh, the Refresh button); the automatic
+    // loads on entry / after a delete stay quiet, they run on every visit and Projects shows its own state.
+    fun loadBionicCatalog(notify: Boolean = false) {
         if (!bionic || conn != ConnState.Connected) return
-        scope.launch { runCatching { hub.refreshCatalog(client).await() } }
+        scope.launch {
+            runCatchingCancellable { hub.refreshCatalog(client).await() }
+                .onFailure { if (notify) say(it.message ?: "Could not read Bionic's chats") }
+        }
     }
     // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
+    // The catalog row's model/effort go along, so the new session's header is right on the first frame.
     fun openDesktop(p: BionicProject, chat: BionicChat) {
         if (busy != null) return
         busy = "Opening ${chat.name}…"
         scope.launch {
-            runCatching { client.bionicOpen(p.id, chat.id, chat.name) }
+            runCatchingCancellable { client.bionicOpen(p.id, chat.id, chat.name, chat.model, chat.effort) }
                 .onSuccess { hub.route.value = Route.Session(it.id) }
                 .onFailure {
                     // A row that will not open may be a chat deleted in Bionic since the list was read:
@@ -227,12 +233,16 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             // The spinner tracks the session list (the thing being refreshed): it lands in ~16 ms.
             // The Bionic catalog (sync-names + bionic-list, ~1.5 s each) finishes behind it in
             // parallel, so the pull is a quick spin like Projects instead of waiting on both.
-            runCatching { client.request("list") }
+            // Both halves report a failure instead of swallowing it (the pull used to spin and finish
+            // silently with a stale list when the bridge refused or the socket dropped).
+            runCatchingCancellable { client.request("list") }
+                .onFailure { say(it.message ?: "Could not refresh the chats") }
             refreshing = false
             if (!bionic) return@launch
             // Behind the spinner: joins any catalog refresh already in flight (e.g. from Projects)
             // instead of racing a second one-shot driver against Bionic's debug port.
-            runCatching { hub.refreshCatalog(client, forceNames).await() }
+            runCatchingCancellable { hub.refreshCatalog(client, forceNames).await() }
+                .onFailure { say(it.message ?: "Could not read Bionic's chats") }
         }
     }
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
@@ -300,7 +310,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     LaunchedEffect(rows.isNotEmpty()) {
         if (!restoredScroll && rows.isNotEmpty()) {
             restoredScroll = true
-            hub.overviewScrollChats?.let { (index, offset) -> runCatching { listState.scrollToItem(index, offset) } }
+            hub.overviewScrollChats?.let { (index, offset) -> runCatchingCancellable { listState.scrollToItem(index, offset) } }
         }
     }
     DisposableEffect(Unit) {
@@ -322,7 +332,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             }
             if (openedRunning) {
                 runningTopDone = true
-                runCatching { listState.scrollToItem(0, 0) }
+                runCatchingCancellable { listState.scrollToItem(0, 0) }
             }
         }
     }
@@ -764,7 +774,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 TextButton(onClick = {
                     deleteTarget = null
                     scope.launch {
-                        runCatching { if (isBionic) client.delete(s.id, dropBionic = true, force = true) else client.delete(s.id) }
+                        runCatchingCancellable { if (isBionic) client.delete(s.id, dropBionic = true, force = true) else client.delete(s.id) }
                             .onSuccess { say("Deleted") }
                             .onFailure { say(it.message ?: "Could not delete the session") }
                     }
@@ -798,16 +808,20 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                     deleteConfirm = false
                     scope.launch {
                         var done = 0
+                        var firstError: String? = null
                         for (row in rows) {
-                            runCatching {
+                            runCatchingCancellable {
                                 when (row) {
                                     is ChatRow.Bridge -> client.delete(row.s.id, dropBionic = true, force = true)
                                     is ChatRow.Desktop -> client.bionicDeleteChat(row.project.id, row.chat.id, force = true)
                                 }
-                            }.onSuccess { done++ }
+                            }.onSuccess { done++ }.onFailure { if (firstError == null) firstError = it.message }
                         }
                         exitSelecting()
-                        say(if (done == rows.size) "Deleted $done chat${if (done == 1) "" else "s"}" else "Deleted $done of ${rows.size}")
+                        say(
+                            if (done == rows.size) "Deleted $done chat${if (done == 1) "" else "s"}"
+                            else "Deleted $done of ${rows.size}" + (firstError?.let { ": $it" } ?: "")
+                        )
                     }
                 }) { Text("Delete", color = Red) }
             },

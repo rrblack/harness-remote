@@ -76,7 +76,7 @@ const CDP_PORT = process.env.BIONIC_CDP_PORT || configBionicPort() || '9222';
 const PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'projects');
 const AUTO = process.env.HARNESS_REMOTE_PERMISSIONS === 'auto' && process.argv[2] !== '--guard'; // the guard never inherits a session's mode
 const DEBUG = !!process.env.BIONIC_DRIVER_DEBUG;
-const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
+const MODES = ['attach', 'create-in', 'list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'context-usage', 'raw-page', 'forkable', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req', 'guard', 'watch-states'];
 const ARGS = process.argv.slice(2);
 const MODE = ARGS[0] && ARGS[0].startsWith('--') && MODES.includes(ARGS[0].slice(2)) ? ARGS[0].slice(2) : 'folder';
 
@@ -101,6 +101,25 @@ function externalApiModelReasoning() {
     }
     return map;
   } catch { return {}; }
+}
+// Context window per enabled external model (maxContextLength from the same file), for the chat's
+// token-usage readout ("123.5k / 229.4k"). 0 = unknown.
+function externalApiModelLimits() {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.lmstudio', 'apps', 'bionic', 'external-api-models.json'), 'utf8'));
+    const map = {};
+    for (const [name, c] of Object.entries(j.models || {})) {
+      const n = Number(c && c.maxContextLength);
+      if (c && c.enabled === true && n > 0) map[name] = n;
+    }
+    return map;
+  } catch { return {}; }
+}
+function usageOf(u) {
+  if (!u || typeof u !== 'object') return null;
+  const n = (v) => { const x = Number(v); return Number.isFinite(x) && x >= 0 ? Math.round(x) : 0; };
+  const before = n(u.before), self = n(u.self), total = n(u.total) || before + self;
+  return total > 0 || before > 0 || self > 0 ? { before, self, total } : null;
 }
 // Chip hygiene on the phone: new-chat model chips are the enabled external entries plus whatever
 // existing chats still bind. A binding to a model LM Studio no longer serves (a purged pack, like
@@ -128,7 +147,7 @@ async function lmsChatModelIds() {
   lmsIdsCache = { at: Date.now(), ids };
   return ids;
 }
-const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
+const ONE_SHOT = ['list', 'surface', 'create-project', 'delete-session', 'delete-project', 'probe-rpc', 'probe-shape', 'probe-raw', 'probe-env', 'probe-dialog', 'probe-del', 'probe-chat', 'rpc-schema', 'modules', 'composer-search', 'session-resources', 'session-details', 'context-usage', 'raw-page', 'forkable', 'set-archived', 'rename', 'move', 'fork', 'side-chat', 'set-shell-mode', 'set-effort', 'set-model', 'chat-status', 'parts', 'entries', 'entry-raw', 'rollback', 'approve-by-req'].includes(MODE);
 const MARG = MODE === 'folder' ? [] : ARGS.slice(1);
 // One-shots that act on a session need the project for their scope.
 const NEEDS_PROJECT = ['attach', 'create-in', 'rename', 'move', 'fork', 'side-chat'].includes(MODE);
@@ -408,6 +427,8 @@ const AGENT = String.raw`(function (ID, BINDING) {
   // suggestions for a query (and, when enabled, workspace file matches).
   A.sessionResources = (scope, sessionId, ms) => signalOnce('sessions', 'sessionResources', { ...scope, sessionId }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
   A.sessionDetails = (scope, sessionId, ms) => signalOnce('sessions', 'sessionDetails', { ...scope, sessionId }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
+  // Bionic's own estimate of how full this chat's context is: the token-usage bar it shows by the composer.
+  A.contextEstimation = (scope, sessionId, ms) => signalOnce('sessions', 'contextEstimation', { ...scope, sessionId }, ms || 10000).then((v) => JSON.parse(JSON.stringify(v)));
   A.composerSearch = (scope, query, sessionId, ms) => signalOnce('sessions', 'composerSearch', {
     ...scope, query: query || '', sessionId: sessionId || null,
     projectEntrySearchEnabled: false, searchWorkspace: false,
@@ -439,6 +460,15 @@ const AGENT = String.raw`(function (ID, BINDING) {
       parentSessionId: s.parentSessionId || '', // side chats branch off this Bionic session id
       firstSignificantEntryId: s.firstSignificantEntryId || '', // the forkPoint the side chat branched from
       archived: !!s.isArchived,
+      // Bionic's own token estimate for this chat (the context-usage bar by its composer), when it reports
+      // one. Parsed inline: this whole agent runs inside Bionic's renderer, so Node-side helpers are out of scope.
+      usage: (() => {
+        const u = s.contextEstimation;
+        if (!u || typeof u !== 'object') return null;
+        const n = (v) => { const x = Number(v); return Number.isFinite(x) && x >= 0 ? Math.round(x) : 0; };
+        const before = n(u.before), self = n(u.self), total = n(u.total) || before + self;
+        return total || before || self ? { before, self, total } : null;
+      })(),
     })).sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
@@ -667,6 +697,9 @@ let meta = {};            // attach result (answer enums, device)
 let attachTimer = null;
 let pingTimer = null;
 let lastAttachError = '';
+let chatGone = false;     // the bound Bionic chat no longer exists: poll nothing, wait for a new message
+const GONE_RE = /was not found|no such session|unknown session|does not exist/i;
+const isGoneError = (m) => GONE_RE.test(String(m || ''));
 
 // ms = 0: no timeout (only for the call that lasts as long as a whole run).
 const cdpSend = (method, params = {}, ms = 15000) => new Promise((resolve, reject) => {
@@ -681,7 +714,7 @@ const cdpSend = (method, params = {}, ms = 15000) => new Promise((resolve, rejec
 async function agent(method, ...args) {
   const expr = `(async () => { const a = window.__hrBionic && window.__hrBionic[${JSON.stringify(ID)}]; if (!a) throw new Error('driver agent is not installed'); return await a.${method}(...${JSON.stringify(args)}); })()`;
   const long = method === 'rpc' && args[0] === 'appendUserMessageAndRunUntilWaiting'; // resolves only when the run ends
-  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, long ? 0 : 30000);
+  const r = await cdpSend('Runtime.evaluate', { expression: expr, returnByValue: true, awaitPromise: true }, long ? 0 : 45000);
   if (r.exceptionDetails) {
     const d = r.exceptionDetails;
     const text = String((d.exception && (d.exception.description || d.exception.value)) || d.text || 'unknown error').split('\n')[0].replace(/^Error: /, '');
@@ -712,7 +745,7 @@ async function connect() {
   }
   await new Promise((resolve, reject) => {
     const ws = new WebSocket(page.webSocketDebuggerUrl);
-    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error('timed out connecting to Bionic\'s debug port')); }, 8000);
+    const t = setTimeout(() => { try { ws.close(); } catch {} reject(new Error('timed out connecting to Bionic\'s debug port')); }, 15000);
     ws.onopen = () => { clearTimeout(t); cdp.ws = ws; resolve(); };
     ws.onerror = () => { clearTimeout(t); reject(new Error('could not open Bionic\'s debug connection')); };
     ws.onclose = () => onDisconnect(ws);
@@ -755,6 +788,7 @@ function onDisconnect(ws) {
 let lostConnection = false; // tell the phone when we are back
 function lostBionic(why) {
   lostConnection = true;
+  dropClaim();
   fail('connection', `${why}. Reconnecting… (a message sent now waits for Bionic, or fails with the reason)`);
   if (run.active) settle(true);
 }
@@ -762,7 +796,8 @@ function lostBionic(why) {
 // Connect, install the agent and discover Bionic's clients. Throws a readable error.
 async function attachAgent() {
   if (!cdp.ws) await connect();
-  const installed = await cdpSend('Runtime.evaluate', { expression: `${AGENT}(${JSON.stringify(ID)}, ${JSON.stringify(BINDING)})`, returnByValue: true });
+  // 60 s: the renderer can be busy streaming a long generation while we reconnect to it.
+  const installed = await cdpSend('Runtime.evaluate', { expression: `${AGENT}(${JSON.stringify(ID)}, ${JSON.stringify(BINDING)})`, returnByValue: true }, 60000);
   if (installed.exceptionDetails) throw new Error(`could not install the driver in Bionic: ${installed.exceptionDetails.text}`);
   const r = await agent('attach', `${++attachTries}_${Date.now().toString(36)}`);
   if (!r || r.error) {
@@ -816,17 +851,21 @@ async function doAttach() {
     lastAttachError = '';
     if (lostConnection) { lostConnection = false; out({ type: 'note', text: 'Reconnected to Bionic' }); }
     debug(`attached (modules ${r.modules}, found ${JSON.stringify(r.found)}), project ${project}`);
-    clearInterval(pingTimer);
-    pingTimer = setInterval(() => { if (attached) agent('ping').catch(() => {}); }, 10000);
-    clearInterval(healthTimer);
-    healthTimer = setInterval(() => { checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
-    startNameWatch();
+    goLive();
     // A driver restarted with messages Kyle queued for this chat (normal sends while it was busy):
     // the chat is idle now, so they go in right away instead of waiting for a settle that never came.
     if (bionic.sessionId && !run.active && pendingTurns.length) { const next = pendingTurns.shift(); savePending(); deliverPending(next); }
     return true;
   } catch (e) {
     const msg = e.message || String(e);
+    if (isGoneError(msg) && bionic.sessionId) {
+      // The mapped chat was deleted in Bionic. Reconnecting cannot fix that: stop retrying (and
+      // polling) it, stay on the renderer, and report once. Returning true lets a message waiting in
+      // sendPrompt run: its append fails "not found" and the recreate path starts a new chat.
+      attached = true;
+      enterChatGone(msg);
+      return true;
+    }
     if (msg !== lastAttachError && !e.reported) fail('attach', msg);  // don't repeat the same message every retry
     lastAttachError = msg;
     scheduleAttach(/compatible/.test(msg) ? 30000 : 10000);
@@ -886,6 +925,63 @@ function saveMapping(sessionId) {
   if (sessionId) m[MAP_KEY] = { project, sessionId, at: Date.now() }; else delete m[MAP_KEY];
   const tmp = `${MAP_FILE}.${process.pid}.tmp`; // several drivers share the file: write whole, then rename
   try { fs.writeFileSync(tmp, JSON.stringify(m, null, 2)); fs.renameSync(tmp, MAP_FILE); } catch (e) { debug(`could not save session map: ${e.message}`); }
+}
+
+// ---------------------------------------------------------------- live-chat claims and the gone state
+
+// One decider per shell question: while a phone driver is attached to a chat it answers the instant
+// allow/deny decisions itself (the same deterministic rule), and the guard answers the reviews (the
+// driver hands those over). The driver keeps a small claim file per process fresh while it is
+// attached; the guard reads them so it does not answer the same question too and lose the race
+// (every phone command used to be answered twice; Bionic logged an error for the loser).
+const CLAIMS_DIR = path.join(os.homedir(), '.harness-remote', 'bionic-claims');
+const claimFile = () => path.join(CLAIMS_DIR, `${process.pid}.json`);
+function refreshClaim() {
+  if (MODE !== 'attach' && MODE !== 'create-in') return;
+  if (!attached || chatGone || !bionic.sessionId) return;
+  try {
+    fs.mkdirSync(CLAIMS_DIR, { recursive: true });
+    const tmp = `${claimFile()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ pid: process.pid, sid: String(bionic.sessionId), at: Date.now() }));
+    fs.renameSync(tmp, claimFile());
+  } catch (e) { debug(`claim file: ${e.message}`); }
+}
+function dropClaim() {
+  try { fs.unlinkSync(claimFile()); } catch {}
+}
+
+// The chat is live (first attach, or a new chat after the old one was deleted): follow it.
+function goLive() {
+  if (chatGone) { chatGone = false; debug('chat is live again'); }
+  clearInterval(pingTimer);
+  // The ping also keeps the in-page agent alive (it disposes itself after 45 s without one).
+  pingTimer = setInterval(() => { if (attached && !chatGone) { agent('ping').catch(() => {}); refreshClaim(); } }, 10000);
+  clearInterval(healthTimer);
+  healthTimer = setInterval(() => { if (!chatGone) checkHealth().catch((e) => debug(`health check: ${e.message}`)); }, HEALTH_MS);
+  startNameWatch();
+  refreshClaim();
+}
+
+// The bound chat no longer exists in Bionic (deleted in the app, or its project removed). Nothing can
+// heal that: stop every poll and reconnect for it (the old loop hammered Bionic's log with "session was
+// not found" every few seconds and wrote another error into the chat on every reattach), keep the
+// renderer connection so the next message can start a new chat, and say so once.
+function enterChatGone(why) {
+  if (chatGone) return;
+  chatGone = true;
+  const text = String(why || 'Session was not found').replace(/\.+$/, '');
+  debug(`chat ${bionic.sessionId || '(none)'} is gone in Bionic: ${text}`);
+  clearTimeout(attachTimer); attachTimer = null;
+  clearTimeout(rewatchTimer); rewatchTimer = null;
+  clearInterval(healthTimer); healthTimer = null;
+  clearTimeout(naming.timer); naming.timer = null;
+  clearInterval(naming.watch); naming.watch = null;
+  dropClaim();
+  if (bionic.sessionId) out({ type: 'bionic_gone', project, sessionId: bionic.sessionId, mode: MODE });
+  saveMapping(null); // forget the dead chat: a respawned driver must not re-attach to it
+  bionic.restored = true; // lets the next message start a new chat (see appendAndRun)
+  if (run.active) settle(run.interrupting);
+  fail('watch', `This chat is gone in Bionic (${text}). Your next message starts a new Bionic chat.`);
 }
 
 // Continue the Bionic chat this bridge session already had, or create one.
@@ -968,6 +1064,7 @@ async function ensureSession() {
 
 async function watch() {
   await agent('watch', scope(), bionic.sessionId);
+  if (chatGone) goLive(); // a new chat replaced a deleted one: back to normal health checks and name watch
   // The chat's own queue (queuedUserTurns): module slash commands that ask a question before they run
   // (e.g. /code-review) keep that question on their queue entry, not on the elicitation signal.
   try { await agent('guardQueue', scope(), bionic.sessionId, true); } catch (e) { debug(`queue watch: ${e.message}`); }
@@ -1166,7 +1263,8 @@ async function replayHistory() {
   try {
     hist = await loadHistory();
   } catch (e) {
-    if (e.message !== replayFailure) out({ type: 'response', success: false, command: 'attach', error: `Could not load this Bionic chat: ${e.message}. Retrying.` });
+    // A deleted chat gets its own message (enterChatGone, from doAttach): never "Retrying" for it.
+    if (!isGoneError(e.message) && e.message !== replayFailure) out({ type: 'response', success: false, command: 'attach', error: `Could not load this Bionic chat: ${e.message}. Retrying.` });
     replayFailure = e.message;
     if (run.active) settle(false);
     e.reported = true;
@@ -1190,6 +1288,9 @@ const ownTexts = [];
 // instead of echoing the PC-only text (Kyle, 2026-12-30).
 let interruptedEntryAt = 0, interruptedEntryId = '';
 const PC_INTERRUPT_WINDOW_MS = 2500;
+// Bionic writes an `interrupted` entry whenever a running turn is stopped (the PC Stop button, a newer
+// user message, the phone's stop): that cancelled model call produced nothing by design, never a failure.
+const interruptedRecently = () => interruptedEntryAt > 0 && Date.now() - interruptedEntryAt <= 5000;
 const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
 const rememberOwn = (t) => { ownTexts.push(norm(t)); if (ownTexts.length > 20) ownTexts.shift(); };
 function isOwn(t) {
@@ -1237,7 +1338,7 @@ function settle(aborted) {
   // A model call that started but produced nothing and reported no error (e.g. the upstream
   // answered 402 and Bionic only showed it in its UI, settling back to idle with no transcript
   // entry): say so, or the phone reports the turn as done with no error in sight.
-  if (run.sawModelCall && !run.callProduced && !run.errorReported && !aborted && !run.interrupting && !reverted) {
+  if (run.sawModelCall && !run.callProduced && !run.errorReported && !aborted && !run.interrupting && !reverted && !interruptedRecently()) {
     run.errorReported = true;
     fail('model', 'The model call returned no response (the upstream may have rejected it \u2014 e.g. a 402 or 503). Check the Bionic app for the exact error, then send again.');
   }
@@ -1423,11 +1524,11 @@ function onAgentEvent(o) {
 let rewatchTimer = null, rewatchStreak = 0;
 function rewatch() {
   clearTimeout(rewatchTimer);
-  if (shuttingDown) return;
+  if (shuttingDown || chatGone) return;
   // Backs off when the stream keeps failing right after it opens (2s, 4s, ... 60s); a healthy check resets it.
   const wait = Math.min(60000, 2000 * 2 ** Math.min(rewatchStreak++, 5));
   rewatchTimer = setTimeout(() => {
-    if (!attached || !bionic.sessionId) return;
+    if (!attached || !bionic.sessionId || chatGone) return;
     heal('Bionic reported the live stream as failed or closed', true);
   }, wait);
 }
@@ -1442,7 +1543,7 @@ function rewatch() {
 // missed, watch again, and say so in the chat.
 const HEALTH_MS = Math.max(5000, Number(process.env.BIONIC_HEALTH_MS) || 30000);
 const seen = { ids: new Set(), order: [], lastTs: 0 }; // entries the phone has (streamed, replayed or caught up)
-let healthTimer = null, healing = false, checking = false, suspect = null, goneTold = false, startupSinceUsed = false;
+let healthTimer = null, healing = false, checking = false, suspect = null, startupSinceUsed = false;
 let unregisteredChecks = 0, trustRegistered = true; // see checkHealth
 
 function markSeen(e) {
@@ -1628,7 +1729,7 @@ async function resync(noteFor) {
 
 // quiet: say nothing unless messages were actually missed (Bionic's own error/close reports are routine).
 async function heal(why, quiet = false) {
-  if (healing || shuttingDown || !attached || !bionic.sessionId) return;
+  if (healing || shuttingDown || !attached || !bionic.sessionId || chatGone) return;
   healing = true;
   suspect = null;
   clearTimeout(rewatchTimer); // this heal covers a pending rewatch
@@ -1638,6 +1739,9 @@ async function heal(why, quiet = false) {
     const n = await resync((k) => `${head}. Caught up on ${k} missed message${k === 1 ? '' : 's'}:`);
     if (!n && !quiet) out({ type: 'note', text: head });
   } catch (e) {
+    // A deleted chat is final: enterChatGone stops the retry loop (keeping the renderer connection,
+    // so the next message can start a new chat) instead of reconnecting to it forever.
+    if (isGoneError(e.message) && bionic.sessionId) { enterChatGone(e.message); return; }
     // Without the live stream we can't tell when the run ends: release the phone and reattach.
     fail('watch', `Lost Bionic's live updates (${e.message}). Reconnecting…`);
     attached = false;
@@ -1650,7 +1754,7 @@ async function heal(why, quiet = false) {
 }
 
 async function checkHealth() {
-  if (!attached || !bionic.sessionId || healing || checking || shuttingDown) return;
+  if (!attached || !bionic.sessionId || healing || checking || shuttingDown || chatGone) return;
   checking = true;
   try { await checkHealthOnce(); } finally { checking = false; }
 }
@@ -1660,16 +1764,9 @@ async function checkHealthOnce() {
   const h = await agent('health', scope(), bionic.sessionId); // a missing agent makes agent() reattach
   if (!h || healing || !attached) return;
   if (h.newestError) {
-    if (/not found|no such session|unknown session|does not exist/i.test(h.newestError)) {
-      if (!goneTold) {
-        goneTold = true;
-        if (MODE !== 'attach') bionic.restored = true; // lets the next message start a new chat (see appendAndRun)
-        fail('watch', `This chat is gone in Bionic (${h.newestError}).${MODE === 'attach' ? ' Open another chat from the Bionic list.' : ' Your next message starts a new Bionic chat.'}`);
-      }
-      return;
-    }
+    if (isGoneError(h.newestError)) { enterChatGone(h.newestError); return; }
     debug(`health: could not read the newest entry: ${h.newestError}`);
-  } else goneTold = false;
+  }
   // "Not registered with Bionic's client" is read off Bionic internals: it takes two checks in a row, and if
   // it is still claimed right after a heal, this Bionic build stores its channels differently: stop using it.
   if (h.watching && h.registered === false && trustRegistered) {
@@ -1710,7 +1807,7 @@ function onRunState(rs) {
     // 'errored', never 'idle': settle it or the phone spins on "waiting for the model" forever.
     // ng.message.completed usually reports the reason first; if it did not, say so here.
     // A run being reverted ends in whatever state Bionic leaves the cancelled turn: never an error.
-    if (!run.errorReported && !run.reverting) {
+    if (!run.errorReported && !run.reverting && !run.interrupting && !interruptedRecently()) {
       const e = rs.error;
       const why = (typeof e === 'string' ? e : (e && (e.message || e.code))) || rs.message || '';
       fail('model', why || 'The model call failed (the model may not have loaded). Send the message again to retry.');
@@ -1778,7 +1875,7 @@ function onUpdate(u) {
       }
       return;
     case 'ng.message.completed':
-      if (u.error && !run.reverting) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
+      if (u.error && !run.reverting && !run.interrupting && !interruptedRecently()) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
       return;
     default:
   }
@@ -3507,6 +3604,26 @@ async function abortRun() {
 
 const GUARD_LOG = path.join(os.homedir(), '.harness-remote', 'bionic-guard.log');
 const glog = (m) => { try { fs.appendFileSync(GUARD_LOG, `${new Date().toISOString()} ${m}\n`); } catch {} if (DEBUG) warn(m); };
+// Chats a live phone driver is attached to right now (its claim file, kept fresh while attached).
+const claimCache = { at: 0, sids: new Set() };
+function driverClaimed(sid) {
+  if (Date.now() - claimCache.at > 1500) {
+    const sids = new Set();
+    try {
+      for (const f of fs.readdirSync(CLAIMS_DIR)) {
+        if (!f.endsWith('.json')) continue;
+        try {
+          const c = JSON.parse(fs.readFileSync(path.join(CLAIMS_DIR, f), 'utf8'));
+          if (!c || !c.sid || !c.pid || Date.now() - Number(c.at || 0) > 30000) continue;
+          try { process.kill(Number(c.pid), 0); } catch { continue; } // a dead driver's stale claim
+          sids.add(String(c.sid));
+        } catch {}
+      }
+    } catch {}
+    claimCache.at = Date.now(); claimCache.sids = sids;
+  }
+  return claimCache.sids.has(String(sid));
+}
 const guard = { projects: new Set(), active: new Map(), answered: new Set(), timer: null, shapeLogged: false, states: new Map(), overriding: new Map(), refail: new Map(), skip: new Map(), gaveUp: new Map() };
 const gscope = (projectIdentifier) => ({ device: meta.device || { type: 'local' }, projectIdentifier });
 
@@ -3791,6 +3908,11 @@ async function guardQuestion(project, sid, v) {
   guard.answered.add(v.requestId);
   const opts = { bionicSaysDestructive: /destructive/i.test(`${say(v.title)}\n${say(v.description)}`), cwd: questionCwd(v) };
   const quick = classifyCommand(command, opts.bionicSaysDestructive, opts.cwd);
+  // A live phone driver on this chat answers its own instant allow/deny (the same deterministic rule)
+  // and logs it. Answering it here too always lost the race: Bionic logged "Session does not have an
+  // active elicitation" and this log got "answered elsewhere" for every phone command. Reviews stay
+  // the guard's job: the driver hands those over (shellQuestion -> guardIsUp).
+  if (quick.action !== 'review' && driverClaimed(sid)) return;
   let d = quick;
   if (quick.action === 'review') {
     glog(`reviewing (${quick.reason}): ${command.slice(0, 300)}`);
@@ -4279,6 +4401,7 @@ async function shutdown(code = 0) {
   clearInterval(healthTimer);
   clearTimeout(naming.timer);
   clearInterval(naming.watch);
+  dropClaim();
   saveSeen();
   if (run.active && run.interrupting) settle(true);
   try { if (attached) await Promise.race([agent('dispose'), new Promise((r) => setTimeout(r, 1500))]); } catch {}
@@ -4415,6 +4538,71 @@ async function oneShotWork() {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --session-details <projectId> <sessionId>');
     return { details: await agent('sessionDetails', { device, projectIdentifier }, sessionId, 10000) };
   }
+  if (MODE === 'forkable') {
+    const [projectIdentifier, sessionId] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --forkable <projectId> <sessionId>');
+    const scope = { device, projectIdentifier };
+    // Replies that have an assistantTurnEnd fork point after them (the same fork point --fork uses).
+    // The phone shows its fork icon only on these, so an interrupted or still-running reply never
+    // offers a fork that cannot work. Pages are chronological (oldest first) and fetched newest first.
+    const pages = [];
+    let cursor = null;
+    for (let page = 0; page < 8; page++) {
+      const r = await agent('entriesPage', scope, sessionId, cursor, 200);
+      const entries = r.entries || [];
+      pages.push(entries);
+      if (!r.hasMoreBefore || !entries.length) break;
+      const next = entries[0].previousId || entries[0].id;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    const squash = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const prefixes = [];
+    const seen = new Set();
+    for (const entries of pages.reverse()) {
+      let turn = [];
+      for (const e of entries) {
+        if (!e) continue;
+        if (e.type === 'message' && e.message && e.message.role === 'assistant') {
+          const t = squash((e.message.parts || []).filter((p) => p && p.type === 'text').map((p) => p.text || '').join(''));
+          if (t) turn.push(t.slice(0, 120));
+        } else if (e.type === 'forkPoint' && e.forkPoint === 'assistantTurnEnd') {
+          for (const p of turn) if (!seen.has(p)) { seen.add(p); prefixes.push(p); }
+          turn = [];
+        } else if (e.type === 'message' && e.message && e.message.role === 'user') {
+          turn = []; // a user message before any fork point: the turn was interrupted, not forkable
+        }
+      }
+    }
+    return { prefixes };
+  }
+  if (MODE === 'raw-page') {
+    const [projectIdentifier, sessionId, count] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --raw-page <projectId> <sessionId> [count]');
+    const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, Math.min(Number(count) || 40, 200));
+    return {
+      hasMoreBefore: !!page.hasMoreBefore,
+      entries: (page.entries || []).map((e) => ({
+        id: e.id, previousId: e.previousId || '', type: e.type || '', forkPoint: e.forkPoint || '', role: (e.message && e.message.role) || '',
+        text: e.message ? (e.message.parts || []).filter((p) => p && p.type === 'text').map((p) => p.text || '').join('').replace(/\s+/g, ' ').slice(0, 70) : '',
+      })),
+    };
+  }
+  if (MODE === 'context-usage') {
+    const [projectIdentifier, sessionId] = MARG;
+    if (!projectIdentifier || !sessionId) throw new Error('Usage: --context-usage <projectId> <sessionId>');
+    const scope = { device, projectIdentifier };
+    // Usage from Bionic's own context-estimation signal; model + its context window from the chat list and
+    // the external model settings, so the phone can show "used / max" (max is 0 when Bionic does not say).
+    const [usage, list] = await Promise.all([
+      agent('contextEstimation', scope, sessionId, 10000).catch(() => null),
+      agent('sessionsList', scope, 10000).catch(() => null),
+    ]);
+    const chat = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
+    const model = chat ? String(chat.model || '') : '';
+    const maxContext = model ? (externalApiModelLimits()[model] || 0) : 0;
+    return { usage: usageOf(usage) || { before: 0, self: 0, total: 0 }, model, maxContext };
+  }
   if (MODE === 'session-resources') {
     const [projectIdentifier, sessionId] = MARG;
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --session-resources <projectId> <sessionId>');
@@ -4539,26 +4727,49 @@ async function oneShotWork() {
     if (!projectIdentifier || !sessionId) throw new Error('Usage: --fork <projectId> <sessionId> [entryId] [textPrefix]');
     let entryId = String(extra || '').trim();
     const prefix = String(MARG[3] || '').trim().slice(0, 120);
-    if (!entryId && prefix) {
-      // Live assistant deltas carry no entry id: match the assistant entry whose text opens with the
-      // message's first characters (newest page first, like the catch-up scan).
+    const squash = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const want = squash(prefix);
+    const assistantText = (e) => (e.message.parts || []).map((p) => (p && p.type === 'text' ? p.text : '')).join('');
+    if (!entryId && want) {
+      // Forking a specific reply: Bionic's forkSession takes the chatEntryId of the assistantTurnEnd
+      // FORK POINT that follows that assistant message (what the desktop Fork action passes), not the
+      // message entry itself and not whatever the latest fork point is. Text matching is done on
+      // whitespace-squashed strings because the phone trims/normalizes the streamed reply.
       let cursor = null;
-      for (let page = 0; page < 4 && !entryId; page++) {
+      let found = false;
+      let sawMessage = false;
+      for (let page = 0; page < 8 && !found; page++) {
         const r = await agent('entriesPage', { device, projectIdentifier }, sessionId, cursor, 100);
-        for (const e of r.entries || []) {
+        const entries = r.entries || [];
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
           if (!e || e.type !== 'message' || !e.message || e.message.role !== 'assistant') continue;
-          const t = (e.message.parts || []).map((p) => (p && p.type === 'text' ? p.text : '')).join('');
-          if (t.startsWith(prefix)) { entryId = String(e.id); break; }
+          const t = squash(assistantText(e));
+          if (!t || !(t === want || t.startsWith(want))) continue;
+          sawMessage = true;
+          // The fork point closing this assistant turn: the first assistantTurnEnd entry after the message
+          // in this (chronological) page. Approvals/tools between them are skipped, like Bionic's own map.
+          for (let j = i + 1; j < entries.length; j++) {
+            const f = entries[j];
+            if (f && f.type === 'forkPoint' && f.forkPoint === 'assistantTurnEnd') { entryId = String(f.id); found = true; break; }
+          }
+          break;
         }
-        if (!r.hasMoreBefore) break;
-        const ids = (r.entries || []).map((e) => e && e.id).filter(Boolean);
+        if (found || sawMessage || !r.hasMoreBefore) break;
+        const ids = entries.map((e) => e && e.id).filter(Boolean);
         if (!ids.length) break;
-        cursor = ids[ids.length - 1];
+        cursor = entries[0].previousId || ids[0];
+      }
+      if (!found) {
+        throw new Error(sawMessage
+          ? 'That reply has no fork point yet (the turn is still running or was interrupted). Fork once the reply finishes, or from the Bionic app.'
+          : 'Could not find that reply in Bionic\'s chat history to fork at it. Fork from the Bionic app if it is older than the history the phone can read.');
       }
     }
     if (!entryId) {
+      // No specific reply (/fork with no text): fork at the latest assistantTurnEnd fork point.
       const page = await agent('entriesPage', { device, projectIdentifier }, sessionId, null, 200);
-      const forks = (page.entries || []).filter((e) => e && e.type === 'forkPoint');
+      const forks = (page.entries || []).filter((e) => e && e.type === 'forkPoint' && e.forkPoint === 'assistantTurnEnd');
       entryId = forks.length ? String(forks[forks.length - 1].id) : '';
     }
     const args = { device, projectIdentifier, sessionId };
@@ -4648,14 +4859,14 @@ async function oneShotWork() {
     // Reading the shell mode: setShellMode with an EMPTY 'from' list resolves on the first signal emission
     // with the chat's current mode and never writes (the from-check fails closed). Effort comes from the
     // chat list. Both are best-effort: a failure yields '' rather than an error the phone would show.
-    const [shellMode, effort] = await Promise.all([
+    const [shellMode, chat] = await Promise.all([
       agent('setShellMode', sc, sessionId, '', []).then((r) => String((r && r.from) || '')).catch(() => ''),
       agent('sessionsList', sc, 10000).then((list) => {
         const s = (Array.isArray(list) ? list : []).find((x) => x && x.id === sessionId);
-        return s ? String(s.effort || '') : '';
-      }).catch(() => ''),
+        return s ? { effort: String(s.effort || ''), model: String(s.model || '') } : { effort: '', model: '' };
+      }).catch(() => ({ effort: '', model: '' })),
     ]);
-    return { shellMode, effort };
+    return { shellMode, effort: chat.effort, model: chat.model };
   }
   throw new Error(`Unknown one-shot mode: ${MODE}`);
 }

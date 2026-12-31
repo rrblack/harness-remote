@@ -58,7 +58,7 @@ fun RenameChatDialog(
         busy = true
         error = null
         scope.launch {
-            runCatching { onRename(n) }
+            runCatchingCancellable { onRename(n) }
                 .onSuccess { onDone(n) }
                 .onFailure {
                     if (it is CancellationException) throw it // the dialog left the screen: not a failure
@@ -69,7 +69,7 @@ fun RenameChatDialog(
         }
     }
 
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) { runCatchingCancellable { focus.requestFocus() } }
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },

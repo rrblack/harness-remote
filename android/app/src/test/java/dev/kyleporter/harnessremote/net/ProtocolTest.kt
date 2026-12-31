@@ -405,4 +405,79 @@ class ProtocolTest {
         assertTrue(mergeEvents(server, emptyList()) === server)
         assertEquals(listOf(1L, 2L, 3L), mergeEvents(server, local).map { it.seq })
     }
+
+    // ---------------------------------------------------------------- tolerant parsing
+
+    @Test fun parseSessionsSkipsMalformedEntriesInsteadOfDroppingTheList() {
+        val a = JSONArray()
+            .put(JSONObject().put("id", "ok1").put("title", "First"))
+            .put(JSONObject.NULL)
+            .put("not an object")
+            .put(JSONObject().put("id", "ok2").put("title", "Second"))
+        val list = parseSessions(a)
+        assertEquals(listOf("ok1", "ok2"), list.map { it.id })
+        assertEquals(listOf("First", "Second"), list.map { it.title })
+    }
+
+    @Test fun parseEventsSkipsNonObjectEntriesInsteadOfDroppingTheHistory() {
+        val good = JSONObject().put("seq", 1L).put("kind", "user").put("text", "hi")
+        val good2 = JSONObject().put("seq", 3L).put("kind", "text").put("text", "done")
+        val list = parseEvents(JSONArray().put(good).put(JSONObject.NULL).put("oops").put(good2))
+        assertEquals(listOf(1L, 3L), list.map { it.seq })
+        // A wrong-typed optional field no longer throws either: it reads as empty.
+        val odd = JSONObject().put("seq", 4L).put("kind", "ask").put("options", "not-a-list")
+        assertEquals(listOf(4L), parseEvents(JSONArray().put(odd)).map { it.seq })
+    }
+
+    @Test fun optionalStringArraysIgnoreNonStringItems() {
+        val o = JSONObject().put("id", "s").put("options", JSONArray().put("a").put(5).put(JSONObject.NULL).put("b"))
+        assertEquals(listOf("a", "b"), parseEvent(o).options)
+        val hello = JSONObject().put("roots", JSONArray().put("C:\\").put(7)).put("harnesses", JSONArray().put(JSONObject.NULL).put(JSONObject().put("id", "bionic")))
+        val h = parseHello(hello)
+        assertEquals(listOf("C:\\"), h.roots)
+        assertEquals(listOf("bionic"), h.harnesses.map { it.id })
+    }
+
+    // ---------------------------------------------------------------- context usage
+
+    @Test fun formatTokensCompactsThousandsAndMillions() {
+        assertEquals("950", formatTokens(950))
+        assertEquals("1.0k", formatTokens(1000))
+        assertEquals("125.0k", formatTokens(124_952))
+        assertEquals("229.4k", formatTokens(229_376))
+        assertEquals("1.02M", formatTokens(1_015_808))
+    }
+
+    @Test fun contextUsageLabels() {
+        val u = ContextUsage(used = 124_952, max = 229_376, model = "Muse-Glimmer-1.5-30B via Basalt")
+        assertEquals("125.0k / 229.4k", contextUsageShort(u))
+        assertEquals("125.0k of 229.4k tokens (54%)", contextUsageLong(u))
+        assertEquals(124_952f / 229_376f, u.fraction, 0.0001f)
+        val unknown = ContextUsage(used = 42_000, max = 0)
+        assertEquals("42.0k", contextUsageShort(unknown))
+        assertEquals("42.0k tokens used", contextUsageLong(unknown))
+        assertEquals(-1f, unknown.fraction)
+        val parsed = parseContextUsage(JSONObject().put("used", 1000).put("max", 4000).put("model", "m"))
+        assertEquals(ContextUsage(1000, 4000, "m"), parsed)
+    }
+
+    // ---------------------------------------------------------------- forkable reply matching
+
+    @Test fun forkableReplyMatching() {
+        val long = "Found it. That session is the Milk Factory DLC Free Download Search chat, and I traced its entries."
+        val mergedLong = "A merged prefix that is long enough to be trusted across merged entries in one item"
+        val prefixes = setOf(long, "Short reply", mergedLong)
+        assertEquals("a b c", squashReplyText("  a \n b\t c  "))
+        assertEquals("Short reply", forkPrefixOf("Short  reply"))
+        // Match ignores whitespace differences from the phone's trimmed/normalized reply text.
+        assertTrue(isForkableReply("Found it. That session is the Milk Factory DLC Free Download Search chat,\n and I traced its entries.", prefixes))
+        assertTrue(isForkableReply("  Short reply  ", prefixes))
+        // A short prefix is only matched exactly, never by startsWith, so it cannot mark another reply forkable.
+        assertFalse(isForkableReply("Short reply with different words", prefixes))
+        assertFalse(isForkableReply("Something else entirely", prefixes))
+        // The phone can merge consecutive assistant entries into one item that starts with a forkable reply.
+        assertTrue(isForkableReply("$mergedLong plus another entry's text", prefixes))
+        assertFalse(isForkableReply("", prefixes))
+        assertFalse(isForkableReply(long, emptySet()))
+    }
 }

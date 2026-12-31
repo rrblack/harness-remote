@@ -73,6 +73,7 @@ import dev.kyleporter.harnessremote.net.childPath
 import dev.kyleporter.harnessremote.net.completionTarget
 import dev.kyleporter.harnessremote.net.isFilesystemRoot
 import dev.kyleporter.harnessremote.net.rankFolders
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -102,7 +103,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
 
     fun browse(path: String?, fallback: Boolean = false) {
         scope.launch {
-            runCatching { client.listDir(path) }
+            runCatchingCancellable { client.listDir(path) }
                 .onSuccess { listing = it; folderError = null; typedPath = "" }
                 .onFailure { if (fallback) browse(null) else folderError = it.message }
         }
@@ -114,7 +115,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
         val target = completionTarget(typedPath, listing?.path)
         if (target == null) { suggestions = null; return@LaunchedEffect }
         delay(150)
-        val dir = runCatching { client.listDir(target.first) }.getOrNull()
+        val dir = runCatchingCancellable { client.listDir(target.first) }.getOrNull()
         suggestions = dir?.let { d -> rankFolders(d.dirs, target.second).take(40).map { childPath(d.path, it) } }.orEmpty()
     }
 
@@ -128,7 +129,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     }
     LaunchedEffect(Unit) {
         browse(recent.firstOrNull(), fallback = true)
-        catalog = runCatching { client.models() }.getOrElse { error = it.message; ModelCatalog(emptyList(), emptyMap(), false) }
+        catalog = runCatchingCancellable { client.models() }.getOrElse { error = it.message; ModelCatalog(emptyList(), emptyMap(), false) }
     }
 
     val harness = harnesses.find { it.id == harnessId }
@@ -136,20 +137,36 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
     // Seed from the shared Bionic catalog the Chats list keeps warm: the screen is ready the instant
     // it opens instead of waiting seconds on a fresh bionic-list round trip. A background fetch still
     // runs underneath so projects or models added on the PC show up.
-    var bCatalog by remember { mutableStateOf<BionicCatalog?>(hub.bionicCatalog.value) }
-    var bProject by remember { mutableStateOf(hub.bionicCatalog.value?.defaultProjectId()) }
-    var bModel by remember { mutableStateOf(hub.bionicCatalog.value?.let { defaultNewChatModel(it) } ?: "") }
+    // The last model picked on this screen (and its remembered effort) is the default selection, not
+    // the built-in Qwen/Basalt pick. Cleared once the user touches the model before the fresh list lands.
+    val savedModel = remember { hub.savedNewChatModel() }
+    var modelTouched by remember { mutableStateOf(false) }
+    val seedCatalog = hub.bionicCatalog.value
+    var bCatalog by remember { mutableStateOf<BionicCatalog?>(seedCatalog) }
+    var bProject by remember { mutableStateOf(seedCatalog?.defaultProjectId()) }
+    var bModel by remember {
+        mutableStateOf(
+            savedModel?.takeIf { it.isNotBlank() && (seedCatalog == null || it in seedCatalog.offeredModels()) }
+                ?: seedCatalog?.let { defaultNewChatModel(it) } ?: ""
+        )
+    }
     var bEffort by remember { mutableStateOf("") }
     var bErr by remember { mutableStateOf<String?>(null) }
+    var listLanded by remember { mutableStateOf(false) }
     LaunchedEffect(isBionic) {
         if (!isBionic) return@LaunchedEffect
-        runCatching { parseBionicList(client.bionicList()) }
+        runCatchingCancellable { parseBionicList(client.bionicList()) }
             .onSuccess { c ->
                 val sorted = c.copy(projects = c.projects.sortedBy { p -> if (p.name == "No Project") 1 else 0 })
                 bCatalog = sorted
                 hub.bionicCatalog.value = sorted // keep the shared cache fresh for the Chats list and Projects tab
                 if (bProject == null) bProject = sorted.defaultProjectId()
-                if (bModel.isEmpty()) bModel = defaultNewChatModel(sorted)
+                // Default model: the last one picked if Bionic still offers it, else the built-in pick.
+                if (!modelTouched && !listLanded) {
+                    val offered = sorted.offeredModels()
+                    bModel = savedModel?.takeIf { it in offered } ?: defaultNewChatModel(sorted)
+                }
+                listLanded = true
             }
             .onFailure { if (bCatalog == null) bErr = it.message ?: "Could not read Bionic's projects" }
     }
@@ -252,7 +269,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                                 TextButton(enabled = !startingLms, onClick = {
                                     startingLms = true
                                     scope.launch {
-                                        runCatching { client.startLmStudio() }
+                                        runCatchingCancellable { client.startLmStudio() }
                                             .onSuccess { catalog = it }
                                             .onFailure { error = it.message }
                                         startingLms = false
@@ -346,14 +363,18 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                             offered.forEach { m ->
                                 FilterChip(
                                     selected = bModel == m,
-                                    onClick = { bModel = if (bModel == m) "" else m },
+                                    onClick = {
+                                        modelTouched = true
+                                        bModel = if (bModel == m) "" else m
+                                        if (bModel.isNotEmpty()) hub.rememberNewChatModel(bModel)
+                                    },
                                     label = { Text(m, fontSize = 12.sp) },
                                     colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
                                 )
                             }
                         }
                         OutlinedTextField(
-                            value = bModel, onValueChange = { bModel = it },
+                            value = bModel, onValueChange = { modelTouched = true; bModel = it },
                             label = { Text("Model name (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
                         )
                         Section("Effort (optional)")
@@ -363,7 +384,7 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                                     selected = bEffort == level,
                                     onClick = {
                                         bEffort = if (bEffort == level) "" else level
-                                        if (bEffort.isNotEmpty()) hub.rememberEffort(bModel, bEffort)
+                                        hub.rememberEffort(bModel, bEffort)
                                     },
                                     label = { Text(level, fontSize = 12.sp) },
                                     colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Red.copy(alpha = 0.25f)),
@@ -487,6 +508,9 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                             try {
                                 if (isBionic) {
                                     val proj = bProject ?: return@launch
+                                    // Remember this screen's pick so the next New session starts on it (model + effort).
+                                    hub.rememberNewChatModel(bModel.trim())
+                                    hub.rememberEffort(bModel.trim(), bEffort)
                                     val s = client.bionicCreate(proj, bModel.trim(), bEffort)
                                     hub.route.value = Route.Session(s.id)
                                 } else {
@@ -495,6 +519,8 @@ fun NewSessionScreen(hub: Hub, client: BridgeClient) {
                                     hub.rememberFolder(client.server.id, dir)
                                     hub.route.value = Route.Session(s.id)
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 error = e.message
                             } finally {

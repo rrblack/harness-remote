@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -35,10 +37,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.BIONIC_FALLBACK_EFFORTS
+import dev.kyleporter.harnessremote.net.ContextUsage
+import dev.kyleporter.harnessremote.net.contextUsageLong
 import dev.kyleporter.harnessremote.net.BionicCatalog
 import dev.kyleporter.harnessremote.net.DirListing
 import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.offeredModels
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import dev.kyleporter.harnessremote.net.EFFORT_LEVELS
 import dev.kyleporter.harnessremote.net.ModelCatalog
@@ -66,14 +71,17 @@ fun SessionSettingsDialog(
     /** Bionic: levels a new chat may use, as last reported in hello (the section asks Bionic itself too). */
     bionicEffortLevels: List<String>? = null,
     onBionicDownload: (path: String) -> Unit = {},
-    /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). */
-    onApprovalMode: ((mode: String) -> Unit)? = null,
+    /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). Suspends so the dialog
+     *  can revert its optimistic highlight and show the failure inside the dialog when the write fails. */
+    onApprovalMode: (suspend (mode: String) -> Unit)? = null,
     /** Bionic chats only: sets this chat's effort IN PLACE (Bionic setSessionModel) - no new chat needed. */
-    onBionicEffort: ((level: String) -> Unit)? = null,
+    onBionicEffort: (suspend (level: String) -> Unit)? = null,
     /** Bionic: the chat's real current approval method as reported by the bridge ("" = unknown). */
     bionicApprovalMode: String = "",
     /** Bionic: the chat's effort as Bionic reports it ("" = default or unknown). */
     bionicCurrentEffort: String = "",
+    /** Bionic: live token usage (used vs the model's context window), null until the first read lands. */
+    contextUsage: ContextUsage? = null,
     onDismiss: () -> Unit,
     onModel: (model: String, provider: String) -> Unit,
     onEffort: (level: String) -> Unit,
@@ -83,17 +91,21 @@ fun SessionSettingsDialog(
     var failed by remember { mutableStateOf<String?>(null) }
     var approvalSel by remember { mutableStateOf<String?>(null) }
     var bionicEffortSel by remember { mutableStateOf<String?>(null) } // optimistic highlight for the effort chips
+    // A failed in-place write used to leave the chip highlighted as if it had worked (the snackbar
+    // rendered behind the dialog): the selection now reverts and the error shows here.
+    val scope = rememberCoroutineScope()
+    var actionError by remember { mutableStateOf<String?>(null) }
     // Seed from the last bionic-list the client saw (SessionsScreen fills it on connect), so the
     // chips and effort tiers are there on the first frame; the fetch below refreshes behind the seed
     // and only reports an error when there was nothing to seed from.
-    var bionicCatalog by remember { mutableStateOf(client.cachedBionicList()?.let { runCatching { parseBionicList(it) }.getOrNull() }) }
+    var bionicCatalog by remember { mutableStateOf(client.cachedBionicList()?.let { runCatchingCancellable { parseBionicList(it) }.getOrNull() }) }
     var bionicModelsErr by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
-        runCatching { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
+        runCatchingCancellable { client.models() }.onSuccess { catalog = it }.onFailure { failed = it.message }
     }
     LaunchedEffect(bionic) {
         if (!bionic) return@LaunchedEffect
-        runCatching { parseBionicList(client.bionicList()) }
+        runCatchingCancellable { parseBionicList(client.bionicList()) }
             .onSuccess { bionicCatalog = it }
             .onFailure { if (bionicCatalog == null) bionicModelsErr = it.message ?: "Could not read Bionic's models" }
     }
@@ -108,6 +120,7 @@ fun SessionSettingsDialog(
                 Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                actionError?.let { Text(it, color = Red, fontSize = 12.sp) }
                 if (bionic && onApprovalMode != null) {
                     // Per-chat approval method (Bionic shell mode), the phone-side twin of the desktop
                     // composer's dropdown. The write goes bridge -> driver -> Bionic sessionConfig, so it
@@ -119,7 +132,17 @@ fun SessionSettingsDialog(
                         listOf("off" to "Off", "manualReview" to "Manual review", "autoReview" to "Auto review", "allowAll" to "Allow all").forEach { (value, label) ->
                             FilterChip(
                                 selected = currentApproval == value,
-                                onClick = { approvalSel = value; onApprovalMode(value) },
+                                onClick = {
+                                    val prev = approvalSel
+                                    approvalSel = value
+                                    actionError = null
+                                    scope.launch {
+                                        try { onApprovalMode(value) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                                            approvalSel = prev
+                                            actionError = e.message ?: "Could not update the approval method"
+                                        }
+                                    }
+                                },
                                 label = { Text(label, fontSize = 12.sp) },
                                 colors = chipColors,
                             )
@@ -146,7 +169,17 @@ fun SessionSettingsDialog(
                         bionicLevels.forEach { level ->
                             FilterChip(
                                 selected = currentBionicEffort == level,
-                                onClick = { bionicEffortSel = level; onBionicEffort(level) },
+                                onClick = {
+                                    val prev = bionicEffortSel
+                                    bionicEffortSel = level
+                                    actionError = null
+                                    scope.launch {
+                                        try { onBionicEffort(level) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                                            bionicEffortSel = prev
+                                            actionError = e.message ?: "Could not set the effort"
+                                        }
+                                    }
+                                },
                                 label = { Text(level, fontSize = 12.sp) },
                                 colors = chipColors,
                             )
@@ -178,6 +211,26 @@ fun SessionSettingsDialog(
                         else "Switches right away: the new model answers the next message and the conversation carries over.",
                         color = Gray, fontSize = 11.sp,
                     )
+                }
+                if (bionic) {
+                    // Token usage: Bionic's context estimate for this chat against the model's context window.
+                    Text("CONTEXT", color = Red, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    val u = contextUsage
+                    if (u == null || u.used <= 0) {
+                        Text("No token estimate for this chat yet.", color = Gray, fontSize = 12.sp)
+                    } else {
+                        val barColor = when { u.fraction >= 0.9f -> Red; u.fraction >= 0.75f -> Amber; else -> Green }
+                        Text(contextUsageLong(u), color = OffWhite, fontSize = 13.sp)
+                        if (u.max > 0) {
+                            LinearProgressIndicator(
+                                progress = { u.fraction },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                                color = barColor,
+                                trackColor = SurfaceHigh,
+                            )
+                        }
+                        if (u.model.isNotBlank()) Text(u.model, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 if (bionic) BionicSection(client, cwd, busy, onBionicDownload)
                 if (showEffort) {
@@ -290,7 +343,7 @@ private fun BionicSection(
             TextButton(onClick = {
                 scope.launch {
                     dErr = null
-                    runCatching { client.listDir(path.trim().ifBlank { null }) }
+                    runCatchingCancellable { client.listDir(path.trim().ifBlank { null }) }
                         .onSuccess { listing = it }
                         .onFailure { dErr = it.message }
                 }

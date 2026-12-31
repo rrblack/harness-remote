@@ -75,6 +75,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     // paint instantly and refresh behind the seed.
     @Volatile private var bionicListCache: JSONObject? = null
     private val chatStatusCache = ConcurrentHashMap<String, JSONObject>()
+    private val contextUsageCache = ConcurrentHashMap<String, ContextUsage>()
+    private val forkableCache = ConcurrentHashMap<String, List<String>>()
 
     val conn = MutableStateFlow<ConnState>(ConnState.Closed)
     val hello = MutableStateFlow<Hello?>(null)
@@ -164,7 +166,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         override fun onMessage(webSocket: WebSocket, text: String) {
             scope.launch {
                 if (webSocket !== socket) return@launch
-                runCatching {
+                try {
                     // A subscribe reply can be several MB of JSON. Parse it off Main, then hand
                     // it back on Main in arrival order; messageLock keeps hello / sessions /
                     // event ordering while the parse runs and lets the UI keep drawing.
@@ -174,6 +176,12 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                         if (webSocket !== socket) return@withLock
                         handle(o)
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // One malformed message must not vanish without a trace (it used to be a bare runCatching);
+                    // the parser inside handle is tolerant per entry, this catches what is left.
+                    android.util.Log.w("BridgeClient", "Dropped a bridge message: ${e.message}", e)
                 }
             }
         }
@@ -276,6 +284,17 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 val seq = o.optLong("seq")
                 val flow = eventFlows[id] ?: return
                 flow.value = flow.value.filter { it.seq != seq }
+            }
+            "event_update" -> {
+                // An event changed in place on the bridge (entryId pinned, a queued message delivered):
+                // replace the copy with the same seq so the phone stops showing the stale state.
+                val id = o.str("id")
+                val ev = o.optJSONObject("ev")?.let(::parseEvent) ?: return
+                val flow = eventFlows[id] ?: return
+                val cur = flow.value
+                val i = cur.indexOfFirst { it.seq == ev.seq }
+                if (i < 0) return
+                flow.value = cur.toMutableList().also { it[i] = ev }
             }
         }
         if (o.has("rid") && !o.isNull("rid")) pending.remove(o.optInt("rid"))?.complete(o)
@@ -435,9 +454,14 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     /** The last bionic-list result, any age, for instant seeds (the caller refreshes behind it). */
     fun cachedBionicList(): JSONObject? = bionicListCache
 
-    /** Opens an existing Bionic chat as a bridge session: its history arrives as events, then it follows live. */
-    suspend fun bionicOpen(project: String, session: String, title: String): SessionSummary =
-        adopt(request("bionic-open") { put("project", project); put("session", session); put("title", title) })
+    /** Opens an existing Bionic chat as a bridge session: its history arrives as events, then it follows live.
+     *  [model] and [effort] (when the caller has them from the catalog) seed the session header at once. */
+    suspend fun bionicOpen(project: String, session: String, title: String, model: String = "", effort: String = ""): SessionSummary =
+        adopt(request("bionic-open") {
+            put("project", project); put("session", session); put("title", title)
+            if (model.isNotBlank()) put("model", model)
+            if (effort.isNotBlank()) put("effort", effort)
+        })
 
     /** Starts a new chat in a Bionic project. */
     /** New chat in a Bionic project. Model/effort are optional; both can also be changed in place later. */
@@ -665,6 +689,26 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     /** The last chat-status probe for this chat, any age, for instant seeds. */
     fun cachedChatStatus(id: String): JSONObject? = chatStatusCache[id]
 
+    /** Bionic's live token estimate for this chat plus the model's context window (max 0 = unknown). */
+    suspend fun bionicContextUsage(id: String): ContextUsage =
+        parseContextUsage(request("bionic-context-usage", timeoutMs = 45_000) { put("id", id) }).also { contextUsageCache[id] = it }
+
+    /** The last context-usage read for this chat, any age, for an instant seed on reopen. */
+    fun cachedContextUsage(id: String): ContextUsage? = contextUsageCache[id]
+
+    /** Text prefixes of this chat's assistant replies that Bionic has a fork point for (only these
+     *  show the fork icon). */
+    suspend fun bionicForkable(id: String): List<String> =
+        request("bionic-forkable", timeoutMs = 45_000) { put("id", id) }.let { o ->
+            val a = o.optJSONArray("prefixes")
+            val list = (0 until (a?.length() ?: 0)).mapNotNull { a?.optString(it)?.ifBlank { null } }
+            forkableCache[id] = list
+            list
+        }
+
+    /** The last forkable-replies read for this chat, any age, for an instant seed on reopen. */
+    fun cachedForkable(id: String): List<String>? = forkableCache[id]
+
     suspend fun bionicRenameChat(project: String, session: String, name: String) {
         request("bionic-rename", timeoutMs = 45_000) { put("project", project); put("session", session); put("name", name) }
     }
@@ -731,7 +775,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     suspend fun downloadFile(path: String, dest: java.io.File): java.io.File = withContext(Dispatchers.IO) {
         val url = server.baseUrl.trimEnd('/') + "/file?path=" + java.net.URLEncoder.encode(path, "UTF-8")
         val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
-        http.newCall(req).execute().use { res ->
+        // A stalled download used to hang the viewer on "Loading…"/"Saving…" forever (shared http has no read timeout).
+        http.withReadTimeout(FILE_STALL_TIMEOUT_S).newCall(req).execute().use { res ->
             if (!res.isSuccessful) {
                 val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()
                 throw BridgeException(msg ?: "The bridge refused the download (HTTP ${res.code})")
@@ -757,7 +802,8 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     suspend fun fetchText(path: String, maxBytes: Int = 2_000_000): String = withContext(Dispatchers.IO) {
         val url = server.baseUrl.trimEnd('/') + "/file?path=" + java.net.URLEncoder.encode(path, "UTF-8")
         val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
-        http.newCall(req).execute().use { res ->
+        // Same stall guard as downloads: a silent socket fails the read instead of hanging forever.
+        http.withReadTimeout(FILE_STALL_TIMEOUT_S).newCall(req).execute().use { res ->
             if (!res.isSuccessful) {
                 val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()?.ifBlank { null }
                 throw BridgeException(msg ?: "The bridge refused the file (HTTP ${res.code})")
@@ -828,8 +874,12 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
      * `bionic-attached://<id>.<ext>` over GET /attached, an http(s) URL as-is, or a local file path over
      * GET /file. Null when the URL is not one of those or the fetch fails. The file is the full picture;
      * callers decode it downsampled for the chat row and full-size only in the zoom viewer.
+     *
+     * [stallTimeoutS] is how long one socket read may wait for bytes before the fetch fails. The shared
+     * client has no read timeout (it carries the WebSocket), so without it a bridge that stops sending
+     * would hang the caller forever instead of letting it report the failure and offer a retry.
      */
-    suspend fun loadImageFile(url: String, sessionId: String, cacheDir: java.io.File): java.io.File? = withContext(Dispatchers.IO) {
+    suspend fun loadImageFile(url: String, sessionId: String, cacheDir: java.io.File, stallTimeoutS: Long = IMAGE_STALL_TIMEOUT_S): java.io.File? = withContext(Dispatchers.IO) {
         // (Also used for videos: same fetch-and-cache, the caller plays the file.)
         val fetchUrl = imageFetchUrl(url, sessionId) ?: return@withContext null
         val dest = imageCacheDest(url, sessionId, cacheDir, fetchUrl)
@@ -839,7 +889,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             return@withContext dest
         }
         val req = Request.Builder().url(fetchUrl).header("Authorization", "Bearer ${server.token}").build()
-        http.newCall(req).execute().use { res ->
+        http.withReadTimeout(stallTimeoutS).newCall(req).execute().use { res ->
             if (!res.isSuccessful) return@withContext null
             val body = res.body ?: return@withContext null
             val part = java.io.File(dir, dest.name + ".part")
@@ -870,7 +920,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         val enc = { s: String -> java.net.URLEncoder.encode(s, "UTF-8") }
         val url = server.baseUrl.trimEnd('/') + "/photo?session=" + enc(session) + "&name=" + enc(name)
         val req = Request.Builder().url(url).header("Authorization", "Bearer ${server.token}").build()
-        http.newCall(req).execute().use { res ->
+        // A stalled photo download now fails (the viewer shows its error note) instead of hanging on
+        // "Loading full photo…" forever.
+        http.withReadTimeout(PHOTO_STALL_TIMEOUT_S).newCall(req).execute().use { res ->
             if (!res.isSuccessful) {
                 val msg = runCatching { JSONObject(res.body?.string().orEmpty()).str("error") }.getOrNull()
                 throw BridgeException(msg ?: "The bridge could not send the photo (HTTP ${res.code})")
@@ -890,7 +942,21 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
         dest
     }
 
+    /** A copy of the shared client that fails a call when no bytes arrive for [seconds] (0 keeps waiting
+     *  forever). The connection pool and dispatcher stay shared with [http]. */
+    private fun OkHttpClient.withReadTimeout(seconds: Long): OkHttpClient =
+        if (seconds <= 0) this else newBuilder().readTimeout(seconds, java.util.concurrent.TimeUnit.SECONDS).build()
+
     companion object {
+        /** A general image or video fetch fails when the bridge sends nothing for this long. */
+        const val IMAGE_STALL_TIMEOUT_S = 60L
+
+        /** A full-photo download for the zoom viewer fails when the bridge sends nothing for this long. */
+        const val PHOTO_STALL_TIMEOUT_S = 30L
+
+        /** A file text fetch or download fails when the bridge sends nothing for this long. */
+        const val FILE_STALL_TIMEOUT_S = 30L
+
         /** Full photos kept in the app cache for zooming in the chat (each at most a few MB). */
         const val PHOTO_CACHE_FILES = 24
 

@@ -14,11 +14,11 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.77';
+const VERSION = '1.5.80';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
-const MAX_IMAGES = 6;
+const MAX_IMAGES = 10;
 // File attachments (any type) on a send: count per message and size per file. Small files ride inside the
 // send message as base64 (that path is still bounded by MAX_MESSAGE); big ones arrive first over POST /upload
 // in chunks streamed to disk, and the send only names them. Keep in step with PHONE_MAX_FILE_BYTES in the app (ui/Files.kt).
@@ -1755,17 +1755,52 @@ function piRecordHandler(s, p) {
       case 'user_message': p.turnEdits = []; streamFlush(); pushEvent(s, { kind: 'user', text: String(o.text ?? ''), ...(o.entryId ? { entryId: String(o.entryId) } : {}), ts: o.ts }); return;
       case 'user_entry': {
         // A message the phone itself sent: the bridge already pushed it as a user event (sendToSession),
-        // and the driver suppresses its echo. Pin the Bionic entry id onto the newest user event that has
-        // none yet, so a later revert of that message can target it exactly instead of matching its text.
+        // and the driver suppresses its echo. Pin the Bionic entry id onto the matching user event, so a
+        // later revert can target it exactly. A message that was queued while the chat ran has now really
+        // been delivered: clear its queued flag and push the updated event so the phone drops the
+        // "queued · runs when the current turn finishes" note (it used to stay forever).
         const eid = String(o.entryId ?? '');
         if (!eid) return;
-        for (let i = s.events.length - 1; i >= 0; i--) {
-          const ev = s.events[i];
-          if (ev.kind === 'user' && !ev.entryId) { ev.entryId = eid; scheduleSave(); markTranscript(s); break; }
+        const want = String(o.text ?? '').replace(/\s+/g, ' ').trim();
+        let match = -1;
+        if (want) {
+          // Oldest matching unmatched event first: queued messages are delivered in FIFO order.
+          for (let i = 0; i < s.events.length; i++) {
+            const ev = s.events[i];
+            if (ev.kind !== 'user' || ev.entryId) continue;
+            const t = String(ev.text ?? '').replace(/\s+/g, ' ').trim();
+            if (t === want || (t && want.startsWith(t))) { match = i; break; }
+          }
         }
+        if (match < 0) {
+          for (let i = s.events.length - 1; i >= 0; i--) {
+            const ev = s.events[i];
+            if (ev.kind === 'user' && !ev.entryId) { match = i; break; }
+          }
+        }
+        if (match < 0) return;
+        const ev = s.events[match];
+        ev.entryId = eid;
+        if (ev.queued) ev.queued = false;
+        broadcastEventUpdate(s, ev);
+        scheduleSave();
+        markTranscript(s);
         return;
       }
       case 'note': streamFlush(); pushEvent(s, { kind: 'status', text: String(o.text ?? '') }); return;
+      case 'bionic_gone': {
+        // The driver's Bionic chat was deleted in the app (it stops polling it and reports once). Drop
+        // the dead binding here too, so nothing keeps resolving this session to the dead chat and a
+        // respawned driver starts clean: the next message then creates a new Bionic chat instead of
+        // re-attaching to the dead one (which used to loop "not found" forever). The phone transcript
+        // stays; an attach session becomes create-in, since there is nothing left to attach to.
+        const dead = String(o.sessionId || '');
+        if (dead) dropBionicSessionInMap(s.id, dead);
+        if (s.bionicMode === 'attach') { s.bionicMode = 'create-in'; s.bionicSession = ''; }
+        broadcastSessions();
+        scheduleSave();
+        return;
+      }
       case 'history_loaded': s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); return; // a restarted driver must not replay again
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
@@ -2503,6 +2538,46 @@ function applyBionicName(project, sessionId, name, extra = []) {
 // What a --list shows for a chat nobody named yet (or one an older driver pinned): not a real name.
 const BIONIC_UNNAMED = new Set(['Untitled chat', 'New chat', 'Harness Remote chat']);
 
+// Last model/effort seen for each Bionic chat (from --list and the status probes), keyed "project\nchat".
+// A bridge session created for the chat (attach or create-in) is seeded from it, so a cold open shows the
+// model and effort in the header on the first frame instead of just "Bionic" with no effort.
+const bionicChatMeta = new Map();
+const bionicMetaKey = (project, sessionId) => `${project}\n${sessionId}`;
+function rememberBionicChatMeta(project, sessionId, model, effort) {
+  if (!project || !sessionId) return;
+  const key = bionicMetaKey(project, sessionId);
+  const cur = bionicChatMeta.get(key) || {};
+  const m = typeof model === 'string' && model ? model : (cur.model || '');
+  const e = typeof effort === 'string' ? effort : (cur.effort || '');
+  bionicChatMeta.set(key, { model: m, effort: e });
+}
+function recordBionicListMeta(sessionsByProject) {
+  if (!sessionsByProject || typeof sessionsByProject !== 'object') return;
+  for (const [project, chats] of Object.entries(sessionsByProject)) {
+    if (!Array.isArray(chats)) continue;
+    for (const ch of chats) {
+      if (!ch || !ch.id) continue;
+      rememberBionicChatMeta(project, String(ch.id), typeof ch.model === 'string' ? ch.model : '', typeof ch.effort === 'string' ? ch.effort : '');
+    }
+  }
+}
+// Bring every open Bionic bridge session's model and effort up to date with the list. Returns how many fields changed.
+function applyBionicListMeta(sessionsByProject) {
+  if (!sessionsByProject || typeof sessionsByProject !== 'object') return 0;
+  let changed = 0;
+  for (const x of [...sessions.values()]) {
+    if (x.harness !== 'bionic') continue;
+    const b = resolveBionicSession(x);
+    if (!b || !b.project || !b.sessionId) continue;
+    const chats = sessionsByProject[b.project];
+    const chat = Array.isArray(chats) ? chats.find((ch) => ch && ch.id === b.sessionId) : null;
+    if (!chat) continue;
+    if (typeof chat.model === 'string' && chat.model && chat.model !== x.model) { x.model = chat.model; changed++; }
+    if (typeof chat.effort === 'string' && chat.effort !== (x.thinking || '')) { x.thinking = chat.effort; changed++; }
+  }
+  return changed;
+}
+
 // A --list carries every chat's current name: bring each bridge session whose chat is listed up to date.
 // This covers renames done in the Bionic app while no driver was attached to the chat.
 function applyBionicListNames(sessionsByProject) {
@@ -2537,6 +2612,8 @@ function syncBionicNames(force = false) {
     if (!r.ok) throw new Error(r.error);
     if (Array.isArray(r.effortLevels) && r.effortLevels.length) bionicEffortLevels = r.effortLevels.map(String);
     bionicNameSyncAt = Date.now();
+    recordBionicListMeta(r.sessionsByProject);
+    if (applyBionicListMeta(r.sessionsByProject)) { broadcastSessions(); scheduleSave(); }
     return applyBionicListNames(r.sessionsByProject);
   })().finally(() => { bionicNameSync = null; });
   return bionicNameSync;
@@ -2572,6 +2649,44 @@ function setBionicSessionInMap(sessionId, project, bionicId) {
     fs.renameSync(tmp, mapFile);
     bionicMapCache = { key: '', at: 0, map: {} }; // re-read on the next lookup
   } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
+}
+
+// Forget this bridge session's Bionic chat mapping. onlyIfId guards against dropping a newer binding
+// when a late message about an older chat arrives.
+function dropBionicSessionInMap(sessionId, onlyIfId) {
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    let map;
+    try { map = JSON.parse(fs.readFileSync(mapFile, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+    const key = `control-${sessionId}.json`;
+    const cur = map[key];
+    if (!cur || (onlyIfId && cur.sessionId !== onlyIfId)) return;
+    delete map[key];
+    const tmp = `${mapFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.renameSync(tmp, mapFile);
+    bionicMapCache = { key: '', at: 0, map: {} };
+  } catch (e) { console.error(`Bionic: could not update the session map: ${e.message}`); }
+}
+
+// Mappings for bridge sessions that no longer exist are dead weight (the map had gathered ~60 of
+// them): prune them when the bridge starts, before any driver reads the map.
+function pruneBionicSessionMap() {
+  try {
+    const mapFile = path.join(path.dirname(configPath), 'bionic-sessions.json');
+    const map = JSON.parse(fs.readFileSync(mapFile, 'utf8'));
+    let dropped = 0;
+    for (const k of Object.keys(map)) {
+      const m = /^control-(.+)\.json$/.exec(k);
+      if (m && !sessions.has(m[1])) { delete map[k]; dropped++; }
+    }
+    if (!dropped) return;
+    const tmp = `${mapFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2));
+    fs.renameSync(tmp, mapFile);
+    bionicMapCache = { key: '', at: 0, map: {} };
+    console.log(`bionic map: pruned ${dropped} mapping${dropped === 1 ? '' : 's'} of deleted sessions`);
+  } catch (e) { if (e.code !== 'ENOENT') console.error(`bionic map prune: ${e.message}`); }
 }
 
 // A Bionic chat on the phone is only live while its driver runs. Drivers stop with the bridge (restart,
@@ -2767,6 +2882,13 @@ function createBionicSession(c, msg, mode) {
   const project = msg.project;
   if (typeof project !== 'string' || !project.trim()) throw new Error('Missing Bionic project id');
   if (mode === 'attach' && (typeof msg.session !== 'string' || !msg.session.trim())) throw new Error('Missing Bionic chat id');
+  // Seed model/effort from what the phone sent (its catalog row) or the last --list/status probe for this chat.
+  if (mode === 'attach' && (msg.model || msg.effort)) {
+    rememberBionicChatMeta(project, msg.session, typeof msg.model === 'string' ? msg.model.trim() : undefined, typeof msg.effort === 'string' ? msg.effort.trim() : undefined);
+  }
+  const meta = mode === 'attach' ? (bionicChatMeta.get(bionicMetaKey(project, msg.session)) || {}) : {};
+  const seedModel = (typeof msg.model === 'string' && msg.model.trim()) || meta.model || '';
+  const seedEffort = (typeof msg.effort === 'string' && msg.effort.trim()) || meta.effort || '';
   if (mode === 'attach') {
     // Already open on the bridge: reuse that session instead of a second copy with its own replay. That includes
     // a chat created on the phone (create-in, found through the driver's map), not only one opened from the hub.
@@ -2775,6 +2897,12 @@ function createBionicSession(c, msg, mode) {
       c?.subs.add(open.id);
       const title = String(msg.title || '').trim();
       if (title && !BIONIC_UNNAMED.has(title)) applyBionicName(project, msg.session, title, [open]); // the hub's name is fresh
+      // A session restored from disk without model/effort (or one opened before the list landed): fill the
+      // blanks from the seed so the header is right at once; the driver's status probe refines it after.
+      let filled = false;
+      if (!open.model && seedModel) { open.model = seedModel; filled = true; }
+      if (!open.thinking && seedEffort) { open.thinking = seedEffort; filled = true; }
+      if (filled) { broadcastSessions(); scheduleSave(); }
       if (!procs.get(open.id)) startProcess(open, h, null);
       return open;
     }
@@ -2783,14 +2911,17 @@ function createBionicSession(c, msg, mode) {
   const cwd = [path.join(BIONIC_PROJECTS_DIR, project, 'workspace'), path.join(BIONIC_PROJECTS_DIR, project)].find(safeIsDir) || os.homedir();
   const id = crypto.randomBytes(6).toString('hex');
   const now = Date.now();
+  const createModel = mode === 'create-in' && typeof msg.model === 'string' ? msg.model.trim() : '';
+  const createEffort = mode === 'create-in' && typeof msg.effort === 'string' ? msg.effort.trim() : '';
   const s = {
-    id, harness: h.id, cwd, model: '', provider: '', permissions: msg.permissions === 'auto' ? 'auto' : 'ask', review: false, reviewModel: '', reviewProvider: '',
+    id, harness: h.id, cwd, model: mode === 'attach' ? seedModel : '', provider: '', thinking: mode === 'attach' ? seedEffort : createEffort,
+    permissions: msg.permissions === 'auto' ? 'auto' : 'ask', review: false, reviewModel: '', reviewProvider: '',
     turns: 0, state: 'idle', seq: 0, events: [],
     title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
     createdAt: now, updatedAt: now,
     bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
-    bionicModel: mode === 'create-in' && typeof msg.model === 'string' ? msg.model.trim() : '',
-    bionicEffort: mode === 'create-in' && typeof msg.effort === 'string' ? msg.effort.trim() : '',
+    bionicModel: createModel,
+    bionicEffort: createEffort,
   };
   sessions.set(id, s);
   pushEvent(s, { kind: 'status', text: mode === 'attach' ? 'Attached to a Bionic chat' : 'New Bionic chat' });
@@ -3250,6 +3381,7 @@ function stopSession(s, signal = 'SIGINT') {
 function deleteSession(s) {
   stopSession(s, 'SIGTERM');
   try { fs.unlinkSync(controlPath(s)); } catch {}
+  dropBionicSessionInMap(s.id);
   removeTranscript(s);
   // Photos and files sent in this session (kept for GET /photo and for the agent to read).
   if (UPLOAD_ID_RE.test(s.id)) { try { fs.rmSync(path.join(UPLOADS_ROOT, s.id), { recursive: true, force: true }); } catch {} }
@@ -3483,6 +3615,11 @@ function broadcastEvent(s, ev) {
   for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event', id: s.id, ev });
 }
 
+// An existing event changed in place (entryId pinned, queued cleared): clients replace the copy with this seq.
+function broadcastEventUpdate(s, ev) {
+  for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event_update', id: s.id, ev });
+}
+
 function broadcastEventRemoved(s, seq) {
   for (const c of clients) if (c.subs.has(s.id)) c.send({ t: 'event_removed', id: s.id, seq });
 }
@@ -3675,16 +3812,11 @@ async function handle(c, raw) {
         // effort levels instead of Bionic's global enum.
         const modelReasoning = r.modelReasoning && typeof r.modelReasoning === 'object' ? r.modelReasoning : {};
         applyBionicListNames(r.sessionsByProject); // the list has every chat's current name
+        recordBionicListMeta(r.sessionsByProject); // and its current model/effort, for cold-open seeds
         bionicNameSyncAt = Date.now();
-        // Keep the bridge's view of each chat's model true to Bionic (the settings dialog highlights it).
-        let modelChanged = false;
-        for (const x of [...sessions.values()]) {
-          if (x.harness !== 'bionic') continue;
-          const b = resolveBionicSession(x);
-          if (!b || !b.project || !b.sessionId) continue;
-          const chat = (Array.isArray(r.sessionsByProject[b.project]) ? r.sessionsByProject[b.project] : []).find((y) => y && y.id === b.sessionId);
-          if (chat && typeof chat.model === 'string' && chat.model && chat.model !== x.model) { x.model = chat.model; modelChanged = true; }
-        }
+        // Keep the bridge's view of each chat's model and effort true to Bionic (the header and the
+        // settings dialog read them).
+        const modelChanged = applyBionicListMeta(r.sessionsByProject);
         // Archived chats come back on every --list (the driver splits them out of sessionsByProject):
         // any bridge session bound to one stays hidden on the phone until Bionic unarchives it.
         let archivedChanged = false;
@@ -3698,7 +3830,7 @@ async function handle(c, raw) {
           }
         }
         if (modelChanged || archivedChanged) broadcastSessions();
-        if (archivedChanged) scheduleSave();
+        if (modelChanged || archivedChanged) scheduleSave();
         return reply({ t: 'bionic-list', projects: r.projects, sessionsByProject: r.sessionsByProject, effortLevels: bionicEffortLevels, externalModels, modelReasoning });
       }
       // Brings the titles of the bridge's Bionic sessions up to date with Bionic (the main list asks on connect).
@@ -3905,8 +4037,10 @@ async function handle(c, raw) {
         if (!r.ok) throw new Error(r.error);
         const s = need(msg.id);
         s.model = model;
+        rememberBionicChatMeta(t.project, t.sessionId, model, undefined);
         pushEvent(s, { kind: 'status', text: `Model: ${model} - the next message uses it (a cold model loads first)` });
         broadcastSessions();
+        scheduleSave();
         return reply({ t: 'ok', model: String(r.modelSet ?? model) });
       }
       case 'bionic-set-effort': {
@@ -3915,6 +4049,10 @@ async function handle(c, raw) {
         if (!level) throw new Error('Pick an effort level');
         const r = await bionicOneShot(['--set-effort', t.project, t.sessionId, level]);
         if (!r.ok) throw new Error(r.error);
+        const effortSet = String(r.effortSet ?? level);
+        rememberBionicChatMeta(t.project, t.sessionId, undefined, effortSet);
+        const s = t.s || (msg.id ? need(msg.id) : null);
+        if (s && (s.thinking || '') !== effortSet) { s.thinking = effortSet; broadcastSessions(); scheduleSave(); }
         return reply({ t: 'ok', effort: String(r.effortSet ?? '') });
       }
       case 'bionic-set-shell-mode': {
@@ -3931,7 +4069,35 @@ async function handle(c, raw) {
         const t = bionicTarget(msg, need);
         const r = await bionicOneShot(['--chat-status', t.project, t.sessionId]);
         if (!r.ok) throw new Error(r.error);
-        return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort: String(r.effort ?? '') });
+        const model = String(r.model ?? '');
+        const effort = String(r.effort ?? '');
+        rememberBionicChatMeta(t.project, t.sessionId, model, effort);
+        const s = t.s;
+        if (s) {
+          let changed = false;
+          if (model && s.model !== model) { s.model = model; changed = true; }
+          if (effort !== (s.thinking || '')) { s.thinking = effort; changed = true; }
+          if (changed) { broadcastSessions(); scheduleSave(); }
+        }
+        return reply({ t: 'ok', shellMode: String(r.shellMode ?? ''), effort, model });
+      }
+      case 'bionic-context-usage': {
+        // Bionic's own token estimate for this chat (the context-usage bar by its composer) and the
+        // context window of the chat's model, for the phone's "125.0k / 229.4k" readout.
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--context-usage', t.project, t.sessionId], 30000);
+        if (!r.ok) throw new Error(r.error);
+        const u = r.usage || {};
+        return reply({ t: 'ok', used: Number(u.total) || 0, before: Number(u.before) || 0, self: Number(u.self) || 0, max: Number(r.maxContext) || 0, model: String(r.model || '') });
+      }
+      case 'bionic-forkable': {
+        // Assistant replies in this chat that have an assistantTurnEnd fork point after them. The phone
+        // only draws its fork icon on these, so a reply that cannot be forked (interrupted or still
+        // running) never offers the action.
+        const t = bionicTarget(msg, need);
+        const r = await bionicOneShot(['--forkable', t.project, t.sessionId], 30000);
+        if (!r.ok) throw new Error(r.error);
+        return reply({ t: 'ok', prefixes: Array.isArray(r.prefixes) ? r.prefixes : [] });
       }
       case 'ls': return reply({ t: 'ls', ...listDir(msg.path) });
       case 'create': {
@@ -4591,6 +4757,7 @@ function sweepOrphanWorkers() {
   });
 }
 if (IS_WIN) sweepOrphanWorkers();
+pruneBionicSessionMap();
 
 // ---------------------------------------------------------------- web page
 

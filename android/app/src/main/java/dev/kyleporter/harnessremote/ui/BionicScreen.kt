@@ -160,7 +160,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                 again = false
                 // Joins a catalog refresh already in flight (e.g. from the Chats tab) instead of
                 // racing a second one-shot driver against Bionic's debug port.
-                runCatching { hub.refreshCatalog(client).await() }
+                runCatchingCancellable { hub.refreshCatalog(client).await() }
                     .onSuccess { loadFailed = false }
                     .onFailure { loadFailed = true; say(it.message ?: "Could not read Bionic's chats") }
             } while (again)
@@ -174,7 +174,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
         if (busy != null) return
         busy = label
         scope.launch {
-            runCatching { block() }
+            runCatchingCancellable { block() }
                 .onSuccess { hub.route.value = Route.Session(it.id) }
                 .onFailure {
                     say(it.message ?: "Could not open the chat")
@@ -198,7 +198,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
     LaunchedEffect(catalog) {
         if (!restoredScroll && catalog != null) {
             restoredScroll = true
-            hub.overviewScrollProjects?.let { (index, offset) -> runCatching { listState.scrollToItem(index, offset) } }
+            hub.overviewScrollProjects?.let { (index, offset) -> runCatchingCancellable { listState.scrollToItem(index, offset) } }
         }
     }
     DisposableEffect(Unit) {
@@ -293,7 +293,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                         items(display, key = { "c:${p.id}:${it.chat.id}" }) { row ->
                             if (row.isSide) {
                                 SideChatRow(p, row.chat, row.lastChild, busy == null) {
-                                    open("Opening ${row.chat.name}…") { client.bionicOpen(p.id, row.chat.id, row.chat.name) }
+                                    open("Opening ${row.chat.name}…") { client.bionicOpen(p.id, row.chat.id, row.chat.name, row.chat.model, row.chat.effort) }
                                 }
                             } else {
                                 val chat = row.chat
@@ -306,7 +306,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                                 colors = CardDefaults.cardColors(containerColor = Surface),
                             ) {
                                 Row(Modifier.fillMaxWidth().clickable(enabled = busy == null) {
-                                    open("Opening ${chat.name}…") { client.bionicOpen(p.id, chat.id, chat.name) }
+                                    open("Opening ${chat.name}…") { client.bionicOpen(p.id, chat.id, chat.name, chat.model, chat.effort) }
                                 }, verticalAlignment = Alignment.CenterVertically) {
                                     Column(Modifier.padding(start = 14.dp, top = 10.dp, bottom = 10.dp).weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -430,7 +430,7 @@ fun DeleteChatDialog(chat: BionicChat, onDelete: suspend () -> Unit, onDone: () 
                 busy = true
                 error = null
                 scope.launch {
-                    runCatching { onDelete() }
+                    runCatchingCancellable { onDelete() }
                         .onSuccess { onDone() }
                         .onFailure { error = it.message ?: "Bionic could not delete the chat"; busy = false }
                 }
@@ -469,7 +469,7 @@ private fun DeleteProjectDialog(project: BionicProject, chatCount: Int, onDelete
                 busy = true
                 error = null
                 scope.launch {
-                    runCatching { onDelete() }
+                    runCatchingCancellable { onDelete() }
                         .onSuccess { onDone() }
                         .onFailure { error = it.message ?: "Bionic could not delete the project"; busy = false }
                 }
@@ -545,7 +545,7 @@ private fun MoveChatDialog(
                     busy = true
                     error = null
                     scope.launch {
-                        runCatching { onMove(d) }
+                        runCatchingCancellable { onMove(d) }
                             .onSuccess { onDone(d) }
                             .onFailure { error = it.message ?: "Bionic could not move the chat"; busy = false }
                     }
@@ -570,7 +570,7 @@ private fun NewBionicProjectDialog(hub: Hub, client: BridgeClient, onDismiss: ()
 
     fun browse(path: String?, fallback: Boolean = false) {
         scope.launch {
-            runCatching { client.listDir(path) }
+            runCatchingCancellable { client.listDir(path) }
                 .onSuccess { listing = it; folder = it.path; error = null }
                 .onFailure { if (fallback) browse(null) else error = it.message }
         }
@@ -610,7 +610,7 @@ private fun NewBionicProjectDialog(hub: Hub, client: BridgeClient, onDismiss: ()
                     busy = true
                     error = null
                     scope.launch {
-                        runCatching { client.bionicNewProject(name.trim(), folder.trim()) }
+                        runCatchingCancellable { client.bionicNewProject(name.trim(), folder.trim()) }
                             .onSuccess { hub.rememberFolder(client.server.id, folder.trim()); onCreated() }
                             .onFailure { error = it.message ?: "Bionic could not create the project" }
                         busy = false

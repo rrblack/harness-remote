@@ -261,16 +261,25 @@ fun JSONObject.str(key: String): String = if (isNull(key)) "" else optString(key
 
 fun JSONObject.strOrNull(key: String): String? = if (isNull(key)) null else optString(key)
 
+// Tolerant per-entry parsing: one malformed record (a null entry, a missing field, a wrong type) is
+// skipped and logged instead of dropping the whole message (sessions, hello, a chat's history). A bad
+// event in a subscribe reply used to make the chat open retry forever.
 private inline fun <T> JSONArray?.mapObjects(f: (JSONObject) -> T): List<T> {
     if (this == null) return emptyList()
     // List(n) { i -> ... } instead of (0 until n).map { ... }: the parenthesized infix receiver
     // crashes AGP's NonNullableMutableLiveDataDetector (IncompatibleClassChangeError in lint).
-    return List(length()) { i -> f(getJSONObject(i)) }
+    return List(length()) { i ->
+        val o = optJSONObject(i) ?: return@List null
+        try { f(o) } catch (e: Exception) {
+            System.err.println("Protocol: skipped a malformed entry: ${e.message}")
+            null
+        }
+    }.filterNotNull()
 }
 
 private fun JSONArray?.strings(): List<String> {
     if (this == null) return emptyList()
-    return List(length()) { i -> getString(i) }
+    return List(length()) { i -> if (opt(i) is String) optString(i) else null }.filterNotNull()
 }
 
 fun parseHarness(o: JSONObject) = HarnessInfo(
@@ -429,6 +438,54 @@ data class BionicProject(val id: String, val name: String)
  *  [parentSessionId] is set for side chats (the Bionic id of the chat they branched from).
  *  [subSessionType] is "sideChat" for side chats, "generalSubagent" for subagents, "" otherwise. */
 data class BionicChat(val id: String, val name: String, val model: String, val updatedAt: Long, val effort: String = "", val running: Boolean = false, val parentSessionId: String = "", val subSessionType: String = "")
+
+/** Live context usage of one Bionic chat: tokens Bionic estimates the conversation uses now, and the
+ *  model's context window ([max]; 0 when Bionic does not say, e.g. an indexed model). */
+data class ContextUsage(val used: Long, val max: Long, val model: String = "") {
+    /** 0..1 of the window used, or -1f when [max] is unknown. */
+    val fraction: Float get() = if (max > 0) (used.toFloat() / max).coerceIn(0f, 1f) else -1f
+}
+
+fun parseContextUsage(o: JSONObject) = ContextUsage(used = o.optLong("used"), max = o.optLong("max"), model = o.str("model"))
+
+/** 124952 -> "125.0k", 1015808 -> "1.02M", 950 -> "950". */
+fun formatTokens(n: Long): String = when {
+    n >= 1_000_000 -> String.format(java.util.Locale.US, "%.2fM", n / 1_000_000.0)
+    n >= 1_000 -> String.format(java.util.Locale.US, "%.1fk", n / 1_000.0)
+    else -> n.toString()
+}
+
+/** "125.0k / 229.4k" with a known window, else just "125.0k". */
+fun contextUsageShort(u: ContextUsage): String =
+    if (u.max > 0) "${formatTokens(u.used)} / ${formatTokens(u.max)}" else formatTokens(u.used)
+
+/** "125.0k of 229.4k tokens (54%)", or "125.0k tokens used" when the window is unknown. */
+fun contextUsageLong(u: ContextUsage): String = when {
+    u.max > 0 -> {
+        val pct = Math.round(u.used * 100.0 / u.max).toInt()
+        "${formatTokens(u.used)} of ${formatTokens(u.max)} tokens ($pct%)"
+    }
+    else -> "${formatTokens(u.used)} tokens used"
+}
+
+/** Whitespace-squashed text used to match a phone reply against Bionic's forkable reply prefixes. */
+fun squashReplyText(s: String): String = s.replace(Regex("\\s+"), " ").trim()
+
+/** First 120 chars of the squashed reply: the same prefix the driver's --forkable / --fork use. */
+fun forkPrefixOf(text: String): String = squashReplyText(text).take(120)
+
+/** True when [text] is one of the completed replies Bionic has an assistantTurnEnd fork point for.
+ *  Only these show the fork icon; an interrupted or still-running reply cannot be forked. */
+fun isForkableReply(text: String, prefixes: Set<String>): Boolean {
+    val n = squashReplyText(text)
+    if (n.isEmpty() || prefixes.isEmpty()) return false
+    if (n.take(120) in prefixes) return true
+    // The phone can merge consecutive assistant entries into one item; such an item starts with the
+    // forkable reply's text. Only trust a long prefix there, so a short reply cannot make an
+    // unrelated reply look forkable.
+    return prefixes.any { p -> p.length >= 24 && n.length >= p.length && n.startsWith(p) }
+}
+
 
 /**
  * [effortLevels]: what this Bionic accepts for a new chat (read off its live schema); empty if unknown.

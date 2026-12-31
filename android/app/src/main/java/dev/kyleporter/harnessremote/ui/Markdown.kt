@@ -29,16 +29,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Visibility
 import androidx.media3.common.MediaItem
@@ -404,28 +407,81 @@ private fun InlineMd(
     Text(annotated, color = color, fontSize = fontSize, modifier = modifier, fontWeight = fontWeight, fontStyle = fontStyle, lineHeight = lineHeight ?: TextUnit.Unspecified)
 }
 
+/** Load state of a Viewed Image chip: Idle before a tap, Loading while the file is fetched, Slow
+ *  when no answer has come back within [VIEWED_CHIP_SLOW_MS], Failed when the fetch or the open
+ *  failed (the row then offers a retry). */
+internal enum class ViewedChipState { Idle, Loading, Slow, Failed }
+
+/** What can happen to a Viewed Image chip: a tap, the slow-answer timer, or the fetch finishing. */
+internal sealed interface ViewedChipEvent {
+    data object Tap : ViewedChipEvent
+    data object SlowTick : ViewedChipEvent
+    data class Fetched(val opened: Boolean) : ViewedChipEvent
+}
+
+/** Next state of a Viewed Image chip. A tap while a fetch is out is ignored so a double tap cannot
+ *  start two downloads of the same file; a finished fetch returns to Idle when the viewer opened
+ *  and to Failed otherwise so the row can say so and take a retry tap. */
+internal fun viewedChipNext(state: ViewedChipState, event: ViewedChipEvent): ViewedChipState = when (event) {
+    ViewedChipEvent.Tap -> if (state == ViewedChipState.Loading || state == ViewedChipState.Slow) state else ViewedChipState.Loading
+    ViewedChipEvent.SlowTick -> if (state == ViewedChipState.Loading) ViewedChipState.Slow else state
+    is ViewedChipEvent.Fetched -> if (event.opened) ViewedChipState.Idle else ViewedChipState.Failed
+}
+
+/** A tap that has not produced the image after this long turns the row amber ("Still loading image…"). */
+private const val VIEWED_CHIP_SLOW_MS = 5_000L
+/** A viewed image fetch fails when the bridge sends nothing at all for this many seconds. */
+private const val VIEWED_CHIP_STALL_S = 20L
+
 /**
  * Compact row for a file the agent viewed with view_images: an eye and "Viewed Image" in
  * italic, tap fetches the file over the bridge and opens the full-screen viewer. Nothing is
- * fetched until tapped, so a long run of viewed frames costs one line each.
+ * fetched until tapped, so a long run of viewed frames costs one line each. While the file is
+ * on its way the row itself says so (red spinner, then amber "Still loading image…" after
+ * [VIEWED_CHIP_SLOW_MS]); a failed fetch or an image that cannot be opened turns it into a red
+ * "Could not load image, tap to retry" row instead of a tap that silently does nothing.
  */
 @Composable
-private fun ViewedImageChip(name: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit) {
+private fun ViewedImageChip(name: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: suspend (url: String, file: File?) -> Boolean) {
     val scope = rememberCoroutineScope()
+    var state by remember(url) { mutableStateOf(ViewedChipState.Idle) }
+    val loading = state == ViewedChipState.Loading || state == ViewedChipState.Slow
+    // A fetch that takes a while must not read as a dead tap: flip to Slow once the answer is
+    // overdue; the fetch itself (stall timeout) or the open then lands on Idle or Failed.
+    LaunchedEffect(state) {
+        if (state == ViewedChipState.Loading) {
+            delay(VIEWED_CHIP_SLOW_MS)
+            state = viewedChipNext(state, ViewedChipEvent.SlowTick)
+        }
+    }
     Row(
-        Modifier.fillMaxWidth().clickable {
+        Modifier.fillMaxWidth().clickable(enabled = !loading) {
             if (client != null && cacheDir != null) {
+                val next = viewedChipNext(state, ViewedChipEvent.Tap)
+                if (next == state) return@clickable
+                state = next
                 scope.launch {
-                    val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
-                    if (f != null) onOpen(url, f)
+                    val f = runCatchingCancellable { client.loadImageFile(url, sessionId, cacheDir, stallTimeoutS = VIEWED_CHIP_STALL_S) }.getOrNull()
+                    val opened = f != null && runCatchingCancellable { onOpen(url, f) }.getOrDefault(false)
+                    state = viewedChipNext(state, ViewedChipEvent.Fetched(opened))
                 }
             }
         }.padding(vertical = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(Icons.Filled.Visibility, "Viewed image", tint = Gray, modifier = Modifier.size(15.dp))
-        Text("Viewed Image", color = OffWhite, fontSize = 13.sp, fontStyle = FontStyle.Italic)
+        when (state) {
+            ViewedChipState.Idle -> Icon(Icons.Filled.Visibility, "Viewed image", tint = Gray, modifier = Modifier.size(15.dp))
+            ViewedChipState.Loading -> CircularProgressIndicator(Modifier.size(15.dp), color = OffWhite, strokeWidth = 2.dp)
+            ViewedChipState.Slow -> CircularProgressIndicator(Modifier.size(15.dp), color = Amber, strokeWidth = 2.dp)
+            ViewedChipState.Failed -> Icon(Icons.Filled.ErrorOutline, "Could not load image", tint = Red, modifier = Modifier.size(15.dp))
+        }
+        when (state) {
+            ViewedChipState.Idle -> Text("Viewed Image", color = OffWhite, fontSize = 13.sp, fontStyle = FontStyle.Italic)
+            ViewedChipState.Loading -> Text("Loading image\u2026", color = OffWhite, fontSize = 13.sp, fontStyle = FontStyle.Italic)
+            ViewedChipState.Slow -> Text("Still loading image\u2026", color = Amber, fontSize = 13.sp, fontStyle = FontStyle.Italic)
+            ViewedChipState.Failed -> Text("Could not load image, tap to retry", color = Red, fontSize = 13.sp)
+        }
         if (name.isNotBlank()) Text(name, color = Gray, fontSize = 12.sp)
     }
 }
@@ -436,7 +492,7 @@ private fun ViewedImageChip(name: String, url: String, client: BridgeClient?, se
  * inline, downsampled. Tapping opens it full-screen via [onOpen]; nothing is downloaded to the phone.
  */
 @Composable
-private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: (url: String, file: File?) -> Unit, onSave: (file: File?, bytes: ByteArray?, name: String) -> Unit) {
+private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessionId: String, cacheDir: File?, onOpen: suspend (url: String, file: File?) -> Boolean, onSave: (file: File?, bytes: ByteArray?, name: String) -> Unit) {
     var bmp by remember(url) { mutableStateOf(ImageBitmapCache.get(url)) }
     var file by remember(url) { mutableStateOf<File?>(null) }
     var failed by remember(url) { mutableStateOf(false) }
@@ -464,48 +520,54 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     val isGif = url.substringBefore('?').substringBefore('#').substringAfterLast('.', "").equals("gif", true) ||
         url.startsWith("data:image/gif", ignoreCase = true)
     var gifBytes by remember(url) { mutableStateOf<ByteArray?>(null) }
-    LaunchedEffect(url) {
+    // A fetch that fails once at chat open (socket still waking, bridge busy) used to leave the raw
+    // markdown source until the chat was reopened. Retry twice on its own, then wait for a tap.
+    var attempt by remember(url) { mutableStateOf(0) }
+    LaunchedEffect(url, attempt) {
         if (bmp != null) return@LaunchedEffect // already decoded (bitmap cache)
+        failed = false
+        var ok = false
         if (isGif) {
             val bytes = if (url.startsWith("data:image/", ignoreCase = true))
-                runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
+                runCatchingCancellable { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
             else if (client != null && cacheDir != null)
-                runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()?.let { f ->
+                runCatchingCancellable { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()?.let { f ->
                     file = f
-                    withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() }
+                    withContext(Dispatchers.IO) { runCatchingCancellable { f.readBytes() }.getOrNull() }
                 }
             else null
             if (bytes != null) {
                 if (aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
                 val animatable = withContext(Dispatchers.Default) {
-                    runCatching {
+                    runCatchingCancellable {
                         val m = android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size)
                         m != null && m.width() > 0 && m.height() > 0
                     }.getOrDefault(false)
                 }
-                if (animatable) gifBytes = bytes
+                if (animatable) { gifBytes = bytes; ok = true }
                 else {
                     val decoded = withContext(Dispatchers.IO) { decodeDownsampled(bytes, 1200) }
-                    if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) } else failed = true
+                    if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded); ok = true }
                 }
-            } else failed = true
-            return@LaunchedEffect
-        }
-        if (url.startsWith("data:image/", ignoreCase = true)) {
-            val bytes = runCatching { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
+            }
+        } else if (url.startsWith("data:image/", ignoreCase = true)) {
+            val bytes = runCatchingCancellable { Base64.decode(url.substringAfter(',', ""), Base64.DEFAULT) }.getOrNull()
             if (bytes != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspect(bytes) }
             rawBytes = bytes
             val decoded = bytes?.let { withContext(Dispatchers.IO) { decodeDownsampled(it, 1200) } }
-            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) }
-            if (bmp == null) failed = true
+            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded); ok = true }
         } else if (client != null && cacheDir != null) {
-            val f = runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
+            val f = runCatchingCancellable { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()
             file = f
             if (f != null && aspect == null) aspect = withContext(Dispatchers.IO) { imageAspectFile(f) }
             val decoded = f?.let { withContext(Dispatchers.IO) { decodeDownsampledFile(it, 1200) } }
-            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded) }
-            if (bmp == null) failed = true
-        } else failed = true
+            if (decoded != null) { bmp = decoded; ImageBitmapCache.put(url, decoded); ok = true }
+        }
+        failed = !ok
+        if (failed && attempt < 2) {
+            delay(1500L * (attempt + 1))
+            attempt++
+        }
     }
     val fade by animateFloatAsState(if (bmp != null) 1f else 0f, tween(200), label = "image fade")
     // One clamped aspect for BOTH states: placeholder and loaded image measure to the exact same height,
@@ -516,22 +578,25 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
     val b = bmp
     val gb = gifBytes
     // Tap opens the viewer; long-press offers the save-to-phone menu (SessionScreen owns the menu).
+    // Opening is a suspend hand-off (SessionScreen decodes the viewer's preview thumb first).
     val saveName = mediaName(url, if (gb != null) "gif" else "png")
+    val openScope = rememberCoroutineScope()
+    val open: () -> Unit = { openScope.launch { onOpen(url, file) } }
     if (gb != null) {
-        GifImage(gb, alt, sized.clip(RoundedCornerShape(10.dp)).combinedClickable(onClick = { onOpen(url, file) }, onLongClick = { onSave(file, gifBytes, saveName) }))
+        GifImage(gb, alt, sized.clip(RoundedCornerShape(10.dp)).combinedClickable(onClick = open, onLongClick = { onSave(file, gifBytes, saveName) }))
     } else if (b != null) {
         Image(
             b, alt.ifBlank { "Image" },
-            sized.clip(RoundedCornerShape(10.dp)).alpha(fade).combinedClickable(onClick = { onOpen(url, file) }, onLongClick = { onSave(file, rawBytes, saveName) }),
+            sized.clip(RoundedCornerShape(10.dp)).alpha(fade).combinedClickable(onClick = open, onLongClick = { onSave(file, rawBytes, saveName) }),
             contentScale = ContentScale.Fit,
         )
     } else if (failed) {
         // A picture whose bytes never arrive (purged attachment file, dead example id) shows its
-        // markdown source as plain text instead of a dead "alt (could not be shown)" row.
-        Text(
-            "![${alt}](${url})",
-            color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp),
-        )
+        // markdown source as plain text plus a retry row; tapping tries the fetch again.
+        Column(Modifier.clickable { failed = false; attempt++ }.padding(vertical = 4.dp)) {
+            Text("![${alt}](${url})", color = Gray, fontSize = 13.sp)
+            Text("Could not load image, tap to retry", color = Red, fontSize = 12.sp)
+        }
     } else {
         Box(sized.clip(RoundedCornerShape(10.dp)).background(SurfaceHigh))
     }
@@ -542,7 +607,7 @@ private fun MarkdownImage(alt: String, url: String, client: BridgeClient?, sessi
  *  the app (720 px inline, more in the fullscreen viewer), and every draw is guarded. */
 @Composable
 internal fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifier, maxEdge: Int = 720) {
-    val movie = remember(bytes) { runCatching { android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() }
+    val movie = remember(bytes) { runCatchingCancellable { android.graphics.Movie.decodeByteArray(bytes, 0, bytes.size) }.getOrNull() }
     var frameTime by remember(bytes) { mutableStateOf(0L) }
     LaunchedEffect(movie) {
         val duration = movie?.duration()?.takeIf { it > 0 } ?: return@LaunchedEffect
@@ -558,13 +623,13 @@ internal fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifi
     val scale = minOf(1f, maxEdge.toFloat() / maxOf(movie.width(), movie.height()))
     val fw = (movie.width() * scale).toInt().coerceAtLeast(1)
     val fh = (movie.height() * scale).toInt().coerceAtLeast(1)
-    val frameBitmap = remember(movie, fw, fh) { runCatching { android.graphics.Bitmap.createBitmap(fw, fh, android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
+    val frameBitmap = remember(movie, fw, fh) { runCatchingCancellable { android.graphics.Bitmap.createBitmap(fw, fh, android.graphics.Bitmap.Config.ARGB_8888) }.getOrNull() }
     if (frameBitmap == null) {
         Text((if (alt.isNotBlank()) alt else "GIF") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
         return
     }
     val frame = remember(frameBitmap, frameTime) {
-        runCatching {
+        runCatchingCancellable {
             val c = android.graphics.Canvas(frameBitmap)
             c.drawColor(android.graphics.Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
             c.scale(scale, scale)
@@ -582,7 +647,7 @@ internal fun GifImage(bytes: ByteArray, alt: String, modifier: Modifier = Modifi
 fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
     var bytes by remember(file) { mutableStateOf<ByteArray?>(null) }
     LaunchedEffect(file) {
-        bytes = withContext(Dispatchers.IO) { runCatching { file.readBytes() }.getOrNull() }
+        bytes = withContext(Dispatchers.IO) { runCatchingCancellable { file.readBytes() }.getOrNull() }
     }
     Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
         Box(
@@ -591,6 +656,7 @@ fun GifViewerDialog(file: File, onDismiss: () -> Unit) {
         ) {
             val b = bytes
             if (b != null) GifImage(b, "GIF", Modifier.fillMaxSize(), maxEdge = 1280)
+            else CircularProgressIndicator(color = OffWhite)
             IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)) {
                 Icon(Icons.Filled.Close, "Close", tint = Color.White)
             }
@@ -618,6 +684,7 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
     var file by remember(url) { mutableStateOf(cached) }
     var poster by remember(url, cached) { mutableStateOf(cached?.let { StripCache.poster(it.path) }) }
     var failed by remember(url) { mutableStateOf(false) }
+    var attempt by remember(url) { mutableStateOf(0) } // auto-retry counter for a transient fetch failure
     var aspect by remember(url) { mutableStateOf<Float?>(null) }
     Regex("(?:^|[?&])w=(\\d+)(?:[?&]h=(\\d+))?").find(url)?.let { m ->
         val w = m.groupValues[1].toFloatOrNull(); val h = m.groupValues.getOrNull(2)?.toFloatOrNull()
@@ -630,12 +697,17 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
         if (aspect == null) aspect = videoAspectFile(cached)
         if (file != cached) file = cached
     }
-    LaunchedEffect(url, file) {
+    LaunchedEffect(url, file, attempt) {
         val f = file ?: run {
             if (client == null || cacheDir == null) { failed = true; return@LaunchedEffect }
-            runCatching { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()?.also { file = it }
-                ?: run { failed = true; return@LaunchedEffect }
+            runCatchingCancellable { client.loadImageFile(url, sessionId, cacheDir) }.getOrNull()?.also { file = it }
+                ?: run {
+                    failed = true
+                    if (attempt < 2) { delay(1500L * (attempt + 1)); attempt++ }
+                    return@LaunchedEffect
+                }
         }
+        failed = false
         if (aspect == null) aspect = withContext(Dispatchers.IO) { videoAspectFile(f) }
         if (poster == null) {
             val p = StripCache.poster(f.path) ?: withContext(Dispatchers.IO) { videoPoster(f) }
@@ -651,7 +723,11 @@ private fun MarkdownVideo(alt: String, url: String, client: BridgeClient?, sessi
     if (f != null) {
         VideoPlayer(f, sized, poster = poster, onExpand = { onOpen(url, f) }, onLongPress = { onSave(f, mediaName(url, "mp4")) })
     } else if (failed) {
-        Text((if (alt.isNotBlank()) alt else "Video") + " (could not be shown)", color = Gray, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp))
+        Text(
+            (if (alt.isNotBlank()) alt else "Video") + " (could not be shown) - tap to retry",
+            color = Gray, fontSize = 13.sp,
+            modifier = Modifier.padding(vertical = 4.dp).clickable { failed = false; attempt++ },
+        )
     } else {
         Box(sized.clip(RoundedCornerShape(10.dp)).background(SurfaceHigh))
     }
@@ -723,14 +799,14 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                 r.setDataSource(file.path)
                 // A single bad frame must not end the strip (that was "the preview works for the
                 // first couple of seconds then disappears"): skip it and keep going, and stop at
-                // the end of the file rather than at the frame count. runCatching so nothing else
+                // the end of the file rather than at the frame count. runCatchingCancellable so nothing else
                 // in here can silently kill the warmer either.
-                runCatching {
+                runCatchingCancellable {
                     var t = 0L
                     var made = 0
                     while (t <= dur && made < n) {
                         if (!strip.containsKey(t)) {
-                            val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                            val f = runCatchingCancellable { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
                             if (f != null) {
                                 val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
                                     android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
@@ -745,7 +821,7 @@ fun VideoFullscreenDialog(file: File, onDismiss: () -> Unit) {
                         t += step
                     }
                 }
-            } finally { runCatching { r.release() } }
+            } finally { runCatchingCancellable { r.release() } }
         }
     }
     // The strip frame nearest [posMs], or null when the strip hasn't come close enough to be
@@ -1124,10 +1200,10 @@ private object StripCache {
         warming.add(path)
         stripScope.launch {
             try {
-                val dur = runCatching {
+                val dur = runCatchingCancellable {
                     val r0 = android.media.MediaMetadataRetriever()
                     try { r0.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L }
-                    finally { runCatching { r0.release() } }
+                    finally { runCatchingCancellable { r0.release() } }
                 }.getOrNull() ?: 0L
                 val bound = if (dur > 0L) dur else 12_000L
                 val have = synchronized(this@StripCache) { HashMap(mapFor(path)) }
@@ -1137,7 +1213,7 @@ private object StripCache {
                     var t = 0L
                     while (t <= bound) {
                         if (!have.containsKey(t)) {
-                            val f = runCatching { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                            val f = runCatchingCancellable { r.getFrameAtTime(t * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
                             if (f != null) {
                                 val bmp = filteredDownsample(f.width, f.height, 360) { sample ->
                                     android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
@@ -1147,7 +1223,7 @@ private object StripCache {
                         }
                         t += STRIP_STEP_MS
                     }
-                } finally { runCatching { r.release() } }
+                } finally { runCatchingCancellable { r.release() } }
             } finally { synchronized(this@StripCache) { warming.remove(path) } }
         }
     }
@@ -1157,16 +1233,16 @@ private object StripCache {
  *  OPTION_CLOSEST, not OPTION_CLOSEST_SYNC: the generated clips have a single keyframe at t=0, so
  *  a sync snap returned frame 0 no matter where the finger was (the "bubble only shows one image"
  *  bug); CLOSEST decodes forward to the exact frame. */
-private fun videoFrameAt(file: File, timeMs: Long, maxEdge: Int = 360): ImageBitmap? = runCatching {
+private fun videoFrameAt(file: File, timeMs: Long, maxEdge: Int = 360): ImageBitmap? = runCatchingCancellable {
     val r = android.media.MediaMetadataRetriever()
     try {
         r.setDataSource(file.path)
         val f = r.getFrameAtTime(timeMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
-            ?: return@runCatching null
+            ?: return@runCatchingCancellable null
         filteredDownsample(f.width, f.height, maxEdge) { sample ->
             android.graphics.Bitmap.createScaledBitmap(f, (f.width / sample).coerceAtLeast(1), (f.height / sample).coerceAtLeast(1), true)
         }
-    } finally { runCatching { r.release() } }
+    } finally { runCatchingCancellable { r.release() } }
 }.getOrNull()
 
 @Composable
@@ -1178,7 +1254,7 @@ fun MarkdownText(
     imageClient: BridgeClient? = null,
     imageSessionId: String = "",
     imageCacheDir: File? = null,
-    onOpenImage: (url: String, file: File?) -> Unit = { _, _ -> },
+    onOpenImage: suspend (url: String, file: File?) -> Boolean = { _, _ -> false },
     onOpenVideo: (url: String, file: File) -> Unit = { _, _ -> },
     onSaveMedia: (file: File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> },
     live: Boolean = false,

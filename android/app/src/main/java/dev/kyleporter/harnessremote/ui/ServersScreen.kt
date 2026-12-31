@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.sp
 import dev.kyleporter.harnessremote.Hub
 import dev.kyleporter.harnessremote.net.BridgeClient
 import dev.kyleporter.harnessremote.net.Server
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -87,7 +88,7 @@ fun ServersScreen(hub: Hub) {
         scope.launch {
             list.forEach { s ->
                 launch {
-                    val ok = runCatching { BridgeClient.health(probeHttp, s.baseUrl) }.isSuccess
+                    val ok = runCatchingCancellable { BridgeClient.health(probeHttp, s.baseUrl) }.isSuccess
                     status = status + (s.id to (if (ok) PcStatus.Online else PcStatus.Offline))
                 }
             }
@@ -223,6 +224,10 @@ fun ServersScreen(hub: Hub) {
 @Composable
 private fun AddServerDialog(hub: Hub, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
+    // Derived clients with a deadline: the shared http has no read timeout (it carries the WebSocket), so a
+    // silent address used to leave the dialog busy forever with Cancel disabled. Health 10 s, pairing 15 s.
+    val healthHttp = remember(hub) { hub.http.newBuilder().callTimeout(10, TimeUnit.SECONDS).build() }
+    val pairHttp = remember(hub) { hub.http.newBuilder().callTimeout(15, TimeUnit.SECONDS).build() }
     var address by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
     var useToken by remember { mutableStateOf(false) }
@@ -283,12 +288,14 @@ private fun AddServerDialog(hub: Hub, onDone: () -> Unit) {
                     scope.launch {
                         try {
                             val base = Server.normalizeAddress(address)
-                            val host = BridgeClient.health(hub.http, base)
-                            val tok = if (useToken) token else BridgeClient.pair(hub.http, base, code, Build.MODEL).first
+                            val host = BridgeClient.health(healthHttp, base)
+                            val tok = if (useToken) token else BridgeClient.pair(pairHttp, base, code, Build.MODEL).first
                             val server = Server(UUID.randomUUID().toString(), name.ifBlank { host.ifBlank { base } }, base, tok)
                             hub.saveServer(server)
                             onDone()
                             hub.connect(server)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             error = e.message ?: "Could not reach the bridge"
                         } finally {

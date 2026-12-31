@@ -97,7 +97,7 @@ suspend fun readLocalText(context: Context, uri: Uri, maxBytes: Int = 2_000_000)
 }
 
 /** Hands a saved file to another app (share sheet); false when nothing could take it. */
-fun shareSavedFile(context: Context, file: LocalFile): Boolean = runCatching {
+fun shareSavedFile(context: Context, file: LocalFile): Boolean = runCatchingCancellable {
     val send = Intent(Intent.ACTION_SEND)
         .setType(mimeForName(file.name))
         .putExtra(Intent.EXTRA_STREAM, file.uri)

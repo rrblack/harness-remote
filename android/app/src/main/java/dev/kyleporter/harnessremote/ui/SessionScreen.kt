@@ -185,6 +185,9 @@ import dev.kyleporter.harnessremote.net.EditedLine
 import dev.kyleporter.harnessremote.net.SkillInfo
 import dev.kyleporter.harnessremote.net.Outgoing
 import dev.kyleporter.harnessremote.net.baseName
+import dev.kyleporter.harnessremote.net.contextUsageShort
+import dev.kyleporter.harnessremote.net.isForkableReply
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -641,7 +644,7 @@ internal fun mergeEditedFiles(base: List<EditedFile>, more: List<EditedFile>): L
 // on the other until (and unless) a subscribe lands. The new connection replays full history
 // on subscribe, so dropping the seeds is free and guarantees the chat paints from the bridge.
 internal fun clearTranscriptSeeds(context: Context) {
-    runCatching { java.io.File(context.filesDir, "transcripts").listFiles { f -> f.name.endsWith(".json") }?.forEach { it.delete() } }
+    runCatchingCancellable { java.io.File(context.filesDir, "transcripts").listFiles { f -> f.name.endsWith(".json") }?.forEach { it.delete() } }
 }
 
 // Cold-open disk seed (1.6.64): the first chat Kyle opens after a process restart has no events
@@ -676,7 +679,7 @@ private fun ChatLoadingOverlay(visible: Boolean, modifier: Modifier = Modifier) 
     }
 }
 
-private fun loadTranscriptSync(file: java.io.File): List<Item>? = runCatching {
+private fun loadTranscriptSync(file: java.io.File): List<Item>? = runCatchingCancellable {
     if (!file.exists()) return null
     val raw = file.readText()
     if (raw.isEmpty()) return null
@@ -701,7 +704,7 @@ private object TranscriptSaver {
         worker.execute {
             while (true) {
                 val next = pending.remove(key) ?: break
-                runCatching { writeSeed(next.first, next.second) }
+                runCatchingCancellable { writeSeed(next.first, next.second) }
             }
         }
     }
@@ -879,6 +882,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val unsent = outbox.filter { it.sessionId == id }
     val outboxError by client.outboxError.collectAsState()
     val uploadProgress by client.uploadProgress.collectAsState()
+    val bionicCatalog by hub.bionicCatalog.collectAsState()
     val sent = remember { mutableStateMapOf<String, String>() }
     // Messages sent from this phone whose confirmed bubble has not settled yet (cid -> true).
     // The cid is registered BEFORE the send goes out (sendFresh), so the confirmed bubble's very
@@ -1051,7 +1055,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     val backAgain = r2 is Route.Session && r2.id == id
                     val userNow = events.any { it.kind == "user" }
                     if (!backAgain && !userNow) {
-                        runCatching {
+                        runCatchingCancellable {
                             // dropBionic lets the bridge resolve the chat id from its own record: a create-in
                             // session learns its id from the driver's mapping file, so this snapshot can be a
                             // second stale at dispose time and the Bionic chat would otherwise be orphaned.
@@ -1083,23 +1087,51 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // the pre-warm below usually has the probe done before Kyle ever taps the settings row.
     var bionicApprovalNow by remember(id) { mutableStateOf(client.cachedChatStatus(id)?.optString("shellMode").orEmpty()) }
     var bionicEffortNow by remember(id) { mutableStateOf(client.cachedChatStatus(id)?.optString("effort").orEmpty()) }
+    var bionicModelNow by remember(id) { mutableStateOf(client.cachedChatStatus(id)?.optString("model").orEmpty()) }
+    fun applyChatStatus(o: org.json.JSONObject) {
+        bionicApprovalNow = o.optString("shellMode")
+        bionicEffortNow = o.optString("effort")
+        bionicModelNow = o.optString("model")
+    }
     LaunchedEffect(showSettings, id) {
         if (showSettings && harness?.id == "bionic") {
-            client.cachedChatStatus(id)?.let { o ->
-                bionicApprovalNow = o.optString("shellMode")
-                bionicEffortNow = o.optString("effort")
-            }
-            runCatching { client.bionicChatStatus(id) }.onSuccess { o ->
-                bionicApprovalNow = o.optString("shellMode")
-                bionicEffortNow = o.optString("effort")
-            }
+            client.cachedChatStatus(id)?.let { applyChatStatus(it) }
+            runCatchingCancellable { client.bionicChatStatus(id) }.onSuccess { applyChatStatus(it) }
         }
     }
-    // Pre-warm: opening a Bionic chat fires the status probe right away, so the first settings tap
-    // finds the cache filled instead of waiting on the one-shot.
+    // Pre-warm: opening a Bionic chat fires the status probe right away, so the header fills in the
+    // real model/effort on a cold open (a restored session may carry neither) and the first settings
+    // tap finds the cache filled instead of waiting on the one-shot.
     LaunchedEffect(id, harness?.id) {
-        if (harness?.id == "bionic") runCatching { client.bionicChatStatus(id) }
+        if (harness?.id == "bionic") runCatchingCancellable { client.bionicChatStatus(id) }.onSuccess { applyChatStatus(it) }
     }
+    // A cold open of an existing chat: its bridge session can come back without model/effort (older
+    // saved session), so the catalog row for this Bionic chat is the last fallback after the summary
+    // and the probe. Keeps the header from ever sitting on just "Bionic" with no effort.
+    val catalogChat = remember(bionicCatalog, session?.bionicProject, session?.bionicSession) {
+        val p = session?.bionicProject.orEmpty()
+        val chatId = session?.bionicSession.orEmpty()
+        if (p.isBlank() || chatId.isBlank()) null else bionicCatalog?.sessionsByProject?.get(p)?.firstOrNull { it.id == chatId }
+    }
+    val shownModel = session?.model?.ifBlank { null } ?: bionicModelNow.ifBlank { null } ?: catalogChat?.model?.ifBlank { null }
+    val shownEffort = session?.thinking?.ifBlank { null } ?: bionicEffortNow.ifBlank { null } ?: catalogChat?.effort?.ifBlank { null }
+    // Live token usage: Bionic's own context estimate for this chat plus the model's context window.
+    // Seeded from the last read so a reopen paints the numbers at once; refreshed on open and whenever
+    // a turn starts or ends (state/turns change).
+    var contextUsage by remember(id) { mutableStateOf(client.cachedContextUsage(id)) }
+    LaunchedEffect(id, harness?.id, session?.state, session?.turns) {
+        if (harness?.id != "bionic") return@LaunchedEffect
+        runCatchingCancellable { client.bionicContextUsage(id) }.onSuccess { contextUsage = it }
+    }
+    // Replies that have a fork point in Bionic. The fork icon shows only on these, so an interrupted or
+    // still-running reply never offers a fork that cannot work. Refreshed with the usage probe (open +
+    // each turn start/end); seeded from the last read so a reopen paints the icons at once.
+    var forkablePrefixes by remember(id) { mutableStateOf(client.cachedForkable(id)) }
+    LaunchedEffect(id, harness?.id, session?.state, session?.turns) {
+        if (harness?.id != "bionic") return@LaunchedEffect
+        runCatchingCancellable { client.bionicForkable(id) }.onSuccess { forkablePrefixes = it }
+    }
+    val forkableSet = remember(forkablePrefixes) { forkablePrefixes?.toSet().orEmpty() }
     // Bionic skills on the computer, for the composer's / autocomplete and red highlight. Skills
     // change only when files change, so one fetch per chat open is enough.
     var skills by remember(id) { mutableStateOf<List<SkillInfo>>(emptyList()) }
@@ -1111,8 +1143,8 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             val s = sessions.find { it.id == id } ?: sessions.find { id in it.aliases } ?: session
             val project = s?.bionicProject.orEmpty()
             val chat = s?.bionicSession.orEmpty()
-            runCatching { skills = client.skills(project, chat) }
-            runCatching { builtins = client.bionicBuiltins(project, chat) }
+            runCatchingCancellable { skills = client.skills(project, chat) }
+            runCatchingCancellable { builtins = client.bionicBuiltins(project, chat) }
         }
     }
     // An error shows as a snackbar until dismissed or replaced; the next action clears it (act sets error = null).
@@ -1130,7 +1162,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             val room = (MAX_PHOTOS - photos.size).coerceAtLeast(0)
             if (uris.size > room) error = "Up to $MAX_PHOTOS photos per message: added the first $room"
             for (uri in uris.take(room)) {
-                runCatching { loadPhoto(context, uri) }.onSuccess { photos += it }.onFailure { error = "Could not read a photo: ${it.message}" }
+                runCatchingCancellable { loadPhoto(context, uri) }.onSuccess { photos += it }.onFailure { error = "Could not read a photo: ${it.message}" }
             }
         }
     }
@@ -1140,7 +1172,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val fileLimit = hello?.fileMaxBytes?.takeIf { it > 0 }?.let { minOf(it, PHONE_MAX_FILE_BYTES) } ?: PHONE_MAX_FILE_BYTES
     val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) lifeScope.launch {
-            runCatching { loadFile(context, uri, fileLimit) }
+            runCatchingCancellable { loadFile(context, uri, fileLimit) }
                 .onSuccess { files += it }
                 .onFailure {
                     error = when {
@@ -1157,15 +1189,22 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     // or a busy bridge, which read exactly like the other computer's chats not syncing.
     LaunchedEffect(id, conn) {
         if (conn != ConnState.Connected) return@LaunchedEffect
+        var waitMs = 1000L
+        var reported = false
         while (true) {
             try {
                 client.subscribe(id)
                 if (client.events(id).value.isEmpty()) historySettled = true
                 break
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (e.message == "No such session") { hub.route.value = Route.Sessions; break }
-                error = e.message
-                delay(1000)
+                // Show the failure once and back off (1 s, 2 s, 4 s ... 15 s) instead of hammering the
+                // bridge every second and re-raising the same snackbar ten times in a row.
+                if (!reported) { error = e.message ?: "Could not open the chat"; reported = true }
+                delay(waitMs)
+                waitMs = (waitMs * 2).coerceAtMost(15_000)
                 if (conn != ConnState.Connected) break
             }
         }
@@ -1256,7 +1295,15 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     fun act(block: suspend () -> Unit) {
         scope.launch {
             error = null
-            try { block() } catch (e: Exception) { error = e.message }
+            try {
+                block()
+            } catch (e: CancellationException) {
+                // The composable left composition (or the screen recomposed away): cancellation is not an
+                // error. Catching it here turned "the coroutine scope left the composition" into a snackbar.
+                throw e
+            } catch (e: Exception) {
+                error = e.message
+            }
         }
     }
 
@@ -1278,6 +1325,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         act {
             try {
                 client.send(id, text, sending, interrupt = interrupt, files = sendingFiles, skills = paths, cid = cid)
+            } catch (e: CancellationException) {
+                freshSends.remove(cid)
+                throw e
             } catch (e: Exception) {
                 freshSends.remove(cid)
                 onFail()
@@ -1360,7 +1410,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // Stay where the user was; if they were already following, the batch pin tracks.
         scope.launch {
             delay(60)
-            runCatching { composerFocus.requestFocus() }
+            runCatchingCancellable { composerFocus.requestFocus() }
             // Re-focus can reset the selection to the start; put the cursor back at the end.
             if (input == user.text) composerSel = TextFieldValue(user.text, selection = TextRange(user.text.length))
         }
@@ -1398,7 +1448,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             scope.launch {
                 val name = baseName(path)
                 val dest = java.io.File(context.cacheDir, "links/${name.hashCode()}-$name")
-                runCatching { client.downloadFile(path, dest) }.onSuccess { zoomVideo = it }.onFailure { error = it.message }
+                runCatchingCancellable { client.downloadFile(path, dest) }.onSuccess { zoomVideo = it }.onFailure { error = it.message }
             }
             return
         }
@@ -1407,7 +1457,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         scope.launch {
             val name = baseName(path)
             val dest = java.io.File(context.cacheDir, "links/${name.hashCode()}-$name")
-            runCatching { client.downloadFile(path, dest) }.onSuccess { f ->
+            runCatchingCancellable { client.downloadFile(path, dest) }.onSuccess { f ->
                 try {
                     val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.files", f)
                     context.startActivity(
@@ -1470,12 +1520,21 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                             else {
                                 StateChip(session?.state ?: "idle")
                                 Spacer(Modifier.width(8.dp))
+                                val info = listOfNotNull(
+                                    shownModel ?: harness?.name,
+                                    shownEffort?.let { "effort $it" },
+                                    if (session?.review == true) "reviewer" else null,
+                                ).joinToString(" · ") + if (harness?.models != null || harness?.id == "bionic") "  ▾" else ""
+                                val usage = contextUsage
                                 Text(
-                                    listOfNotNull(
-                                        session?.model?.ifBlank { null } ?: harness?.name,
-                                        session?.thinking?.ifBlank { null }?.let { "effort $it" },
-                                        if (session?.review == true) "reviewer" else null,
-                                    ).joinToString(" · ") + if (harness?.models != null || harness?.id == "bionic") "  ▾" else "",
+                                    // Token usage first so it is never the part that gets ellipsized; amber
+                                    // from 75% of the window and red from 90%, full breakdown in the settings dialog.
+                                    if (usage != null && usage.used > 0) buildAnnotatedString {
+                                        val frac = usage.fraction
+                                        val uColor = when { frac >= 0.9f -> Red; frac >= 0.75f -> Amber; else -> Gray }
+                                        withStyle(SpanStyle(color = uColor)) { append(contextUsageShort(usage)) }
+                                        append(" · $info")
+                                    } else AnnotatedString(info),
                                     color = Gray, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.clickable(enabled = harness?.models != null || harness?.effort == true || harness?.id == "bionic") { showSettings = true },
                                 )
@@ -1587,6 +1646,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         onSaveMedia = { f, b, n -> mediaSave = MediaSave(f, b, n) },
                         onRevert = { user -> revertTarget = user },
                         onCopyMessage = { t -> clipboard.setText(AnnotatedString(t)) },
+                        forkable = if (item is Item.Assistant) remember(item.text, forkableSet) { isForkableReply(item.text, forkableSet) } else false,
                         onForkReply = { forkTarget = it },
                         onQueueEdit = { u ->
                             setInput(u.text, cursorToEnd = true)
@@ -1594,17 +1654,20 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         },
                         onQueueForce = { u -> act { client.bionicQueueForce(id, u.seq) } },
                         onOpenSideChat = { hub.openChildSession(id, it) },
+                        // Suspend so a Viewed Image chip can keep its spinner up until the viewer
+                        // really opens: false (fetch or decode failed) turns the chip into a retry row.
                         onOpenImage = { url, file ->
                             if (file != null && file.extension.equals("gif", ignoreCase = true)) {
                                 zoomGif = file // the photo viewer would show a frozen first frame; animate it
+                                true
                             } else if (file != null) {
-                                scope.launch {
-                                    val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
-                                    if (thumb != null) zoomImage = ZoomImage(thumb, file)
-                                }
+                                val thumb = withContext(Dispatchers.IO) { thumbBase64Of(file) }
+                                if (thumb != null) zoomImage = ZoomImage(thumb, file)
+                                thumb != null
                             } else if (url.startsWith("data:image/", ignoreCase = true)) {
                                 zoomImage = ZoomImage(url.substringAfter(',', ""), null)
-                            }
+                                true
+                            } else false
                         },
                     )
                 }
@@ -1670,7 +1733,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                     sent[ask.askId] = label
                     follow = true
                     act {
-                        try { client.answer(id, ask.askId, value, confirmed, cancelled, freeForm) } catch (e: Exception) {
+                        try { client.answer(id, ask.askId, value, confirmed, cancelled, freeForm) } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
                             // A dead ask must stay marked as sent, or the panel comes straight back.
                             if (e.message?.contains("no longer waiting") != true) sent.remove(ask.askId)
                             throw e
@@ -1738,7 +1803,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         if (hello?.fileMaxBytes == 0L) {
                             error = "This bridge can't receive files yet. Update harness-bridge.mjs on the computer and restart it."
                         } else {
-                            runCatching { pickFile.launch(arrayOf("*/*")) }.onFailure { error = "No app on this phone can pick files" }
+                            runCatchingCancellable { pickFile.launch(arrayOf("*/*")) }.onFailure { error = "No app on this phone can pick files" }
                         }
                     },
                     enabled = files.size < MAX_ATTACHED_FILES,
@@ -1829,7 +1894,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             client = client,
             harnessModels = harness.models.orEmpty(),
             showEffort = harness.effort && !isBionic,
-            currentModel = session.model,
+            currentModel = if (isBionic) shownModel.orEmpty() else session.model,
             currentProvider = session.provider,
             currentEffort = session.thinking,
             busy = busy,
@@ -1850,10 +1915,19 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                 model, provider -> act { client.setModel(id, model, provider) }
             },
             onEffort = { level -> act { client.setEffort(id, level) } },
-            onApprovalMode = if (isBionic) { mode -> act { client.bionicSetShellMode(id, mode); snackbar.showSnackbar("Approval method updated") } } else null,
-            onBionicEffort = if (isBionic) { level -> act { client.bionicSetEffort(id, level); snackbar.showSnackbar("Effort updated"); hub.rememberEffort(session?.model.orEmpty(), level) } } else null,
+            // Suspending writes: the dialog reverts its highlight and shows the error inside itself on failure.
+            onApprovalMode = if (isBionic) { mode ->
+                client.bionicSetShellMode(id, mode)
+                bionicApprovalNow = mode
+            } else null,
+            onBionicEffort = if (isBionic) { level ->
+                client.bionicSetEffort(id, level)
+                bionicEffortNow = level
+                hub.rememberEffort(shownModel ?: session?.model.orEmpty(), level)
+            } else null,
             bionicApprovalMode = if (isBionic) bionicApprovalNow else "",
-            bionicCurrentEffort = if (isBionic) bionicEffortNow else "",
+            bionicCurrentEffort = if (isBionic) shownEffort.orEmpty() else "",
+            contextUsage = if (isBionic) contextUsage else null,
             showReviewer = harness.mode == "rpc" && !isBionic,
             reviewOn = session.review,
             reviewModel = session.reviewModel,
@@ -1893,7 +1967,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         val uri = result.data?.data
         if (result.resultCode == android.app.Activity.RESULT_OK && save != null && uri != null) {
             lifeScope.launch {
-                val ok = runCatching { writeMediaSave(context, save, uri) }.isSuccess
+                val ok = runCatchingCancellable { writeMediaSave(context, save, uri) }.isSuccess
                 snackbar.showSnackbar(if (ok) "Saved ${save.name}" else "Could not save ${save.name}", withDismissAction = true)
             }
         }
@@ -1905,7 +1979,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         // the composition". lifecycleScope outlives composition.
         lifeScope.launch {
             val f = resolveMediaSaveFile(context, save)
-            val ok = runCatching { saveToDownloads(context, save.name, f, mimeForName(save.name)) }.isSuccess
+            val ok = runCatchingCancellable { saveToDownloads(context, save.name, f, mimeForName(save.name)) }.isSuccess
             snackbar.showSnackbar(if (ok) "Saved ${save.name} to Downloads" else "Could not save ${save.name}", withDismissAction = true)
         }
     }
@@ -2151,7 +2225,7 @@ object ReadAloud {
         if (chosen != null) {
             engine.setVoice(chosen)
         } else {
-            val current = runCatching { engine.voice }.getOrNull()
+            val current = runCatchingCancellable { engine.voice }.getOrNull()
             if (current == null || current.locale.language != "en") {
                 var r = engine.setLanguage(java.util.Locale.US)
                 if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -2162,11 +2236,11 @@ object ReadAloud {
                 }
             }
         }
-        android.util.Log.i("HarnessRemote", "ReadAloud engine=${enginePackage ?: "system default"} voice=${runCatching { engine.voice?.name }.getOrNull()} locale=${runCatching { engine.voice?.locale }.getOrNull()} saved=$saved")
+        android.util.Log.i("HarnessRemote", "ReadAloud engine=${enginePackage ?: "system default"} voice=${runCatchingCancellable { engine.voice?.name }.getOrNull()} locale=${runCatchingCancellable { engine.voice?.locale }.getOrNull()} saved=$saved")
     }
 
     fun englishVoices(): List<Voice> =
-        runCatching { tts?.voices?.filter { it.locale.language == "en" }?.sortedBy { it.name } }.getOrNull().orEmpty()
+        runCatchingCancellable { tts?.voices?.filter { it.locale.language == "en" }?.sortedBy { it.name } }.getOrNull().orEmpty()
 
     /** Pick (or clear, with null) the persisted English voice; applies immediately.
      *  Returns false when the engine refuses the voice (not downloaded / unsupported) so
@@ -2177,7 +2251,7 @@ object ReadAloud {
         if (name == null) {
             val r = engine.setLanguage(java.util.Locale.US) // back to the engine's English default
             val ok = r != TextToSpeech.ERROR && r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED
-            android.util.Log.i("HarnessRemote", "ReadAloud pick default setLanguage=$r voice=${runCatching { engine.voice?.name }.getOrNull()}")
+            android.util.Log.i("HarnessRemote", "ReadAloud pick default setLanguage=$r voice=${runCatchingCancellable { engine.voice?.name }.getOrNull()}")
             if (!ok) return false
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY_VOICE).apply()
             return true
@@ -2187,8 +2261,8 @@ object ReadAloud {
             return false
         }
         val r = engine.setVoice(voice)
-        val now = runCatching { engine.voice?.name }.getOrNull()
-        android.util.Log.i("HarnessRemote", "ReadAloud pick $name setVoice=$r now=$now locale=${runCatching { engine.voice?.locale }.getOrNull()}")
+        val now = runCatchingCancellable { engine.voice?.name }.getOrNull()
+        android.util.Log.i("HarnessRemote", "ReadAloud pick $name setVoice=$r now=$now locale=${runCatchingCancellable { engine.voice?.locale }.getOrNull()}")
         // Some engines report SUCCESS but keep the old voice; only a pick that actually
         // changed the active voice counts (this is what made every pick sound identical).
         if (r != TextToSpeech.SUCCESS || now != name) return false
@@ -2203,11 +2277,11 @@ object ReadAloud {
     private const val KEY_VOICE = "readAloudVoice"
 
     private fun phononEngine(context: Context): String? =
-        runCatching { context.packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0) }
+        runCatchingCancellable { context.packageManager.queryIntentServices(Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE), 0) }
             .getOrDefault(emptyList())
             .firstOrNull { info ->
                 // Per-entry: one bad label lookup must not discard every engine.
-                runCatching {
+                runCatchingCancellable {
                     info.serviceInfo.packageName.contains("phonon", ignoreCase = true) ||
                         info.loadLabel(context.packageManager)?.toString().orEmpty().contains("phonon", ignoreCase = true)
                 }.getOrDefault(false)
@@ -2217,7 +2291,7 @@ object ReadAloud {
     fun audition(context: Context, name: String) {
         val engine = tts ?: run { ensureInit(context); return }
         val voice = engine.voices.firstOrNull { it.name == name } ?: return
-        val previous = runCatching { engine.voice?.name }.getOrNull()
+        val previous = runCatchingCancellable { engine.voice?.name }.getOrNull()
         if (engine.setVoice(voice) != TextToSpeech.SUCCESS) {
             android.util.Log.w("HarnessRemote", "ReadAloud audition $name: setVoice failed")
             return
@@ -2277,7 +2351,7 @@ object ReadAloud {
 }
 
 @Composable
-private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: (url: String, file: java.io.File?) -> Unit = { _, _ -> }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}, freshSend: Boolean = false, onSendSettled: () -> Unit = {}) {
+private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: suspend (url: String, file: java.io.File?) -> Boolean = { _, _ -> false }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, forkable: Boolean = false, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}, freshSend: Boolean = false, onSendSettled: () -> Unit = {}) {
     when (item) {
         is Item.User -> {
             // Pending -> sent (phone sends): the unsent bubble is drawn dim (red fill at 0.08,
@@ -2414,8 +2488,13 @@ private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? 
                         IconButton(onClick = { onCopyMessage(item.text) }, modifier = Modifier.size(30.dp)) {
                             Icon(Icons.Filled.ContentCopy, "Copy message", tint = Gray, modifier = Modifier.size(15.dp))
                         }
-                        IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
-                            Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
+                        // Only replies Bionic actually has a fork point for get the fork icon; an
+                        // interrupted or still-running reply stays clean instead of offering a fork
+                        // that cannot work.
+                        if (forkable) {
+                            IconButton(onClick = { onForkReply(item) }, modifier = Modifier.size(30.dp)) {
+                                Icon(Icons.Filled.CallSplit, "Fork into a new chat", tint = Gray, modifier = Modifier.size(15.dp))
+                            }
                         }
                         // Long-press picks the voice explicitly (setVoice) — the engine's
                         // initial voice and setLanguage() both land on its built-in default,
@@ -2707,7 +2786,11 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
     // Opening a block pauses following (the caller clears follow on expand): while Kyle reads a
     // thinking block the stream must not yank the list to the latest thought under his finger.
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    // No animateContentSize: its size animation held the old (expanded) height after a collapse, so the
+    // list kept the big blank gap under the collapsed block until the next scroll re-measured the row.
+    // The block now reports its new height in the same frame and BlockAnchor scrolls by that delta, so the
+    // heading stays under the finger and everything below closes up at once.
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
@@ -2870,7 +2953,7 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     }
 }
 
-private fun prettyJson(raw: String): String = runCatching { org.json.JSONObject(raw).toString(2) }.getOrDefault(raw)
+private fun prettyJson(raw: String): String = runCatchingCancellable { org.json.JSONObject(raw).toString(2) }.getOrDefault(raw)
 
 internal fun highlightJson(pretty: String): AnnotatedString = buildAnnotatedString {
     val keyRe = Regex("^(\\s*)\"((?:\\\\.|[^\"])*)\"(\\s*:\\s*)(.*)$")

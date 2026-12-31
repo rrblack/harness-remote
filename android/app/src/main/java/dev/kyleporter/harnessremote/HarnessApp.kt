@@ -189,12 +189,22 @@ class Hub(private val app: Application) {
 
     /** The effort level Kyle last picked for a model (New Session chips or a chat's settings), so a
      *  new chat preselects his usual effort instead of Bionic's default. Keyed by model: the effort
-     *  levels differ per model. */
+     *  levels differ per model. A blank effort clears the memory (he tapped the chip off). */
     fun rememberEffort(model: String, effort: String) {
-        if (model.isBlank() || effort.isBlank()) return
-        prefs.edit().putString("lastEffort:$model", effort).apply()
+        if (model.isBlank()) return
+        val key = "lastEffort:$model"
+        prefs.edit().apply { if (effort.isBlank()) remove(key) else putString(key, effort) }.apply()
     }
     fun lastEffortFor(model: String): String = if (model.isBlank()) "" else prefs.getString("lastEffort:$model", "").orEmpty()
+
+    /** The model last picked on the New session screen, or null when none was picked yet. The next
+     *  New session screen preselects it (with its remembered effort) instead of the built-in default. */
+    fun savedNewChatModel(): String? =
+        if (prefs.contains("lastNewChatModel")) prefs.getString("lastNewChatModel", "").orEmpty().ifBlank { null } else null
+    fun rememberNewChatModel(model: String) {
+        val m = model.trim()
+        if (m.isNotEmpty()) prefs.edit().putString("lastNewChatModel", m).apply()
+    }
 
     @Volatile var foreground = false
 

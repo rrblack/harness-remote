@@ -83,7 +83,7 @@ suspend fun loadFile(context: Context, uri: Uri, maxBytes: Long): FileAttachment
     }
     // Big (or of unknown size and more than the inline limit): count it without keeping the bytes. Keep read access
     // past this screen, so a message queued while offline can still upload it (given back after the send).
-    runCatching { resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+    runCatchingCancellable { resolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     val total = if (size > INLINE_FILE_BYTES) size else {
         val stream = resolver.openInputStream(uri) ?: error("Could not open $name")
         stream.use { countCapped(it, maxBytes) } ?: throw FileTooBig(name, -1, maxBytes)

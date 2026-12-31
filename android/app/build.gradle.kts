@@ -23,8 +23,8 @@ android {
         applicationId = "dev.kyleporter.harnessremote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 267
-        versionName = "1.6.212"
+        versionCode = 271
+        versionName = "1.6.216"
     }
 
     signingConfigs {

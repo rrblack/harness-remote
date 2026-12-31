@@ -95,7 +95,7 @@ suspend fun saveToDownloads(context: Context, name: String, sourceFile: File, mi
             out.use { o -> sourceFile.inputStream().use { it.copyTo(o, 256 * 1024) } }
             resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
         } catch (e: Exception) {
-            runCatching { resolver.delete(uri, null, null) }
+            runCatchingCancellable { resolver.delete(uri, null, null) }
             throw e
         }
         uri
@@ -114,7 +114,7 @@ private fun deleteExistingDownloads(resolver: android.content.ContentResolver, n
     )?.use { c ->
         val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
         while (c.moveToNext()) {
-            runCatching { resolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(idCol)), null, null) }
+            runCatchingCancellable { resolver.delete(android.content.ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, c.getLong(idCol)), null, null) }
         }
     }
 }

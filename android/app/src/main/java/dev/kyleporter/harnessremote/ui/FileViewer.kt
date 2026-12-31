@@ -65,7 +65,7 @@ private val extRe = Regex("\\.[A-Za-z0-9]{1,10}$")
 
 /** Opens an http(s) link in the phone's browser; false when no app can. */
 fun openInBrowser(context: android.content.Context, url: String): Boolean =
-    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+    runCatchingCancellable { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
 
 /**
  * The computer path a chat link points at, or null when it is not a local file link. Takes absolute Windows or

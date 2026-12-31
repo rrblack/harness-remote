@@ -28,14 +28,14 @@ import java.io.ByteArrayOutputStream
 //    picture get smaller.
 // Only the 200 px thumb (preview strip and chat bubble) is made small on purpose.
 
-/** Photos per message. */
-const val MAX_PHOTOS = 4
+/** Photos per message (raised from 4 to 10 at Kyle's request; keep in step with MAX_IMAGES in harness-bridge.mjs). */
+const val MAX_PHOTOS = 10
 
 /**
- * Per-photo cap in raw bytes (2.625 MiB). A full message of [MAX_PHOTOS] photos must fit in one WebSocket send:
- * BridgeClient.MAX_SEND_BYTES (15 MiB, under OkHttp's 16 MiB send-queue limit; the bridge itself takes up to
- * 24 MiB per message and has no per-photo cap), leaving 1 MiB for thumbs, text and JSON. Base64 grows data by a
- * third, hence * 3 / 4. It also keeps every photo under the vision APIs' 5 MB per-image limit.
+ * Per-photo cap in raw bytes (about 1.1 MiB with 10 photos). A full message of [MAX_PHOTOS] photos must fit in one
+ * WebSocket send: BridgeClient.MAX_SEND_BYTES (15 MiB, under OkHttp's 16 MiB send-queue limit; the bridge itself
+ * takes up to 24 MiB per message and has no per-photo cap), leaving 1 MiB for thumbs, text and JSON. Base64 grows
+ * data by a third, hence * 3 / 4. It also keeps every photo under the vision APIs' 5 MB per-image limit.
  */
 val PHOTO_MAX_BYTES: Int = ((BridgeClient.MAX_SEND_BYTES - 1024 * 1024) / MAX_PHOTOS * 3 / 4).toInt()
 
@@ -98,7 +98,7 @@ private fun withinPixelLimits(bytes: ByteArray): Boolean {
 }
 
 /** True when a JPEG's EXIF asks viewers to rotate or flip it. */
-private fun isRotated(jpeg: ByteArray): Boolean = runCatching {
+private fun isRotated(jpeg: ByteArray): Boolean = runCatchingCancellable {
     val o = ExifInterface(ByteArrayInputStream(jpeg)).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
     o != ExifInterface.ORIENTATION_NORMAL && o != ExifInterface.ORIENTATION_UNDEFINED
 }.getOrDefault(false)
@@ -181,10 +181,10 @@ private fun base64(bytes: ByteArray): String = Base64.encodeToString(bytes, Base
  * [MAX_EDGE_PX] (which the app never sends) is subsampled, so the bitmap stays under Android's drawing limit.
  * Null when the file is not a readable image. Call off the main thread.
  */
-fun decodePhotoFile(file: java.io.File): ImageBitmap? = runCatching {
+fun decodePhotoFile(file: java.io.File): ImageBitmap? = runCatchingCancellable {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatchingCancellable null
     var sample = 1
     while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > MAX_DECODE_PIXELS ||
         maxOf(bounds.outWidth, bounds.outHeight) / sample > MAX_EDGE_PX) sample *= 2
@@ -192,29 +192,29 @@ fun decodePhotoFile(file: java.io.File): ImageBitmap? = runCatching {
 }.getOrNull()
 
 /** First frame of [file] as a downsampled poster for the inline video player. Call off the main thread. */
-fun videoPoster(file: java.io.File, maxEdge: Int = 1200): ImageBitmap? = runCatching {
+fun videoPoster(file: java.io.File, maxEdge: Int = 1200): ImageBitmap? = runCatchingCancellable {
     val retriever = android.media.MediaMetadataRetriever()
     try {
         retriever.setDataSource(file.path)
-        val frame = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return@runCatching null
+        val frame = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return@runCatchingCancellable null
         val scale = maxEdge.toFloat() / maxOf(frame.width, frame.height)
         if (scale >= 1f) frame.asImageBitmap()
         else Bitmap.createScaledBitmap(frame, (frame.width * scale).toInt().coerceAtLeast(1), (frame.height * scale).toInt().coerceAtLeast(1), true).asImageBitmap()
-    } finally { runCatching { retriever.release() } }
+    } finally { runCatchingCancellable { retriever.release() } }
 }.getOrNull()
 
 /** Width/height of a video file from its metadata only. Null when unreadable. */
-fun videoAspectFile(file: java.io.File): Float? = runCatching {
+fun videoAspectFile(file: java.io.File): Float? = runCatchingCancellable {
     val retriever = android.media.MediaMetadataRetriever()
     try {
         retriever.setDataSource(file.path)
         val w = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toFloatOrNull()
         val h = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toFloatOrNull()
         if (w != null && h != null && h > 0f) w / h else null
-    } finally { runCatching { retriever.release() } }
+    } finally { runCatchingCancellable { retriever.release() } }
 }.getOrNull()
 
-fun decodeThumb(base64: String): ImageBitmap? = runCatching {
+fun decodeThumb(base64: String): ImageBitmap? = runCatchingCancellable {
     val bytes = Base64.decode(base64, Base64.DEFAULT)
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }.getOrNull()
@@ -230,13 +230,13 @@ object ImageBitmapCache {
 }
 
 /** Width/height of an image from its header only (no pixel decode), so a placeholder can reserve the right space while it loads. Null when not a readable image. */
-fun imageAspect(bytes: ByteArray): Float? = runCatching {
+fun imageAspect(bytes: ByteArray): Float? = runCatchingCancellable {
     val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
     if (o.outWidth > 0 && o.outHeight > 0) o.outWidth.toFloat() / o.outHeight else null
 }.getOrNull()
 
-fun imageAspectFile(file: java.io.File): Float? = runCatching {
+fun imageAspectFile(file: java.io.File): Float? = runCatchingCancellable {
     val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, o)
     if (o.outWidth > 0 && o.outHeight > 0) o.outWidth.toFloat() / o.outHeight else null
@@ -257,33 +257,33 @@ internal fun filteredDownsample(w: Int, h: Int, maxEdge: Int, decode: (sample: I
 }
 
 /** Decodes [bytes] downsampled so no side exceeds [maxEdge] (a 4K model image must not decode full-size in a chat row). Null when not a readable image. */
-fun decodeDownsampled(bytes: ByteArray, maxEdge: Int): ImageBitmap? = runCatching {
+fun decodeDownsampled(bytes: ByteArray, maxEdge: Int): ImageBitmap? = runCatchingCancellable {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatchingCancellable null
     filteredDownsample(bounds.outWidth, bounds.outHeight, maxEdge) { s ->
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = s })
     }
 }.getOrNull()
 
 /** Like [decodeDownsampled] but reads from a file (a cached picture fetched from the bridge). */
-fun decodeDownsampledFile(file: java.io.File, maxEdge: Int): ImageBitmap? = runCatching {
+fun decodeDownsampledFile(file: java.io.File, maxEdge: Int): ImageBitmap? = runCatchingCancellable {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatchingCancellable null
     filteredDownsample(bounds.outWidth, bounds.outHeight, maxEdge) { s ->
         BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = s })
     }
 }.getOrNull()
 
 /** A small JPEG preview of [file] as base64, for opening the full-screen viewer on a picture fetched from the bridge. */
-fun thumbBase64Of(file: java.io.File): String? = runCatching {
+fun thumbBase64Of(file: java.io.File): String? = runCatchingCancellable {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, bounds)
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatchingCancellable null
     var sample = 1
     while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 512) sample *= 2
-    val bmp = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@runCatching null
+    val bmp = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@runCatchingCancellable null
     val out = ByteArrayOutputStream()
     opaque(bmp).compress(Bitmap.CompressFormat.JPEG, 70, out)
     base64(out.toByteArray())
