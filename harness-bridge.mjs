@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.80';
+const VERSION = '1.5.81';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2704,6 +2704,31 @@ function reviveBionic(s) {
   try { h = bionicHarness(); } catch { return false; } // not configured or not available: the next message says why
   startProcess(s, h, null);
 }
+
+// Queued messages the phone sent while a chat ran live in the driver (and bionic-pending.json) until the
+// run settles, or until a driver next attaches. A driver killed while the phone is offline (bridge
+// restart, crash) leaves the item waiting for a reconnect: the turn finished in Bionic and nothing sent
+// it (Kyle, 2026-12-31: queued a message, disconnected, it sat 20 min until the phone came back). Sweep
+// the pending file and revive the session's driver so it delivers on its own, phone or no phone.
+function pendingSessionIds() {
+  let m;
+  try { m = JSON.parse(fs.readFileSync(path.join(path.dirname(configPath), 'bionic-pending.json'), 'utf8')); } catch { return []; }
+  const ids = [];
+  for (const [key, v] of Object.entries(m || {})) {
+    const match = /^control-(.+)\.json$/.exec(key);
+    if (match && v && Array.isArray(v.items) && v.items.length) ids.push(match[1]);
+  }
+  return ids;
+}
+function drainPendingSessions(why) {
+  for (const id of pendingSessionIds()) {
+    const s = sessions.get(id);
+    if (!s || s.harness !== 'bionic' || procs.get(id)) continue; // a live driver drains its own queue at settle
+    try { if (reviveBionic(s)) console.log(`pending queue ${id} (${why}): revived its driver to deliver it`); } catch (e) { console.error(`pending queue ${id}: ${e.message}`); }
+  }
+}
+setInterval(() => drainPendingSessions('periodic'), 20000).unref();
+setTimeout(() => drainPendingSessions('startup'), 1500).unref();
 // ---------------------------------------------------------------- bionic run-state watcher
 
 // A Bionic chat is only live on the phone while its driver runs, and drivers die with the bridge
