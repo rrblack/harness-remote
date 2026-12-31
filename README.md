@@ -326,3 +326,4 @@ Event kinds: `user`, `out`, `err`, `status`, `exit`, and for RPC harnesses (plus
 | "Pairing code expired" | Restart the bridge for a new code. |
 | LM Studio / Ollama lists empty | Start the server, or fix `lmstudio`/`ollama` in the config. |
 | Bionic session says start it with the debug port | Quit Bionic fully, relaunch with `--remote-debugging-port=9223` (or the port in `bionic.port` in the config). |
+| A chat block opens above where you tapped, or the chat jumps when a thought or shell row closes | Update the app. Since 1.6.223 a tapped block anchors on the row above it, so it opens and closes under your finger. |
