@@ -36,7 +36,6 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -2723,7 +2722,10 @@ private class BlockAnchor {
 
     fun arm() {
         pending = 0f
-        baseTop = top
+        // A rapid second tap (toggle on-off-on) arrives while the previous correction is still in
+        // flight: keep the ORIGINAL baseline then, or the new baseline is a half-corrected position
+        // and the correction chases it (the row above the block flashed below it for a frame or two).
+        if (!armed || baseTop.isNaN()) baseTop = top
         armed = true
         armTick++
     }
@@ -2936,7 +2938,12 @@ private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> 
     val isTabTool = item.argsJson.isNotBlank()
     var shellTab by rememberSaveable(item.key) { mutableStateOf(0) } // 0 = Request, 1 = Response
     val turn by animateFloatAsState(if (level == 0) 0f else 90f, label = "chevron")
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).animateContentSize().padding(start = if (item.nested) 18.dp else 0.dp)) {
+    // No animateContentSize (1.6.222): with the position-based BlockAnchor the toolrow's growth is
+    // compensated frame by frame only while the height is actually animating; the animated first frames
+    // carry no usable delta yet, and the settle check disarmed before the growth ran - the tapped row
+    // then drifted up above the finger as the block expanded. Like ThinkingBlock since 1.6.214 the row
+    // now opens/closes in one frame and the anchor keeps its heading under the tap.
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).padding(start = if (item.nested) 18.dp else 0.dp)) {
         // Header tap toggles the row open (level 1) / closed (level 0). The chevron shows
         // it can expand; it rotates down once open.
         Row(
@@ -3341,7 +3348,7 @@ private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.com
             scope.launch { ls.dispatchRawDelta(colHeight.toFloat()); expanded = false }
         } else expanded = !expanded
     }
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).onGloballyPositioned { colHeight = it.size.height }.animateContentSize()) {
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).onGloballyPositioned { colHeight = it.size.height }) {
         Row(
             Modifier.fillMaxWidth().clickable { collapseDiff() }.padding(vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
