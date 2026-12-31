@@ -1636,12 +1636,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         // (1.6.137). dispatchRawDelta bypasses nested scroll, so `follow` is cleared
                         // here; reaching the bottom again re-arms it through canScrollBackward.
                         onBlockShift = { delta ->
-                            // BlockAnchor dispatches the height growth itself (positive =
+                            // BlockAnchor dispatches the correction itself (positive =
                             // content down), drained in the pre-draw listener and flushed
                             // with sendApplyNotifications so the re-placement lands before
                             // this frame is drawn (1.6.159).
                             val consumed = listState.dispatchRawDelta(delta)
                             if (consumed != 0f) follow = false
+                            consumed
                         },
                         sentAnswer = (item as? Item.Ask)?.let { sent[it.askId] },
                         // A fresh phone send starts its bubble at the pending look and settles
@@ -2377,7 +2378,7 @@ object ReadAloud {
 }
 
 @Composable
-private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: suspend (url: String, file: java.io.File?) -> Boolean = { _, _ -> false }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, forkable: Boolean = false, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}, freshSend: Boolean = false, onSendSettled: () -> Unit = {}) {
+private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? = null, item: Item, answerable: Boolean, progress: String?, thinkingLive: Boolean, assistantLive: Boolean = false, sentAnswer: String?, onPhoto: (items: List<ZoomItem>, start: Int) -> Unit = { _, _ -> }, onLink: ((String) -> Unit)? = null, onHeightChange: () -> Unit = {}, imageClient: BridgeClient? = null, imageSessionId: String = "", imageCacheDir: java.io.File? = null, onOpenImage: suspend (url: String, file: java.io.File?) -> Boolean = { _, _ -> false }, onOpenVideo: (url: String, file: java.io.File) -> Unit = { _, _ -> }, onSaveMedia: (file: java.io.File?, bytes: ByteArray?, name: String) -> Unit = { _, _, _ -> }, onRevert: (Item.User) -> Unit = {}, onCopyMessage: (String) -> Unit = {}, forkable: Boolean = false, onForkReply: (Item.Assistant) -> Unit = {}, onThinkingExpand: (Boolean) -> Unit = {}, onQueueEdit: (Item.User) -> Unit = {}, onQueueForce: (Item.User) -> Unit = {}, onOpenSideChat: (String) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Float = { 0f }, freshSend: Boolean = false, onSendSettled: () -> Unit = {}) {
     when (item) {
         is Item.User -> {
             // Pending -> sent (phone sends): the unsent bubble is drawn dim (red fill at 0.08,
@@ -2604,7 +2605,7 @@ private fun ItemView(listState: androidx.compose.foundation.lazy.LazyListState? 
             }
         }
         is Item.EditedFiles -> EditedFilesBlock(item, listState = listState, onHeightChange = onHeightChange, onBlockShift = onBlockShift)
-        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift)
+        is Item.Thinking -> ThinkingBlock(item, live = !item.done && thinkingLive, onHeightChange = onHeightChange, onExpandedChange = onThinkingExpand, following = following, onBlockShift = onBlockShift, listState = listState)
         is Item.Tool -> if (!isHiddenViewImages(item) && !item.suppressed) ToolBlock(item, progress, onHeightChange = onHeightChange, following = following, onBlockShift = onBlockShift)
         is Item.Ask -> AskSummary(item, answerable, sentAnswer, onBlockShift = onBlockShift)
         // Compact single-line chip: the old two-line card took ~48dp per side chat and three of
@@ -2703,25 +2704,42 @@ private fun <T> holdWhileReading(key: Any?, following: Boolean, live: T): T {
  *  frame. rememberBlockAnchor keeps a real View layout pass per frame while armed so the new
  *  height is laid out (and placed() sees it) BEFORE pre-draw, not inside dispatchDraw after it.
  *  The 800 ms window (rememberBlockAnchor) covers a toggle that changes nothing, so a later
- *  live growth of the block can never be mistaken for the toggle's own height change. */
+ *  live growth of the block can never be mistaken for the toggle's own height change.
+ *  1.6.220: the correction is the block's own top position against the tap (not a height delta):
+ *  collapsing a block that was LazyList's own anchor (an expanded thought taller than the screen)
+ *  left LazyList re-anchoring on older rows with a stale offset and the block was never placed again,
+ *  so a height-delta correction could not fire at all and the chat stayed shot up the history. */
 private class BlockAnchor {
-    private var height = 0
-    var onShift: (Float) -> Unit = {}
+    // Top of the block in root coordinates as of its last placement.
+    private var top = Float.NaN
+    // Top the block had when it was armed (the tap): every correction pulls the block back to it.
+    private var baseTop = 0f
+    // Content shift not applied yet (main thread only, not snapshot state): positive moves the content down.
+    private var pending = 0f
+    // Applies a raw scroll delta; returns how many px the list consumed.
+    var onShift: (Float) -> Float = { 0f }
     var armed by mutableStateOf(false)
     var armTick by mutableIntStateOf(0)
-    // Height change not compensated yet (main thread only, not snapshot state).
-    private var pending = 0f
 
     fun arm() {
         pending = 0f
+        baseTop = top
         armed = true
         armTick++
     }
 
-    fun placed(h: Int) {
-        val dh = h - height
-        height = h
-        if (armed && dh != 0) pending += dh.toFloat()
+    // Position, not height delta (1.6.220): when the tapped block is itself the list's anchor item (an
+    // expanded thought taller than the screen, its bottom edge below the viewport) collapsing it leaves
+    // LazyList holding a stale scroll offset bigger than the collapsed height; it re-anchors onto older
+    // rows and the block is not even composed any more, so a height-change callback never fired and the
+    // chat stayed teleported up the history. Comparing the block's own top with where the finger tapped
+    // it corrects whatever the layout did, in one shot, and settles (disarms) as soon as it is back.
+    fun placed(y: Float) {
+        top = y
+        if (!armed || baseTop.isNaN()) return
+        val dy = y - baseTop
+        if (dy > -0.5f && dy < 0.5f) { pending = 0f; armed = false; return } // back under the finger
+        pending = -dy
     }
 
     /** Applies (and clears) the accumulated height change. Called from the pre-draw listener,
@@ -2731,7 +2749,8 @@ private class BlockAnchor {
         val d = pending
         if (d != 0f) {
             pending = 0f
-            onShift(d)
+            val consumed = onShift(d)
+            if (consumed == 0f) { armed = false; return } // the list cannot move that way: stop trying
             // The LazyList scroll fast path only invalidates its placement-scope snapshot
             // state; the relayout that re-places the items is requested by a snapshot
             // apply observer, which normally runs on the NEXT frame (global snapshot
@@ -2745,7 +2764,7 @@ private class BlockAnchor {
 }
 
 @Composable
-private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
+private fun rememberBlockAnchor(onShift: (Float) -> Float): BlockAnchor {
     val latest = rememberUpdatedState(onShift)
     val anchor = remember { BlockAnchor() }
     SideEffect { anchor.onShift = { delta -> latest.value(delta) } }
@@ -2781,10 +2800,10 @@ private fun rememberBlockAnchor(onShift: (Float) -> Unit): BlockAnchor {
 }
 
 private fun Modifier.blockAnchor(anchor: BlockAnchor): Modifier =
-    onGloballyPositioned { anchor.placed(it.size.height) }
+    onGloballyPositioned { anchor.placed(it.positionInRoot().y) }
 
 @Composable
-private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
+private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: () -> Unit = {}, onExpandedChange: (Boolean) -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Float = { 0f }, listState: LazyListState? = null) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val anchor = rememberBlockAnchor(onBlockShift)
     // The two-line preview stays after the thought finishes (Kyle, 1.6.118: same disappearance
@@ -2814,9 +2833,23 @@ private fun ThinkingBlock(item: Item.Thinking, live: Boolean, onHeightChange: ()
     // thinking block the stream must not yank the list to the latest thought under his finger.
     // No animateContentSize: its size animation held the old (expanded) height after a collapse, so the
     // list kept the big blank gap under the collapsed block until the next scroll re-measured the row.
-    // The block now reports its new height in the same frame and BlockAnchor scrolls by that delta, so the
-    // heading stays under the finger and everything below closes up at once.
-    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable { anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded) }.padding(vertical = 2.dp)) {
+    // BlockAnchor now corrects by position: the block's top is pulled back to where the finger tapped it
+    // (1.6.220), in the same frame, so the heading stays put and everything below closes up at once.
+    Column(Modifier.fillMaxWidth().blockAnchor(anchor).clickable {
+        if (expanded && listState != null) {
+            // Collapsing the block while it IS the list's anchor item (an expanded thought taller than the
+            // screen: its bottom edge below the viewport, so LazyList anchors on it with a scroll offset
+            // bigger than the collapsed height) made LazyList re-anchor onto older rows by that offset in
+            // one frame and dispose this block, so the anchor correction never ran and the chat shot up the
+            // history. Re-anchor on the block's bottom edge first: the collapse then lands it at the
+            // viewport bottom and BlockAnchor scrolls it back under the finger in the same frame.
+            val info = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == item.key }
+            if (info != null && info.index == listState.firstVisibleItemIndex && listState.firstVisibleItemScrollOffset > 0) {
+                listState.requestScrollToItem(info.index, 0)
+            }
+        }
+        anchor.arm(); expanded = !expanded; onHeightChange(); onExpandedChange(expanded)
+    }.padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.width(18.dp), contentAlignment = Alignment.CenterStart) {
                 if (live) Spinner(Gray, 12.dp) else Text("\u273b", color = Gray, fontSize = 12.sp)
@@ -2870,7 +2903,7 @@ private data class ToolLive(
 )
 
 @Composable
-private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Unit = {}) {
+private fun ToolBlock(item: Item.Tool, progress: String?, onHeightChange: () -> Unit = {}, following: Boolean = true, onBlockShift: (Float) -> Float = { 0f }) {
     // Three states (Kyle): 0 = fancy label only, 1 = the full command/args that ran
     // (the result preview was just "exit 0" — tells nothing), 2 = full args + full
     // output. Tap cycles 0 -> 1 -> 2 -> 0.
@@ -3077,7 +3110,7 @@ internal fun middleTruncate(path: String): String {
 /** "Edited files" card: one row per changed file (+adds / -dels); tapping a row expands the
  *  diff with line numbers and green/red row tinting, like the desktop's edit summary. */
 @Composable
-private fun EditedFilesBlock(item: Item.EditedFiles, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Unit = {}) {
+private fun EditedFilesBlock(item: Item.EditedFiles, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Float = { 0f }) {
     Surface(Modifier.fillMaxWidth().padding(vertical = 4.dp), color = Surface, shape = RoundedCornerShape(10.dp)) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text("Edited files", color = OffWhite, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 2.dp))
@@ -3289,7 +3322,7 @@ internal fun diffLineAnnotated(line: EditedLine, startsInBlock: Boolean = false)
 }
 
 @Composable
-private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Unit = {}) {
+private fun EditedFileRow(key: String, file: EditedFile, listState: androidx.compose.foundation.lazy.LazyListState? = null, onHeightChange: () -> Unit = {}, onBlockShift: (Float) -> Float = { 0f }) {
     var expanded by rememberSaveable(key) { mutableStateOf(false) }
     var pathExpanded by rememberSaveable(key) { mutableStateOf(false) }
     val anchor = rememberBlockAnchor(onBlockShift)
@@ -3411,7 +3444,7 @@ private fun askDetail(item: Item.Ask) =
 // In the transcript a question is one line; the buttons live in the docked ApprovalPanel. Like ToolBlock and
 // ThinkingBlock, a tap opens the whole card (full heading, command and reason) and another tap folds it back.
 @Composable
-private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?, onBlockShift: (Float) -> Unit = {}) {
+private fun AskSummary(item: Item.Ask, answerable: Boolean, sentAnswer: String?, onBlockShift: (Float) -> Float = { 0f }) {
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
     val anchor = rememberBlockAnchor(onBlockShift)
     val turn by animateFloatAsState(if (expanded) 90f else 0f, label = "chevron")
@@ -3576,7 +3609,7 @@ private fun ApprovalPanel(
 private const val WARNING_PREVIEW_LINES = 2
 
 @Composable
-private fun WarningBlock(item: Item.Output, onBlockShift: (Float) -> Unit = {}) {
+private fun WarningBlock(item: Item.Output, onBlockShift: (Float) -> Float = { 0f }) {
     val lines = item.text.lines()
     val long = lines.size > WARNING_PREVIEW_LINES
     var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
