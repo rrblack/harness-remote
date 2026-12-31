@@ -173,6 +173,13 @@ class ProtocolTest {
         assertTrue(parseSession(JSONObject().put("state", "running")).busy)
     }
 
+    @Test fun parseSessionReadsBionicReplayedOnlyWhenReported() {
+        assertEquals(false, parseSession(JSONObject().put("id", "s1").put("harness", "bionic").put("bionicReplayed", false)).bionicReplayed)
+        assertEquals(true, parseSession(JSONObject().put("id", "s2").put("harness", "bionic").put("bionicReplayed", true)).bionicReplayed)
+        // Older bridge without the field: unknown (null), never "still replaying".
+        assertNull(parseSession(JSONObject().put("id", "s3").put("harness", "bionic")).bionicReplayed)
+    }
+
     @Test fun parseEditedFileReadsHunksLinesAndHighlightRanges() {
         val o = JSONObject()
             .put("path", "C:\\w\\a.kt").put("additions", 3).put("deletions", 1)

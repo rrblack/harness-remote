@@ -1,5 +1,6 @@
 package dev.kyleporter.harnessremote.ui
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -118,6 +119,7 @@ import dev.kyleporter.harnessremote.net.ConnState
 import dev.kyleporter.harnessremote.net.SessionSummary
 import dev.kyleporter.harnessremote.net.parseBionicList
 import dev.kyleporter.harnessremote.net.plainText
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -173,8 +175,22 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     fun exitSelecting() { selecting = false; selectedRows.clear(); deleteConfirm = false }
     val haptic = LocalHapticFeedback.current
     val tab by hub.homeTab.collectAsState() // 0 = Chats (flat, newest first), 1 = Projects (grouped, like Bionic's sidebar); lives in the Hub so it survives opening a chat
-    var busy by remember { mutableStateOf<String?>(null) } // opening a desktop-only chat
     var refreshing by remember { mutableStateOf(false) } // pull-to-refresh / refresh button on the Chats tab
+    // Opening a chat from the overview (1.6.219): the same thin red bar the Projects tab shows
+    // while a project chat opens. It runs while the chat is prepared (the Bionic attach for a
+    // desktop-only row, or the history subscribe for a bridge row whose events are not in memory
+    // yet) and the chat screen opens once the chat can paint. One open at a time; the bar waits
+    // OPENING_BAR_DELAY_MS so a chat that opens quickly never flashes it.
+    var opening by remember { mutableStateOf<OpeningState>(OpeningState.Idle) }
+    var openingBar by remember { mutableStateOf(false) }
+    var openingJob by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(opening) {
+        val o = opening
+        if (o !is OpeningState.Opening) { openingBar = false; return@LaunchedEffect }
+        openingBar = false
+        delay(OPENING_BAR_DELAY_MS)
+        if (opening == o) openingBar = openingBarShown(o, SystemClock.uptimeMillis())
+    }
     val bionicCatalog by hub.bionicCatalog.collectAsState()
     // Chats-tab filters (left drawer): the drawer filters/sorts the merged bridge + desktop list live.
     var chatFilter by remember { mutableStateOf(ChatFilter()) }
@@ -203,21 +219,66 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 .onFailure { if (notify) say(it.message ?: "Could not read Bionic's chats") }
         }
     }
-    // Opening a chat that only exists in Bionic (never opened through the bridge) attaches it first.
-    // The catalog row's model/effort go along, so the new session's header is right on the first frame.
-    fun openDesktop(p: BionicProject, chat: BionicChat) {
-        if (busy != null) return
-        busy = "Opening ${chat.name}…"
-        scope.launch {
-            runCatchingCancellable { client.bionicOpen(p.id, chat.id, chat.name, chat.model, chat.effort) }
-                .onSuccess { hub.route.value = Route.Session(it.id) }
-                .onFailure {
-                    // A row that will not open may be a chat deleted in Bionic since the list was read:
-                    // refresh the catalog so the stale row goes away instead of lingering.
-                    loadBionicCatalog()
-                    snackbar.showSnackbar(it.message ?: "Could not open the chat", withDismissAction = true)
+    // A back press during an open cancels it cleanly instead of leaving the bar running.
+    fun cancelOpening() {
+        openingJob?.cancel()
+        openingJob = null
+        opening = OpeningState.Idle
+    }
+
+    // Starts one open from the overview: the bar comes up after the short flash delay and runs
+    // until [work] finishes. The state clears when it ends, whether it opened the chat screen,
+    // failed (the message is shown as a snackbar) or was cancelled.
+    fun beginOpening(work: suspend (OpeningState.Opening) -> Unit) {
+        if (opening is OpeningState.Opening) return
+        val o = OpeningState.Opening(SystemClock.uptimeMillis())
+        opening = o
+        openingJob = scope.launch {
+            try {
+                work(o)
+            } finally {
+                if (opening == o) opening = OpeningState.Idle
+            }
+        }
+    }
+
+    // A tap on a chat card. A bridge chat whose events are already in memory (visible rows are
+    // prefetched) or whose history is synced, and whose Bionic replay is not still running, opens at
+    // once with no bar. Anything else waits under the bar until its history has landed, then opens
+    // the chat screen populated. A desktop-only Bionic chat (never opened through the bridge) is
+    // attached first; the catalog row's model/effort go along, so the new session's header is right
+    // on the first frame.
+    fun openChat(row: ChatRow) {
+        if (opening is OpeningState.Opening) return
+        when (row) {
+            is ChatRow.Bridge -> {
+                val id = row.s.id
+                if (chatOpensInstantly(client.events(id).value.isNotEmpty(), client.isSynced(id), row.s.bionicReplayed)) {
+                    hub.route.value = Route.Session(id)
+                    return
                 }
-            busy = null
+                beginOpening { o ->
+                    awaitChatHistory(client, id, o, row.s.bionicReplayed)
+                    hub.route.value = Route.Session(id)
+                }
+            }
+            is ChatRow.Desktop -> {
+                val p = row.project
+                val chat = row.chat
+                beginOpening { o ->
+                    runCatchingCancellable { client.bionicOpen(p.id, chat.id, chat.name, chat.model, chat.effort) }
+                        .onSuccess { s ->
+                            awaitChatHistory(client, s.id, o, s.bionicReplayed)
+                            hub.route.value = Route.Session(s.id)
+                        }
+                        .onFailure {
+                            // A row that will not open may be a chat deleted in Bionic since the list was read:
+                            // refresh the catalog so the stale row goes away instead of lingering.
+                            loadBionicCatalog()
+                            say(it.message ?: "Could not open the chat")
+                        }
+                }
+            }
         }
     }
     // Pull-to-refresh (and the top-bar button): re-pull the bridge session list and the Bionic
@@ -248,6 +309,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
     LaunchedEffect(conn, bionic) { syncBionicNames(); loadBionicCatalog() }
 
     BackHandler(enabled = selecting) { exitSelecting() }
+    BackHandler(enabled = opening is OpeningState.Opening) { cancelOpening() }
+    // Switching to the Projects tab drops an open still waiting in the Chats tab.
+    LaunchedEffect(tab) { if (tab != 0 && opening is OpeningState.Opening) cancelOpening() }
 
     // Merged bridge + desktop-only chats, built once so the filter drawer and the list share it.
     val allRows = remember(sessions, bionicCatalog, harnessNames) {
@@ -383,6 +447,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
         containerColor = Black,
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
+            Column {
             TopAppBar(
                 // Selection mode eases the top bar from browsing (name + connection, filter and
                 // refresh) to selecting (count + delete). Swapping between the two modes is one
@@ -464,6 +529,9 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
             )
+            // Same thin red bar as the Projects tab, while a chat tapped in the overview is prepared.
+            if (openingBar) OpeningProgressBar()
+            }
         },
         floatingActionButton = {
             if (conn == ConnState.Connected && tab == 0) {
@@ -514,10 +582,7 @@ fun SessionsScreen(hub: Hub, client: BridgeClient) {
             label = "row selected",
         )
         val onTap = {
-            if (selecting) toggleRow(row) else when (row) {
-                is ChatRow.Bridge -> hub.route.value = Route.Session(row.s.id)
-                is ChatRow.Desktop -> openDesktop(row.project, row.chat)
-            }
+            if (selecting) toggleRow(row) else openChat(row)
         }
         // Tap opens the chat (or toggles selection while selecting); holding starts
         // multi-select with this chat checked. Rename and delete live in the menu.

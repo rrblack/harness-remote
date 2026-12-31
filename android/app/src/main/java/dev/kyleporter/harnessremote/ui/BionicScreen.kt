@@ -37,7 +37,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
@@ -219,7 +218,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                         Text("New project")
                     }
                 }
-                if (busy != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Red)
+                if (busy != null) OpeningProgressBar()
             } else Column {
                 TopAppBar(
                     navigationIcon = {
@@ -241,7 +240,7 @@ fun BionicScreen(hub: Hub, client: BridgeClient, embedded: Boolean = false) {
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Black),
                 )
                 // Work in progress shows here, under the title, never as a row in the list.
-                if (busy != null) LinearProgressIndicator(Modifier.fillMaxWidth(), color = Red)
+                if (busy != null) OpeningProgressBar()
             }
         },
     ) { pad ->

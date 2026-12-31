@@ -101,6 +101,10 @@ data class SessionSummary(
     /** When this session mirrors a Bionic chat: the chat's project and id ("" for plain sessions). */
     val bionicProject: String = "",
     val bionicSession: String = "",
+    /** Bionic chats only: whether the bridge's transcript already holds the chat's history (the
+     *  driver's replay finished). false = still replaying, true = done, null = the bridge did not
+     *  report it (older bridge or plain session), so callers must not wait on it. */
+    val bionicReplayed: Boolean? = null,
 ) {
     val busy get() = state == "running" || state == "waiting"
 }
@@ -341,6 +345,7 @@ fun parseSession(o: JSONObject) = SessionSummary(
     aliases = o.optJSONArray("aliases")?.let { a -> (0 until a.length()).mapNotNull { i -> a.optString(i).ifBlank { null } } }.orEmpty(),
     bionicProject = o.str("bionicProject"),
     bionicSession = o.str("bionicSession"),
+    bionicReplayed = if (o.has("bionicReplayed")) o.optBoolean("bionicReplayed") else null,
 )
 
 fun parseSessions(a: JSONArray?) = a.mapObjects(::parseSession)

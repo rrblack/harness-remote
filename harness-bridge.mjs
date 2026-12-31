@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.83';
+const VERSION = '1.5.84';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -2004,7 +2004,18 @@ function piRecordHandler(s, p) {
         scheduleSave();
         return;
       }
-      case 'history_loaded': s.bionicReplayed = true; scheduleSave(); maybeSummarize(s); return; // a restarted driver must not replay again
+      case 'history_loaded': {
+        // a restarted driver must not replay again. Flush the last replay batch first and tell the
+        // phone the flag flipped: the Chats overview keeps its top loading bar up until this flag
+        // says the Bionic history is really in the transcript, not just the attach note. Only an
+        // attach session reports the flag to the phone (summary()), so only it needs the broadcast.
+        streamFlush();
+        const first = !s.bionicReplayed;
+        s.bionicReplayed = true;
+        if (first) broadcastSessions();
+        scheduleSave(); maybeSummarize(s);
+        return;
+      }
       case 'session_name': { // Bionic's name for the chat (first name, or a rename in the Bionic app): every bridge session on that chat follows
         const name = String(o.name ?? '').trim().slice(0, 120);
         if (!name) return;
@@ -3300,6 +3311,10 @@ function summary(s) {
     lastError: (() => { for (let i = s.events.length - 1; i >= 0; i--) { const e = s.events[i]; if (e.kind === 'err') return stripAnsi(e.text || '').trim().slice(0, 600); if (e.kind === 'text' || e.kind === 'out') return ''; } return ''; })(),
     ask: ask ? stripAnsi(ask.text || '').trim().slice(0, 600) : '',
     bionicProject: b?.project || '', bionicSession: b?.sessionId || '',
+    // Bionic only: true once the driver's history replay is in the transcript (see history_loaded).
+    // Only an attach session can still be replaying; a phone-created chat (or one that already
+    // fell back to create-in) has its history in this transcript from the start.
+    ...(s.harness === 'bionic' ? { bionicReplayed: s.bionicMode === 'attach' ? !!s.bionicReplayed : true } : {}),
   };
 }
 
@@ -4244,6 +4259,9 @@ function createBionicSession(c, msg, mode) {
     title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
     createdAt: now, updatedAt: now,
     bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
+    // A phone-created chat has its whole history in this transcript from the start; an attached
+    // chat is still replaying until the driver sends history_loaded.
+    bionicReplayed: mode !== 'attach',
     bionicModel: createModel,
     bionicEffort: createEffort,
   };
@@ -5936,6 +5954,10 @@ async function routeRequest(req, res) {
 }
 
 function onUpgrade(req, socket) {
+  // A rejected upgrade (bad token, wrong path, foreign origin) ends the socket; the peer can reset it
+  // before reading the reply, and an unhandled socket 'error' here killed the whole bridge
+  // (ECONNRESET, 2026-12-31). WsConn adds its own handler once the connection is accepted.
+  socket.on('error', () => { try { socket.destroy(); } catch {} });
   const url = new URL(req.url, 'http://x');
   const auth = req.headers.authorization || '';
   const token = auth.startsWith('Bearer ') ? auth.slice(7) : url.searchParams.get('token');
