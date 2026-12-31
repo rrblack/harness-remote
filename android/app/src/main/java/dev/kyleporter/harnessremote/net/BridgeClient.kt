@@ -82,8 +82,9 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
     val hello = MutableStateFlow<Hello?>(null)
     val sessions = MutableStateFlow<List<SessionSummary>>(emptyList())
     val outbox = MutableStateFlow<List<Outgoing>>(emptyList())
-    /** Set when a message from the outbox was refused by the bridge after a reconnect: session id to reason. */
-    val outboxError = MutableStateFlow<Pair<String, String>?>(null)
+    /** Messages the bridge refused from the outbox (session id to reason). A list, not one slot: two
+     *  failures in a row used to overwrite the first one before the chat could show it. */
+    val outboxErrors = MutableStateFlow<List<Pair<String, String>>>(emptyList())
     /** Outgoing message id to upload progress (0..1) while its big files stream to the bridge. */
     val uploadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
 
@@ -620,7 +621,7 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
             } catch (e: Exception) {
                 val reason = e.message ?: "The bridge refused the message"
                 if (next.cid in awaiting) outboxFailures[next.cid] = reason
-                else outboxError.value = next.sessionId to "Not sent: \"${next.text.take(40)}\": $reason"
+                else outboxErrors.update { it + (next.sessionId to "Not sent: \"${next.text.take(40)}\": $reason") }
             }
             val sentCid = next.cid
             uploadProgress.update { it - sentCid }

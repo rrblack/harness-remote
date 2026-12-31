@@ -70,7 +70,8 @@ fun SessionSettingsDialog(
     effortLevels: List<String>? = null,
     /** Bionic: levels a new chat may use, as last reported in hello (the section asks Bionic itself too). */
     bionicEffortLevels: List<String>? = null,
-    onBionicDownload: (path: String) -> Unit = {},
+    /** Suspending: BionicSection shows a failure inline instead of a snackbar hidden behind the dialog. */
+    onBionicDownload: (suspend (path: String) -> Unit) = {},
     /** Bionic chats only: sets the per-chat approval method (Bionic shell mode). Suspends so the dialog
      *  can revert its optimistic highlight and show the failure inside the dialog when the write fails. */
     onApprovalMode: (suspend (mode: String) -> Unit)? = null,
@@ -83,9 +84,10 @@ fun SessionSettingsDialog(
     /** Bionic: live token usage (used vs the model's context window), null until the first read lands. */
     contextUsage: ContextUsage? = null,
     onDismiss: () -> Unit,
-    onModel: (model: String, provider: String) -> Unit,
-    onEffort: (level: String) -> Unit,
-    onReview: (enabled: Boolean, model: String?, provider: String?) -> Unit,
+    /** Suspending: a failed write shows its error inside this dialog instead of on a snackbar behind it. */
+    onModel: suspend (model: String, provider: String) -> Unit,
+    onEffort: suspend (level: String) -> Unit,
+    onReview: suspend (enabled: Boolean, model: String?, provider: String?) -> Unit,
 ) {
     var catalog by remember { mutableStateOf<ModelCatalog?>(null) }
     var failed by remember { mutableStateOf<String?>(null) }
@@ -95,6 +97,16 @@ fun SessionSettingsDialog(
     // rendered behind the dialog): the selection now reverts and the error shows here.
     val scope = rememberCoroutineScope()
     var actionError by remember { mutableStateOf<String?>(null) }
+    // Runs one settings write, reporting its failure inside the dialog (the screen's snackbar renders
+    // behind a dialog window, so an error shown there was invisible while the dialog stayed open).
+    fun runAction(block: suspend () -> Unit) {
+        actionError = null
+        scope.launch {
+            try { block() } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                actionError = e.message ?: "That setting could not be changed"
+            }
+        }
+    }
     // Seed from the last bionic-list the client saw (SessionsScreen fills it on connect), so the
     // chips and effort tiers are there on the first frame; the fetch below refreshes behind the seed
     // and only reports an error when there was nothing to seed from.
@@ -199,7 +211,7 @@ fun SessionSettingsDialog(
                         (knownBionic ?: emptyList()).forEach { m ->
                             FilterChip(
                                 selected = currentModel == m,
-                                onClick = { if (currentModel != m) onModel(m, "") },
+                                onClick = { if (currentModel != m) runAction { onModel(m, "") } },
                                 label = { Text(m, fontSize = 12.sp) },
                                 colors = chipColors,
                             )
@@ -239,7 +251,7 @@ fun SessionSettingsDialog(
                         (effortLevels ?: EFFORT_LEVELS).forEach { level ->
                             FilterChip(
                                 selected = currentEffort.ifBlank { "medium" } == level,
-                                onClick = { onEffort(level) },
+                                onClick = { runAction { onEffort(level) } },
                                 label = { Text(level, fontSize = 12.sp) },
                                 colors = chipColors,
                             )
@@ -255,7 +267,7 @@ fun SessionSettingsDialog(
                             color = OffWhite, fontSize = 13.sp, modifier = Modifier.weight(1f),
                         )
                         Switch(
-                            checked = reviewOn, onCheckedChange = { onReview(it, null, null) },
+                            checked = reviewOn, onCheckedChange = { v -> runAction { onReview(v, null, null) } },
                             colors = SwitchDefaults.colors(checkedTrackColor = Red, checkedThumbColor = OffWhite),
                         )
                     }
@@ -263,14 +275,14 @@ fun SessionSettingsDialog(
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilterChip(
                                 selected = reviewModel.isBlank(),
-                                onClick = { onReview(true, "", null) },
+                                onClick = { runAction { onReview(true, "", null) } },
                                 label = { Text("Same as session", fontSize = 12.sp) },
                                 colors = chipColors,
                             )
                             catalog?.models?.filter { it.provider in harnessModels }?.forEach { m ->
                                 FilterChip(
                                     selected = m.name == reviewModel,
-                                    onClick = { onReview(true, m.name, m.provider) },
+                                    onClick = { runAction { onReview(true, m.name, m.provider) } },
                                     label = { Text(m.name, fontSize = 12.sp) },
                                     colors = chipColors,
                                 )
@@ -291,7 +303,7 @@ fun SessionSettingsDialog(
                                 list.forEach { m ->
                                     FilterChip(
                                         selected = m.name == currentModel && p == currentProvider,
-                                        onClick = { onModel(m.name, p) },
+                                        onClick = { runAction { onModel(m.name, p) } },
                                         label = { Text(m.name + if (m.vision) " · vision" else "", fontSize = 12.sp) },
                                         colors = chipColors,
                                     )
@@ -328,7 +340,7 @@ private fun BionicSection(
     client: BridgeClient,
     cwd: String,
     busy: Boolean,
-    onDownload: (path: String) -> Unit,
+    onDownload: suspend (path: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -336,6 +348,15 @@ private fun BionicSection(
     var path by remember { mutableStateOf(cwd) }
     var listing by remember { mutableStateOf<DirListing?>(null) }
     var dErr by remember { mutableStateOf<String?>(null) }
+    // A download failure shows here in the dialog (a screen snackbar would render behind it).
+    fun download(p: String) {
+        dErr = null
+        scope.launch {
+            try { onDownload(p) } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                dErr = e.message ?: "Could not download that file"
+            }
+        }
+    }
     androidx.compose.material3.OutlinedTextField(
         value = path, onValueChange = { path = it }, label = { Text("Folder or file") },
         singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -358,7 +379,7 @@ private fun BionicSection(
                 items(l.files, key = { it.name }) { f ->
                     Text(
                         "${f.name} · ${fmtSize(f.size)}",
-                        Modifier.fillMaxWidth().clickable { onDownload(childPath(l.path, f.name)) }
+                        Modifier.fillMaxWidth().clickable { download(childPath(l.path, f.name)) }
                             .padding(vertical = 8.dp, horizontal = 4.dp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
@@ -368,5 +389,5 @@ private fun BionicSection(
         }
     }
     dErr?.let { Text(it, color = Red, fontSize = 12.sp) }
-    TextButton(enabled = !busy && path.isNotBlank(), onClick = { onDownload(path.trim()) }) { Text("Download this path") }
+    TextButton(enabled = !busy && path.isNotBlank(), onClick = { download(path.trim()) }) { Text("Download this path") }
 }

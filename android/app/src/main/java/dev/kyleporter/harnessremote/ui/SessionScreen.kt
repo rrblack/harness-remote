@@ -880,7 +880,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
     val liveActivity by client.activity(id).collectAsState()
     val outbox by client.outbox.collectAsState()
     val unsent = outbox.filter { it.sessionId == id }
-    val outboxError by client.outboxError.collectAsState()
+    val outboxErrors by client.outboxErrors.collectAsState()
     val uploadProgress by client.uploadProgress.collectAsState()
     val bionicCatalog by hub.bionicCatalog.collectAsState()
     val sent = remember { mutableStateMapOf<String, String>() }
@@ -1153,6 +1153,13 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         snackbar.showSnackbar(e, withDismissAction = true, duration = SnackbarDuration.Long)
         if (error == e) error = null
     }
+    // Read-aloud failures (engine failed to initialize / refused to speak) used to be silent.
+    val readAloudError by ReadAloud.error.collectAsState()
+    LaunchedEffect(readAloudError) {
+        val e = readAloudError ?: return@LaunchedEffect
+        snackbar.showSnackbar(e, withDismissAction = true, duration = SnackbarDuration.Long)
+        ReadAloud.error.value = null
+    }
     // Photos and files picked but not sent live in the hub, per session (like the draft text), so backing out
     // of the chat and coming back keeps them.
     val pending = remember(id) { hub.pendingAttachments(id) }
@@ -1213,8 +1220,12 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
         delay(300)
         hub.saveDraft(id, input)
     }
-    LaunchedEffect(outboxError) {
-        outboxError?.takeIf { it.first == id }?.let { error = it.second; client.outboxError.value = null }
+    // Show one refused outbox message at a time for this chat; each is removed once shown, so two
+    // failures in a row are both delivered instead of the second hiding the first.
+    LaunchedEffect(outboxErrors) {
+        val mine = outboxErrors.firstOrNull { it.first == id } ?: return@LaunchedEffect
+        error = mine.second
+        client.outboxErrors.value = outboxErrors - mine
     }
 
     // Follow mode keeps the newest output in view. Only the user dragging back through history turns it
@@ -1902,19 +1913,18 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             cwd = session.cwd,
             effortLevels = harness.effortLevels,
             bionicEffortLevels = if (isBionic) harness.effortLevels else null,
+            // Suspending writes: the dialog shows a failure inside itself (a snackbar would render behind it).
             onBionicDownload = { path ->
-                act {
-                    val file = client.downloadFile(path, java.io.File(context.cacheDir, "downloads/${baseName(path)}"))
-                    shareDownloaded(context, file)
-                }
+                val file = client.downloadFile(path, java.io.File(context.cacheDir, "downloads/${baseName(path)}"))
+                shareDownloaded(context, file)
             },
             onDismiss = { showSettings = false },
             onModel = if (isBionic) {
-                model, _ -> act { client.bionicSetModel(id, model); snackbar.showSnackbar("Model switched to $model") }
+                { model, _ -> client.bionicSetModel(id, model); bionicModelNow = model }
             } else {
-                model, provider -> act { client.setModel(id, model, provider) }
+                { model, provider -> client.setModel(id, model, provider) }
             },
-            onEffort = { level -> act { client.setEffort(id, level) } },
+            onEffort = { level -> client.setEffort(id, level) },
             // Suspending writes: the dialog reverts its highlight and shows the error inside itself on failure.
             onApprovalMode = if (isBionic) { mode ->
                 client.bionicSetShellMode(id, mode)
@@ -1931,7 +1941,7 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
             showReviewer = harness.mode == "rpc" && !isBionic,
             reviewOn = session.review,
             reviewModel = session.reviewModel,
-            onReview = { enabled, model, provider -> act { client.setReview(id, enabled, model, provider) } },
+            onReview = { enabled, model, provider -> client.setReview(id, enabled, model, provider) },
         )
     }
 
@@ -2172,6 +2182,9 @@ object ReadAloud {
     val speaking = MutableStateFlow<String?>(null)
     val engineLabel = MutableStateFlow("") // engine package, or "system default" — shown in the voice picker
     val voicesReady = MutableStateFlow(false)
+    /** Set when the TTS engine fails to initialize or to speak; the chat shows it as a snackbar and
+     *  clears it. Used to fail silently (the icon just never spoke and nothing said why). */
+    val error = MutableStateFlow<String?>(null)
 
     fun toggle(context: Context, key: String, rawText: String) {
         if (speaking.value == key) { stop(); return }
@@ -2205,7 +2218,11 @@ object ReadAloud {
     }
 
     private fun onInit(status: Int) {
-        if (status != TextToSpeech.SUCCESS) { tts = null; pending = null; return }
+        if (status != TextToSpeech.SUCCESS) {
+            tts = null; pending = null; ready = false
+            error.value = "Read aloud could not start: the text-to-speech engine failed to initialize."
+            return
+        }
         val engine = tts ?: return
         applyVoice(engine)
         ready = true
@@ -2313,10 +2330,19 @@ object ReadAloud {
             override fun onDone(utteranceId: String?) {
                 if (utteranceId == "ra-$key-${total - 1}") { speaking.value = null; onDone?.invoke() }
             }
-            override fun onError(utteranceId: String?) { speaking.value = null }
+            override fun onError(utteranceId: String?) {
+                speaking.value = null
+                error.value = "Read aloud failed: the text-to-speech engine could not speak this message."
+            }
         })
+        var failed = false
         chunks.forEachIndexed { i, chunk ->
-            engine.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "ra-$key-$i")
+            val queued = engine.speak(chunk, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null, "ra-$key-$i")
+            if (queued == TextToSpeech.ERROR && !failed) {
+                failed = true
+                speaking.value = null
+                error.value = "Read aloud failed: the text-to-speech engine refused to speak this message."
+            }
         }
     }
 
