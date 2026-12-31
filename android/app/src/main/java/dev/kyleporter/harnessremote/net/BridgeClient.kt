@@ -249,8 +249,24 @@ class BridgeClient(val server: Server, internal val http: OkHttpClient, private 
                 // its dimmed "sending..." bubble now: otherwise the confirmed bubble and the unsent
                 // one paint stacked for a frame, then one vanishes (the send flicker). flushOutbox's
                 // removal after the ack then finds nothing and is a no-op.
-                if (ev.kind == "user" && ev.cid.isNotEmpty()) {
-                    outbox.value = outbox.value.filterNot { it.cid == ev.cid && it.sessionId == id }
+                val alreadyHave = eventFlows[id]?.value?.any { it.seq == ev.seq } == true
+                if (ev.kind == "user" && !alreadyHave) {
+                    val byCid = ev.cid.isNotEmpty() && outbox.value.any { it.cid == ev.cid && it.sessionId == id }
+                    if (byCid) {
+                        outbox.value = outbox.value.filterNot { it.cid == ev.cid && it.sessionId == id }
+                    } else if (ev.cid.isNotEmpty()) {
+                        // The bridge confirmed this message but no outbox entry carries its cid any more (or never
+                        // did): drop the oldest outbox twin of this chat with the same text, so a dimmed
+                        // duplicate cannot linger under the confirmed bubble while the reply already streams
+                        // (Kyle 20:06: a second dimmed bubble stayed for seconds and the new reply's first
+                        // thought showed up between the two). An event with a KNOWN cid only ever removes its
+                        // own entry, so two identical sends in a row stay untouched.
+                        val want = ev.text.trim()
+                        if (want.isNotEmpty()) {
+                            val i = outbox.value.indexOfFirst { it.sessionId == id && it.text.trim() == want }
+                            if (i >= 0) outbox.value = outbox.value.filterIndexed { j, _ -> j != i }
+                        }
+                    }
                 }
                 if (ev.kind == "toolres") progressFlows[id]?.let { it.value = it.value - ev.toolId }
                 val flow = eventFlows[id] ?: return

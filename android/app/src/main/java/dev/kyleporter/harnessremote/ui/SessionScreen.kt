@@ -1531,7 +1531,9 @@ fun SessionScreen(hub: Hub, client: BridgeClient, id: String) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (conn != ConnState.Connected) Box(Modifier.clickable { client.wake() }) { ConnLine(conn) }
                             else {
-                                StateChip(session?.state ?: "idle")
+                                // effectiveSession (session ?: last seen): a broadcast that momentarily omits the
+                                // chat must not flip the header chip to Idle for a frame while it loads (20:06).
+                                StateChip(effectiveSession?.state ?: "idle")
                                 Spacer(Modifier.width(8.dp))
                                 val info = listOfNotNull(
                                     shownModel ?: harness?.name,

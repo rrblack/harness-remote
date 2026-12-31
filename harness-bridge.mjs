@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.84';
+const VERSION = '1.5.85';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -4255,7 +4255,10 @@ function createBionicSession(c, msg, mode) {
   const s = {
     id, harness: h.id, cwd, model: mode === 'attach' ? seedModel : '', provider: '', thinking: mode === 'attach' ? seedEffort : createEffort,
     permissions: msg.permissions === 'auto' ? 'auto' : 'ask', review: false, reviewModel: '', reviewProvider: '',
-    turns: 0, state: 'idle', seq: 0, events: [],
+    // An attached chat that the run-state watcher already knows is running opens as Running: the driver
+    // takes a moment to attach and report, and starting idle made the phone header flash "Idle" for a
+    // split second when a running chat was opened (Kyle, 20:06).
+    turns: 0, state: mode === 'attach' && watcher.runState.get(String(msg.session || '')) !== undefined && !IDLE_RUN_RE.test(String(watcher.runState.get(String(msg.session || '')))) ? 'running' : 'idle', seq: 0, events: [],
     title: String(msg.title || '').trim().slice(0, 120) || (mode === 'attach' ? 'Bionic chat' : 'New Bionic chat'),
     createdAt: now, updatedAt: now,
     bionicMode: mode, bionicProject: project, bionicSession: mode === 'attach' ? msg.session : undefined,
