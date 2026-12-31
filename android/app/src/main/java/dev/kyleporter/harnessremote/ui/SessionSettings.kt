@@ -234,11 +234,15 @@ fun SessionSettingsDialog(
                         val barColor = when { u.fraction >= 0.9f -> Red; u.fraction >= 0.75f -> Amber; else -> Green }
                         Text(contextUsageLong(u), color = OffWhite, fontSize = 13.sp)
                         if (u.max > 0) {
+                            // Material3's determinate bar draws a stop-indicator dot at the end of
+                            // the track; Kyle wants the plain bar, so no dot and no track gap (1.6.220).
                             LinearProgressIndicator(
                                 progress = { u.fraction },
                                 modifier = Modifier.fillMaxWidth().height(4.dp),
                                 color = barColor,
                                 trackColor = SurfaceHigh,
+                                gapSize = 0.dp,
+                                drawStopIndicator = {},
                             )
                         }
                         if (u.model.isNotBlank()) Text(u.model, color = Gray, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
