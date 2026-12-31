@@ -14,7 +14,7 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '1.5.81';
+const VERSION = '1.5.82';
 const PROTOCOL = 1;
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const MAX_MESSAGE = 24 * 1024 * 1024;
@@ -265,19 +265,152 @@ function localUrl(value, defaultPort) {
 
 // ---------------------------------------------------------------- harness presets
 
-// Placeholders: {prompt} {model} {session} {cwd} {ollama} {lmstudio}
-// "{modelArgs}" as a whole arg is replaced by modelArgs when a model is chosen, removed otherwise.
+// Placeholders: {prompt} {model} {provider} {session} {cwd} {ollama} {lmstudio} {providerUrl} {providerRoot} {providerKey}
+//   {provider} is the provider id the phone picked (lmstudio, ollama, or a key of "providers" in config.json).
+//   {providerUrl} is its OpenAI-compatible base (ends in /v1), {providerRoot} the host root, {providerKey} its API key (a local dummy when the provider needs none).
+// "{modelArgs}" as a whole arg is replaced by modelArgs when a model is chosen, removed otherwise; "{thinkingArgs}" expands the harness's thinkingArgs (default --thinking <level>).
 // mode "turn": one process per message, stdin closed unless stdin: 'pipe'. mode "interactive": one long-lived process, messages go to stdin.
-// backends: per model server overrides (modelArgs, env, modelEnv, args, continueArgs). The first one is the default.
+// mode "rpc": one long-lived process speaking pi's JSONL RPC records (see piRecordHandler).
+// backends: per provider overrides (modelArgs, thinkingArgs, args, continueArgs, env, modelEnv, piProvider). The first one is the default.
+// openaiCompat: a backend used for every provider the harness has no explicit backend for (LM Studio, Ollama and every "providers" entry); it is how a preset opts into OpenAI-compatible providers.
+// output: optional structured-output adapter for mode "turn" (see turnAdapter / README): { format: "jsonl", fallback, rules: [{ match, path, emit }], endOn }.
+// Any preset can be overridden, and new harnesses added, in <config dir>/harnesses.json or config.harnesses (see README).
 const LMSTUDIO = 'lmstudio';
 const OLLAMA = 'ollama';
-const PROVIDERS = [LMSTUDIO, OLLAMA];
+const BUILTIN_PROVIDERS = [LMSTUDIO, OLLAMA];
+
+// OpenAI-compatible inline provider config for OpenCode (OPENCODE_CONFIG_CONTENT): declares the chosen provider and model in memory, no opencode.json edit.
+const OPENCODE_INLINE = JSON.stringify({
+  providers: {
+    __PROVIDER__: {
+      name: '__PROVIDER__',
+      env: ['HARNESS_REMOTE_PROVIDER_KEY'],
+      package: '@opencode/ai/providers/openai-compatible',
+      settings: { baseURL: '__PROVIDER_URL__' },
+      models: { __MODEL__: { name: '__MODEL__' } },
+    },
+  },
+}).replace('__PROVIDER_URL__', '{providerUrl}').replaceAll('__PROVIDER__', '{provider}').replace('__MODEL__', '{model}');
+
+// Goose's OpenAI-compatible provider pointed at whichever provider the phone picked.
+const GOOSE_OPENAI = {
+  modelEnv: { GOOSE_PROVIDER: 'openai', GOOSE_MODEL: '{model}', OPENAI_HOST: '{providerRoot}', OPENAI_BASE_PATH: 'v1/chat/completions', OPENAI_API_KEY: '{providerKey}' },
+};
 
 const PRESETS = [
   {
+    id: 'opencode',
+    name: 'OpenCode',
+    description: 'opencode run with live JSON events (text, thinking, tool calls). Auto-approves tools (--auto). Continues the last OpenCode session in the folder. Every provider is wired inline (OPENCODE_CONFIG_CONTENT); no opencode.json needed.',
+    mode: 'turn',
+    command: 'opencode',
+    args: ['run', '--auto', '--format', 'json', '{modelArgs}', '{prompt}'],
+    continueArgs: ['run', '--auto', '--format', 'json', '--continue', '{modelArgs}', '{prompt}'],
+    modelArgs: ['--model', '{provider}/{model}'],
+    output: {
+      format: 'jsonl',
+      fallback: 'out',
+      rules: [
+        { match: 'text', emit: { kind: 'text', text: 'part.text' } },
+        { match: 'reasoning', emit: { kind: 'think', text: 'part.text' } },
+        { match: 'tool_use', emit: [
+          { kind: 'tool', toolId: 'part.callID', tool: 'part.tool', text: 'part.state.title|part.state.input.command|part.tool', args: 'part.state.input' },
+          { kind: 'toolres', toolId: 'part.callID', tool: 'part.tool', text: 'part.state.output', isError: 'nonzero:part.state.metadata.exit' },
+        ] },
+        { match: 'error', emit: { kind: 'err', text: 'error.data.message|error.name' } },
+      ],
+      // opencode can print its final step_finish and then keep running; end the turn once it has had time to exit.
+      endOn: { match: 'step_finish', field: 'part.reason', equals: 'stop', afterMs: 4000 },
+    },
+    openaiCompat: {
+      env: { HARNESS_REMOTE_PROVIDER_KEY: '{providerKey}', OPENCODE_CONFIG_CONTENT: OPENCODE_INLINE },
+    },
+  },
+  {
+    id: 'crush',
+    name: 'Crush',
+    description: 'crush run per message (plain text; Crush has no JSON event stream). Auto-approves (-y; dangerous commands stay blocked). Continues the last Crush session in the folder. Providers must exist in your Crush config under the same ids shown here, model as provider/model.',
+    mode: 'turn',
+    command: 'crush',
+    args: ['run', '--quiet', '--yolo', '{modelArgs}', '{thinkingArgs}', '{prompt}'],
+    continueArgs: ['run', '--quiet', '--yolo', '--continue', '{modelArgs}', '{thinkingArgs}', '{prompt}'],
+    modelArgs: ['--model', '{provider}/{model}'],
+    thinkingArgs: ['--reasoning-effort', '{thinking}'],
+    effort: true,
+    effortLevels: ['low', 'medium', 'high'],
+    openaiCompat: {},
+  },
+  {
+    id: 'goose',
+    name: 'Goose',
+    description: 'goose run per message with a named session (--resume between turns), developer tools on (--with-builtin developer), plain text reply (--quiet). Providers are passed as env (GOOSE_PROVIDER/GOOSE_MODEL); Ollama uses its native provider, the rest the OpenAI-compatible one.',
+    mode: 'turn',
+    command: 'goose',
+    args: ['run', '--quiet', '--name', 'harness-remote-{session}', '--with-builtin', 'developer', '--text', '{prompt}'],
+    continueArgs: ['run', '--quiet', '--name', 'harness-remote-{session}', '--with-builtin', 'developer', '--resume', '--text', '{prompt}'],
+    backends: {
+      [LMSTUDIO]: GOOSE_OPENAI,
+      [OLLAMA]: { modelEnv: { GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: '{model}', OLLAMA_HOST: '{ollama}' } },
+    },
+    openaiCompat: GOOSE_OPENAI,
+  },
+  {
+    id: 'aider',
+    name: 'Aider',
+    description: 'Aider pair programmer, one message per run (plain text), chat history restored between runs. lm_studio/ and ollama_chat/ model names are built in; every other provider goes through the openai/ model prefix with OPENAI_API_BASE.',
+    mode: 'turn',
+    command: 'aider',
+    args: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--message', '{prompt}'],
+    continueArgs: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--restore-chat-history', '--message', '{prompt}'],
+    backends: {
+      [LMSTUDIO]: { modelArgs: ['--model', 'lm_studio/{model}'], env: { LM_STUDIO_API_BASE: '{providerUrl}', LM_STUDIO_API_KEY: 'dummy-api-key' } },
+      [OLLAMA]: { modelArgs: ['--model', 'ollama_chat/{model}'], env: { OLLAMA_API_BASE: '{ollama}' } },
+    },
+    openaiCompat: { modelArgs: ['--model', 'openai/{model}'], env: { OPENAI_API_BASE: '{providerUrl}', OPENAI_API_KEY: '{providerKey}' } },
+  },
+  {
+    id: 'qwen',
+    name: 'Qwen Code',
+    description: 'Qwen Code headless (-p, --yolo), plain text reply; --continue resumes the last session in the folder. Providers are wired through OPENAI_BASE_URL / OPENAI_MODEL / OPENAI_API_KEY; if Qwen asks for auth on first run, pick its OpenAI-compatible option once.',
+    mode: 'turn',
+    command: 'qwen',
+    args: ['-p', '{prompt}', '--yolo', '{modelArgs}'],
+    continueArgs: ['-p', '{prompt}', '--yolo', '--continue', '{modelArgs}'],
+    openaiCompat: { modelEnv: { OPENAI_BASE_URL: '{providerUrl}', OPENAI_MODEL: '{model}', OPENAI_API_KEY: '{providerKey}' } },
+  },
+  {
+    id: 'cline',
+    name: 'Cline CLI',
+    description: 'Cline CLI headless run (auto-approve, plain text). Configure the local provider once with "cline local" or "cline auth" (provider ids lmstudio and ollama). Each turn starts a new Cline session; resuming by id is not wired yet.',
+    mode: 'turn',
+    command: 'cline',
+    args: ['--auto-approve', 'true', '-P', '{provider}', '-m', '{model}', '{prompt}'],
+    backends: { [LMSTUDIO]: {}, [OLLAMA]: {} },
+    requiresModel: true,
+  },
+  {
+    id: 'kilo',
+    name: 'Kilo Code CLI',
+    description: 'kilo run per message (plain text, --auto). Continues the last Kilo session in the folder. Model is provider/model as listed by "kilo models"; set providers up once with "kilo auth" or kilo.jsonc under the same ids shown here.',
+    mode: 'turn',
+    command: 'kilo',
+    args: ['run', '--auto', '--model', '{provider}/{model}', '{prompt}'],
+    continueArgs: ['run', '--auto', '--continue', '--model', '{provider}/{model}', '{prompt}'],
+    openaiCompat: {},
+  },
+  {
+    id: 'openhands',
+    name: 'OpenHands CLI',
+    description: 'OpenHands CLI headless mode (--headless, plain text; headless always auto-approves). Model goes through LLM_MODEL / LLM_BASE_URL / LLM_API_KEY with --override-with-envs. Each turn starts a new conversation; --resume by id is not wired. Its README says the project is no longer actively maintained.',
+    mode: 'turn',
+    command: 'openhands',
+    args: ['--headless', '--override-with-envs', '-t', '{prompt}'],
+    openaiCompat: { modelEnv: { LLM_MODEL: 'openai/{model}', LLM_BASE_URL: '{providerUrl}', LLM_API_KEY: '{providerKey}' } },
+  },
+  {
     id: 'pi',
     name: 'Pi',
-    description: 'Live thinking, tool calls and permission prompts (pi RPC mode). The bridge adds the model you pick to ~/.pi/agent/models.json if it is missing.',
+    description: 'Live thinking, tool calls and permission prompts (pi RPC mode). The bridge adds the model you pick to ~/.pi/agent/models.json if it is missing (LM Studio, Ollama and any configured provider).',
     mode: 'rpc',
     command: 'pi',
     args: ['--mode', 'rpc', '--session-id', 'harness-remote-{session}', '{modelArgs}', '{thinkingArgs}', '-e', '{piPermissionExtension}'],
@@ -287,77 +420,8 @@ const PRESETS = [
       [LMSTUDIO]: { modelArgs: ['--provider', 'lmstudio', '--model', '{model}'], piProvider: { key: 'lmstudio', baseUrl: '{lmstudio}/v1', apiKey: 'lm-studio' } },
       [OLLAMA]: { modelArgs: ['--provider', 'ollama', '--model', '{model}'], piProvider: { key: 'ollama', baseUrl: '{ollama}/v1', apiKey: 'ollama' } },
     },
+    openaiCompat: { modelArgs: ['--provider', '{provider}', '--model', '{model}'], piProvider: { key: '{provider}', baseUrl: '{providerUrl}', apiKey: '{providerKey}' } },
     requiresModel: true,
-  },
-  {
-    id: 'aider',
-    name: 'Aider',
-    description: 'Aider pair programmer, one message per run, chat history restored between runs.',
-    mode: 'turn',
-    command: 'aider',
-    args: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--message', '{prompt}'],
-    continueArgs: ['{modelArgs}', '--yes-always', '--no-pretty', '--no-fancy-input', '--no-check-update', '--no-show-release-notes', '--no-show-model-warnings', '--no-suggest-shell-commands', '--restore-chat-history', '--message', '{prompt}'],
-    backends: {
-      [LMSTUDIO]: { modelArgs: ['--model', 'lm_studio/{model}'], env: { LM_STUDIO_API_BASE: '{lmstudio}/v1', LM_STUDIO_API_KEY: 'dummy-api-key' } },
-      [OLLAMA]: { modelArgs: ['--model', 'ollama_chat/{model}'], env: { OLLAMA_API_BASE: '{ollama}' } },
-    },
-  },
-  {
-    id: 'opencode',
-    name: 'OpenCode',
-    description: 'opencode run, continuing the last session in the working directory. Needs an "lmstudio" or "ollama" provider in opencode.json.',
-    mode: 'turn',
-    command: 'opencode',
-    args: ['run', '{modelArgs}', '{prompt}'],
-    continueArgs: ['run', '--continue', '{modelArgs}', '{prompt}'],
-    backends: {
-      [LMSTUDIO]: { modelArgs: ['--model', 'lmstudio/{model}'] },
-      [OLLAMA]: { modelArgs: ['--model', 'ollama/{model}'] },
-    },
-  },
-  {
-    id: 'codex',
-    name: 'Codex (local OSS)',
-    description: 'codex exec --oss against a local model.',
-    mode: 'turn',
-    command: 'codex',
-    args: ['exec', '--oss', '--local-provider', '{provider}', '--sandbox', 'workspace-write', '--skip-git-repo-check', '{modelArgs}', '{prompt}'],
-    continueArgs: ['exec', '--oss', '--local-provider', '{provider}', '--sandbox', 'workspace-write', '--skip-git-repo-check', '{modelArgs}', 'resume', '--last', '{prompt}'],
-    modelArgs: ['-m', '{model}'],
-    backends: { [LMSTUDIO]: {}, [OLLAMA]: {} },
-  },
-  {
-    id: 'goose',
-    name: 'Goose',
-    description: 'goose run with a named session per phone session.',
-    mode: 'turn',
-    command: 'goose',
-    args: ['run', '--name', 'harness-remote-{session}', '--text', '{prompt}'],
-    continueArgs: ['run', '--name', 'harness-remote-{session}', '--resume', '--text', '{prompt}'],
-    backends: {
-      [OLLAMA]: { modelEnv: { GOOSE_PROVIDER: 'ollama', GOOSE_MODEL: '{model}', OLLAMA_HOST: '{ollama}' } },
-    },
-  },
-  {
-    id: 'ollama-chat',
-    name: 'Ollama chat',
-    description: 'Plain interactive ollama run session (no tools).',
-    mode: 'interactive',
-    pty: true,
-    command: 'ollama',
-    args: ['run', '{model}'],
-    backends: { [OLLAMA]: {} },
-    requiresModel: true,
-  },
-  {
-    id: 'shell',
-    name: 'Shell',
-    description: 'Interactive login shell. Disabled by default: it gives the phone full shell access.',
-    mode: 'interactive',
-    pty: true,
-    command: process.env.SHELL || '/bin/sh',
-    args: ['-i'],
-    disabled: true,
   },
   {
     id: 'bionic',
@@ -375,30 +439,124 @@ const BIONIC_PROJECTS_DIR = process.env.BIONIC_PROJECTS_DIR || path.join(os.home
 // Empty until the first list; then also offered in hello (bionic harness, effortLevels).
 let bionicEffortLevels = [];
 
+// Extra OpenAI-compatible model servers from config.providers: { "id": { "label", "url", "apiKey" } }.
+// LM Studio (config.lmstudio) and Ollama (config.ollama) are always providers too.
+function customProviders() {
+  const out = {};
+  const raw = config.providers && typeof config.providers === 'object' ? config.providers : {};
+  for (const [id, p] of Object.entries(raw)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/.test(id) || BUILTIN_PROVIDERS.includes(id)) continue;
+    if (!p || typeof p !== 'object' || typeof p.url !== 'string' || !/^https?:\/\//i.test(p.url)) continue;
+    const root = p.url.replace(/\/+$/, '').replace(/\/v1$/i, '');
+    out[id] = { id, label: typeof p.label === 'string' && p.label ? p.label : id, v1: `${root}/v1`, root, apiKey: typeof p.apiKey === 'string' ? p.apiKey : '' };
+  }
+  return out;
+}
+
+function providerInfo(id) {
+  if (id === LMSTUDIO) return { id, label: 'LM Studio', v1: `${config.lmstudio}/v1`, root: config.lmstudio, key: 'lm-studio' };
+  if (id === OLLAMA) return { id, label: 'Ollama', v1: `${config.ollama}/v1`, root: config.ollama, key: 'ollama' };
+  const p = customProviders()[id];
+  // A keyless local server still needs some string as an API key for harnesses that refuse an empty one.
+  return p ? { id, label: p.label, v1: p.v1, root: p.root, key: p.apiKey || 'local-key' } : null;
+}
+
+function allProviderIds() {
+  return [...BUILTIN_PROVIDERS, ...Object.keys(customProviders())];
+}
+
 function providersOf(h) {
-  if (h.backends) return Object.keys(h.backends).filter((k) => PROVIDERS.includes(k));
-  if (Array.isArray(h.models)) return h.models;
-  return h.models ? [h.models] : [];
+  const known = allProviderIds();
+  const out = [];
+  const add = (k) => { if (known.includes(k) && !out.includes(k)) out.push(k); };
+  if (h.backends && typeof h.backends === 'object') for (const k of Object.keys(h.backends)) add(k);
+  if (h.openaiCompat && typeof h.openaiCompat === 'object') for (const k of known) add(k);
+  if (!out.length) {
+    const m = Array.isArray(h.models) ? h.models : h.models ? [h.models] : [];
+    for (const k of m) if (typeof k === 'string' && k && !out.includes(k)) out.push(k);
+  }
+  return out;
 }
 
 function withBackend(h, provider) {
-  const b = (h.backends && h.backends[provider]) || {};
+  const explicit = h.backends && typeof h.backends === 'object' && Object.prototype.hasOwnProperty.call(h.backends, provider);
+  const raw = explicit ? h.backends[provider] : (h.openaiCompat || {});
+  const b = raw && typeof raw === 'object' ? raw : {};
   return { ...h, ...b, env: { ...(h.env || {}), ...(b.env || {}) }, modelEnv: { ...(h.modelEnv || {}), ...(b.modelEnv || {}) } };
+}
+
+// Custom harnesses: PRESETS, then <config dir>/harnesses.json (or config.harnessesFile), then config.harnesses.
+// A definition with an existing id overrides that harness field by field; a new id adds a harness. The file is re-read whenever it changes.
+let harnessFileCache = { file: '', mtimeMs: -1, size: -1, list: [] };
+function harnessFileDefs() {
+  const file = path.resolve(path.dirname(configPath), config.harnessesFile || 'harnesses.json');
+  let st;
+  try { st = fs.statSync(file); } catch { harnessFileCache = { file, mtimeMs: -1, size: -1, list: [] }; return []; }
+  if (harnessFileCache.file === file && harnessFileCache.mtimeMs === st.mtimeMs && harnessFileCache.size === st.size) return harnessFileCache.list;
+  let list = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const arr = Array.isArray(raw) ? raw : Array.isArray(raw && raw.harnesses) ? raw.harnesses : null;
+    if (!arr) console.error(`Harness file ${file}: expected a JSON list of harness definitions or { "harnesses": [...] }`);
+    else list = arr;
+  } catch (e) {
+    console.error(`Harness file ${file}: ${e.message}`);
+  }
+  harnessFileCache = { file, mtimeMs: st.mtimeMs, size: st.size, list };
+  harnessLogged.clear(); // the file changed: report its problems afresh
+  return list;
+}
+const harnessLogged = new Set();
+function harnessLogOnce(msg) {
+  if (harnessLogged.has(msg)) return;
+  harnessLogged.add(msg);
+  console.error(msg);
+}
+
+function harnessDefError(def) {
+  if (!def || typeof def !== 'object' || Array.isArray(def)) return 'definition is not an object';
+  if (typeof def.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(def.id)) return 'id must be 1-40 letters, digits, "_", "-" or "."';
+  if (typeof def.command !== 'string' || !def.command.trim()) return 'command must be a non-empty string';
+  if (def.mode != null && !['turn', 'rpc', 'interactive'].includes(def.mode)) return 'mode must be "turn", "rpc" or "interactive"';
+  for (const k of ['args', 'continueArgs', 'modelArgs', 'thinkingArgs']) {
+    if (def[k] != null && (!Array.isArray(def[k]) || def[k].some((x) => typeof x !== 'string'))) return `${k} must be a list of strings`;
+  }
+  for (const k of ['env', 'modelEnv']) {
+    if (def[k] != null && (typeof def[k] !== 'object' || Array.isArray(def[k]) || Object.values(def[k]).some((x) => typeof x !== 'string'))) return `${k} must be an object of strings`;
+  }
+  if (def.backends != null && (typeof def.backends !== 'object' || Array.isArray(def.backends))) return 'backends must be an object keyed by provider';
+  if (def.openaiCompat != null && (typeof def.openaiCompat !== 'object' || Array.isArray(def.openaiCompat))) return 'openaiCompat must be an object';
+  if (def.output != null) {
+    if (typeof def.output !== 'object' || Array.isArray(def.output)) return 'output must be an object';
+    if (!['jsonl', 'text'].includes(def.output.format || 'text')) return 'output.format must be "jsonl" or "text"';
+    if (def.output.format === 'jsonl' && (!Array.isArray(def.output.rules) || !def.output.rules.length)) return 'output.rules must be a non-empty list for format "jsonl"';
+    if (def.output.format === 'jsonl' && def.output.rules.some((r) => !r || typeof r !== 'object' || !r.emit)) return 'each output rule needs a match and an emit';
+  }
+  return null;
 }
 
 function harnessList() {
   const byId = new Map(PRESETS.map((h) => [h.id, { ...h, preset: true }]));
-  for (const h of config.harnesses) {
-    if (!h || !h.id) continue;
-    const base = byId.get(h.id) || {};
-    const merged = { ...base, ...h };
-    if (h.models && !h.backends) delete merged.backends;
-    byId.set(h.id, merged);
+  const defs = [...harnessFileDefs(), ...(Array.isArray(config.harnesses) ? config.harnesses : [])];
+  for (const def of defs) {
+    if (!def || typeof def !== 'object' || Array.isArray(def)) { harnessLogOnce('Harness definition skipped: not an object'); continue; }
+    const base = typeof def.id === 'string' ? byId.get(def.id) : null;
+    const merged = { ...(base || {}), ...def };
+    if (def.models && !def.backends && !(base && base.backends)) delete merged.backends;
+    if (def.backends && !def.models && base && base.models) delete merged.models;
+    const err = harnessDefError(merged);
+    if (err) {
+      harnessLogOnce(`Harness ${typeof def.id === 'string' ? def.id : '(no id)'}: ${err}`);
+      if (base) continue; // a broken override never breaks a built-in harness
+      if (typeof def.id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(def.id)) byId.set(def.id, { ...merged, id: def.id, name: (def && def.name) || def.id, defError: err, custom: true });
+      continue;
+    }
+    byId.set(merged.id, base ? merged : { ...merged, custom: true });
   }
   // Display order: Bionic on top (it is the harness Kyle starts chats from), Pi right under it, the rest
   // in preset order. Array.sort is stable, so the tail keeps its preset order.
   const rank = (id) => (id === 'bionic' ? 0 : id === 'pi' ? 1 : 2);
-  return [...byId.values()].filter((h) => !h.disabled && h.command).sort((a, b) => rank(a.id) - rank(b.id));
+  return [...byId.values()].filter((h) => (!h.disabled && h.command) || h.defError).sort((a, b) => rank(a.id) - rank(b.id));
 }
 
 const whichCache = new Map();
@@ -441,6 +599,7 @@ function resolveLaunch(file, args) {
 }
 
 function unavailableReason(h) {
+  if (h.defError) return `Harness definition is invalid: ${h.defError}`;
   const file = which(h.command);
   if (!file) return `${h.command} was not found on PATH`;
   if (h.pty && IS_WIN) return 'Needs a terminal (PTY), which the bridge does not support on Windows yet';
@@ -464,6 +623,7 @@ function publicHarness(h) {
     available: !unavailableReason(h),
     reason: unavailableReason(h),
     command: h.command,
+    custom: !!h.custom,
   };
 }
 
@@ -484,7 +644,7 @@ function buildArgs(template, h, vars) {
     if (a === '{modelArgs}') {
       if (vars.model) for (const m of h.modelArgs || []) out.push(fill(m, vars));
     } else if (a === '{thinkingArgs}') {
-      if (vars.thinking) out.push('--thinking', vars.thinking);
+      if (vars.thinking) for (const t of h.thinkingArgs || ['--thinking', '{thinking}']) out.push(fill(t, vars));
     } else {
       out.push(fill(a, vars));
     }
@@ -590,11 +750,11 @@ function safeIsDir(p) {
 
 // ---------------------------------------------------------------- models
 
-async function fetchJson(url, ms = 1500) {
+async function fetchJson(url, ms = 1500, headers) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(url, { signal: ctl.signal });
+    const r = await fetch(url, { signal: ctl.signal, ...(headers ? { headers } : {}) });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return await r.json();
   } finally {
@@ -719,6 +879,8 @@ function skillMetaForPath(p, s) {
 
 async function listModels() {
   const result = { ollama: [], lmstudio: [], errors: {}, lms: !!lmsPath() };
+  const custom = Object.values(customProviders());
+  for (const p of custom) result[p.id] = [];
   await Promise.all([
     fetchJson(`${config.ollama}/api/tags`).then((j) => {
       result.ollama = (j.models || []).map((m) => ({ name: m.name, size: m.size || 0, family: m.details?.family || '', params: m.details?.parameter_size || '' }));
@@ -726,6 +888,16 @@ async function listModels() {
     lmStudioModels().then((list) => { result.lmstudio = list; }).catch(() => {
       result.errors.lmstudio = `LM Studio's server is not running at ${config.lmstudio}. Start it in LM Studio (Developer → Start server) or with "lms server start".`;
     }),
+    // Extra OpenAI-compatible providers from config.providers: GET <url>/models, the same list the harnesses are pointed at.
+    ...custom.map((p) => fetchJson(`${p.v1}/models`, 2500, p.apiKey ? { authorization: `Bearer ${p.apiKey}` } : undefined).then((j) => {
+      result[p.id] = (j.data || []).map((m) => {
+        const mods = Array.isArray(m.architecture && m.architecture.input_modalities) ? m.architecture.input_modalities : [];
+        const vision = mods.includes('image');
+        const state = m.status && m.status.value;
+        const params = [m.owned_by, state === 'loaded' ? 'loaded' : '', vision ? 'vision' : ''].filter(Boolean).join(' · ');
+        return { name: m.id || m.name || '', size: 0, family: m.owned_by || '', ...(vision ? { vision: true } : {}), params };
+      }).filter((m) => m.name);
+    }).catch(() => { result.errors[p.id] = `${p.label} is not answering at ${p.v1}.`; })),
   ]);
   return result;
 }
@@ -794,7 +966,7 @@ function ensurePiModel(spec, model, vars, vision) {
   let provider = data.providers[spec.key];
   let changed = false;
   if (!provider) {
-    provider = data.providers[spec.key] = { baseUrl: fill(spec.baseUrl, vars), api: 'openai-completions', apiKey: spec.apiKey, models: [] };
+    provider = data.providers[spec.key] = { baseUrl: fill(spec.baseUrl, vars), api: spec.api || 'openai-completions', apiKey: spec.apiKey, models: [] };
     changed = true;
   }
   if (!Array.isArray(provider.models)) provider.models = [];
@@ -2290,16 +2462,136 @@ function createSession({ harness, cwd, model, provider, title, permissions, revi
     createdAt: now, updatedAt: now,
   };
   sessions.set(id, s);
-  const via = backend === LMSTUDIO ? ' (LM Studio)' : backend === OLLAMA ? ' (Ollama)' : '';
+  const prov = providerInfo(backend);
+  const via = prov ? ` (${prov.label})` : '';
   pushEvent(s, { kind: 'status', text: `Session created: ${h.name || h.id} in ${dir}${model ? ` with ${model}${via}` : ''}` });
   if (h.mode === 'interactive') startProcess(s, h, null);
   broadcastSessions();
   return s;
 }
 
+// ---------------------------------------------------------------- structured output for turn-mode harnesses
+
+// A harness definition opts in with `output: { format: "jsonl", ... }` (PRESETS.opencode is the built-in example).
+// Each stdout line is JSON; output.rules map a record to transcript events with dot paths ("a.b.c", "a|b" tries alternatives):
+//   { match: "text", path: "type", emit: { kind: "text", text: "part.text" } }
+//   emit kinds: text, think, tool (toolId, tool, text, args), toolres (toolId, tool, text, isError), err, status, out.
+//   isError accepts "truthy:<path>" / "nonzero:<path>". A record no rule matches goes to plain output when fallback is "out" (default).
+//   endOn: { field, equals, afterMs } ends the turn (kills the lingering process) after a terminal record, for CLIs that print a final event and stay alive.
+function pickPath(obj, spec) {
+  if (typeof spec !== 'string') return undefined;
+  for (const alt of spec.split('|')) {
+    let cur = obj;
+    for (const key of alt.split('.')) {
+      if (cur == null) { cur = undefined; break; }
+      cur = cur[key];
+    }
+    if (cur !== undefined && cur !== null && cur !== '') return cur;
+  }
+  return undefined;
+}
+
+function adapterText(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  try { return JSON.stringify(v); } catch { return String(v); }
+}
+
+function adapterBool(rec, spec) {
+  if (!spec) return false;
+  if (typeof spec === 'boolean') return spec;
+  const m = /^(nonzero|truthy):(.*)$/.exec(String(spec));
+  if (m) {
+    const v = pickPath(rec, m[2]);
+    return m[1] === 'nonzero' ? Number.isFinite(Number(v)) && Number(v) !== 0 : !!v;
+  }
+  return !!pickPath(rec, spec);
+}
+
+function adapterMatch(rule, rec) {
+  const got = pickPath(rec, rule.path || 'type');
+  if (rule.equals !== undefined) return Array.isArray(rule.equals) ? rule.equals.includes(got) : got === rule.equals;
+  return Array.isArray(rule.match) ? rule.match.includes(got) : got === rule.match;
+}
+
+function turnAdapter(h) {
+  const o = h && h.output;
+  return o && o.format === 'jsonl' && Array.isArray(o.rules) && o.rules.length ? o : null;
+}
+
+function emitAdapter(s, p, rec, rule) {
+  const emits = Array.isArray(rule.emit) ? rule.emit : [rule.emit];
+  for (const e of emits) {
+    if (!e || !e.kind) continue;
+    const text = (spec) => adapterText(pickPath(rec, spec));
+    if (e.kind === 'text' || e.kind === 'think') {
+      const t = text(e.text);
+      if (t) pushEvent(s, { kind: e.kind, text: t });
+    } else if (e.kind === 'tool') {
+      const id = text(e.toolId) || `t${++p.adapterToolSeq}`;
+      const name = text(e.tool) || 'tool';
+      const argsRaw = pickPath(rec, e.args);
+      let args = '';
+      if (argsRaw !== undefined && argsRaw !== null) { try { args = argsToJson(argsRaw); } catch { args = ''; } }
+      p.openTool = { id, name };
+      pushEvent(s, { kind: 'tool', toolId: id, tool: name, text: text(e.text), ...(args ? { args } : {}) });
+    } else if (e.kind === 'toolres') {
+      const id = text(e.toolId) || (p.openTool ? p.openTool.id : '');
+      const name = text(e.tool) || (p.openTool ? p.openTool.name : 'tool');
+      pushEvent(s, { kind: 'toolres', toolId: id, tool: name, isError: adapterBool(rec, e.isError), text: text(e.text) });
+      if (p.openTool && p.openTool.id === id) p.openTool = null;
+    } else if (e.kind === 'err') {
+      const t = text(e.text);
+      if (t) pushEvent(s, { kind: 'err', text: t + '\n' });
+    } else if (e.kind === 'status') {
+      const t = text(e.text);
+      if (t) pushEvent(s, { kind: 'status', text: t });
+    } else if (e.kind === 'out') {
+      const t = text(e.text);
+      if (t) pushEvent(s, { kind: 'out', text: t + '\n' });
+    }
+  }
+}
+
+function adapterLineHandler(s, p, h) {
+  const o = h.output;
+  const fallback = o.fallback === 'ignore' ? 'ignore' : 'out';
+  const plain = (raw) => { if (fallback === 'out' && raw) pushEvent(s, { kind: 'out', text: raw + '\n' }); };
+  let partial = '';
+  const handleRecord = (rec, raw) => {
+    const rule = o.rules.find((r) => adapterMatch(r, rec));
+    if (rule) emitAdapter(s, p, rec, rule);
+    else plain(raw);
+    const end = o.endOn;
+    if (end && !p.endTimer && pickPath(rec, end.field || 'type') === end.equals) {
+      // Some CLIs print their final event and then linger; end the turn once the process has had time to exit on its own.
+      p.endTimer = setTimeout(() => { if (procs.get(s.id) === p && p.child.exitCode === null) quietKill(p); }, Number(end.afterMs) || 4000);
+      if (p.endTimer.unref) p.endTimer.unref();
+    }
+  };
+  p.adapterFlush = () => {
+    if (!partial.trim()) { partial = ''; return; }
+    const raw = partial; partial = '';
+    try { handleRecord(JSON.parse(raw), raw); } catch { plain(raw); }
+  };
+  return (chunk) => {
+    const lines = (partial + chunk.toString('utf8')).split('\n');
+    partial = lines.pop();
+    for (const rawLine of lines) {
+      const raw = rawLine.replace(/\r$/, '');
+      if (!raw.trim()) continue;
+      let rec;
+      try { rec = JSON.parse(raw); } catch { plain(raw); continue; }
+      if (rec && typeof rec === 'object') handleRecord(rec, raw);
+      else plain(raw);
+    }
+  };
+}
+
 function startProcess(s, harness, prompt) {
   const h = withBackend(harness, s.provider);
-  const vars = { prompt: prompt ?? '', model: s.model, provider: s.provider || '', thinking: s.thinking || '', session: s.id, cwd: s.cwd, ollama: config.ollama, lmstudio: config.lmstudio };
+  const prov = providerInfo(s.provider) || { v1: '', root: '', key: '' };
+  const vars = { prompt: prompt ?? '', model: s.model, provider: s.provider || '', providerUrl: prov.v1, providerRoot: prov.root, providerKey: prov.key, thinking: s.thinking || '', session: s.id, cwd: s.cwd, ollama: config.ollama, lmstudio: config.lmstudio };
   const rpc = h.mode === 'rpc';
   if ((h.args || []).includes('{piPermissionExtension}')) {
     try { vars.piPermissionExtension = piPermissionExtension(); } catch (e) {
@@ -2309,8 +2601,14 @@ function startProcess(s, harness, prompt) {
   }
   if (h.piProvider && s.model) {
     try {
-      const file = ensurePiModel(h.piProvider, s.model, vars, visionModels.has(`${s.provider}/${s.model}`));
-      if (file) pushEvent(s, { kind: 'status', text: `Added ${h.piProvider.key}/${s.model} to ${file}` });
+      const spec = {
+        key: fill(h.piProvider.key || '', vars),
+        baseUrl: fill(h.piProvider.baseUrl || '', vars),
+        apiKey: fill(h.piProvider.apiKey || '', vars),
+        api: h.piProvider.api || 'openai-completions',
+      };
+      const file = ensurePiModel(spec, s.model, vars, visionModels.has(`${s.provider}/${s.model}`));
+      if (file) pushEvent(s, { kind: 'status', text: `Added ${spec.key}/${s.model} to ${file}` });
     } catch (e) {
       pushEvent(s, { kind: 'err', text: `${e.message}\n` });
     }
@@ -2379,7 +2677,7 @@ function startProcess(s, harness, prompt) {
     return null;
   }
 
-  const p = { child, harness: h, rpc, buf: { out: '', err: '' }, flushTimer: null, waitTimer: null, tail: '' };
+  const p = { child, harness: h, rpc, buf: { out: '', err: '' }, flushTimer: null, waitTimer: null, tail: '', adapterToolSeq: 0 };
   procs.set(s.id, p);
   if (!rpc) setState(s, 'running');
   const flush = () => {
@@ -2429,6 +2727,9 @@ function startProcess(s, harness, prompt) {
         try { onRecord(o); } catch (e) { pushEvent(s, { kind: 'err', text: `Could not handle a pi event: ${e.message}\n` }); }
       }
     });
+  } else if (turnAdapter(h)) {
+    // Structured turn output (e.g. opencode's JSONL): records become text/think/tool/toolres events instead of raw text.
+    child.stdout.on('data', adapterLineHandler(s, p, h));
   } else {
     child.stdout.on('data', onData('out'));
   }
@@ -2443,6 +2744,8 @@ function startProcess(s, harness, prompt) {
     clearTimeout(p.flushTimer);
     flush();
     clearTimeout(p.waitTimer);
+    clearTimeout(p.endTimer);
+    if (p.adapterFlush) p.adapterFlush();
     if (p.streamFlush) p.streamFlush();
     if (s.activity) { s.activity = null; broadcastActivity(s); }
     if (procs.get(s.id) === p) procs.delete(s.id);
@@ -3312,8 +3615,8 @@ function controlPath(s) {
 // The pi extension re-reads this before every review, so toggling the reviewer applies immediately.
 function writeControl(s) {
   const provider = s.reviewProvider || s.provider;
-  const base = provider === OLLAMA ? config.ollama : config.lmstudio;
-  const data = { review: !!s.review, url: `${base}/v1`, model: s.reviewModel || s.model, key: provider === OLLAMA ? 'ollama' : 'lm-studio' };
+  const info = providerInfo(provider) || providerInfo(LMSTUDIO);
+  const data = { review: !!s.review, url: info.v1, model: s.reviewModel || s.model, key: info.key };
   try { saveJson(controlPath(s), data, 0o600); } catch (e) { console.error('control file:', e.message); }
 }
 
@@ -3344,7 +3647,8 @@ function setModel(s, model, provider) {
   if (!model) throw new Error('Pick a model');
   s.model = String(model);
   s.provider = providers.includes(provider) ? provider : s.provider || providers[0] || '';
-  const via = s.provider === LMSTUDIO ? ' (LM Studio)' : s.provider === OLLAMA ? ' (Ollama)' : '';
+  const info = providerInfo(s.provider);
+  const via = info ? ` (${info.label})` : '';
   // A running pi only knows the models it loaded at startup, so restart it; the session id keeps the history.
   const p = procs.get(s.id);
   if (p && h.mode === 'rpc') {
@@ -3359,6 +3663,7 @@ function setModel(s, model, provider) {
 function setEffort(s, level) {
   const h = harnessList().find((x) => x.id === s.harness);
   if (!h || !h.effort) throw new Error('This harness has no effort setting');
+  if (Array.isArray(h.effortLevels) && h.effortLevels.length && !h.effortLevels.map(String).includes(level)) throw new Error(`${h.name || h.id} accepts these effort levels: ${h.effortLevels.join(', ')}`);
   if (!EFFORTS.includes(level)) throw new Error(`Unknown effort level: ${level}`);
   s.thinking = level;
   const p = procs.get(s.id);

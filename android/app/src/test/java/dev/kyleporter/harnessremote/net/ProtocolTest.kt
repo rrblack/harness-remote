@@ -94,7 +94,10 @@ class ProtocolTest {
     @Test fun providerLabelMapsKnownProviders() {
         assertEquals("LM Studio", providerLabel("lmstudio"))
         assertEquals("Ollama", providerLabel("ollama"))
-        assertEquals("basalt", providerLabel("basalt"))
+        assertEquals("Basalt", providerLabel("basalt"))
+        assertEquals("NanoGPT", providerLabel("nanogpt"))
+        assertEquals("OpenCode Go", providerLabel("opencode-go"))
+        assertEquals("some-custom", providerLabel("some-custom"))
     }
 
     // ---------------------------------------------------------------- parsing
@@ -369,6 +372,26 @@ class ProtocolTest {
         assertEquals(ModelInfo("ollama", "llama", "8B"), cat.models[1])
         assertEquals(mapOf("lmstudio" to "down"), cat.errors)
         assertTrue(cat.lms)
+    }
+
+    @Test fun parseModelsReadsExtraOpenAiCompatibleProviders() {
+        // The bridge lists one array per provider id: lmstudio, ollama, and any configured OpenAI-compatible
+        // server (basalt, nanogpt, ...). Extra providers must produce model entries the pickers can show.
+        val o = JSONObject()
+            .put("lmstudio", JSONArray(listOf(JSONObject().put("name", "qwen").put("params", ""))))
+            .put("ollama", JSONArray())
+            .put("basalt", JSONArray(listOf(
+                JSONObject().put("name", "qwen4-unc").put("params", "loaded · vision").put("vision", true),
+                JSONObject().put("name", "glimmer").put("params", ""),
+            )))
+            .put("nanogpt", JSONArray(listOf(JSONObject().put("name", "deepseek/deepseek-v4.1-flash-1214-uncensored:thinking").put("params", "nano-gpt"))))
+            .put("errors", JSONObject().put("basalt", "down"))
+            .put("lms", false)
+        val cat = parseModels(o)
+        assertEquals(listOf("lmstudio", "basalt", "basalt", "nanogpt"), cat.models.map { it.provider })
+        assertEquals(ModelInfo("basalt", "qwen4-unc", "loaded · vision", true), cat.models[1])
+        assertEquals("deepseek/deepseek-v4.1-flash-1214-uncensored:thinking", cat.models[3].name)
+        assertEquals(mapOf("basalt" to "down"), cat.errors)
     }
 
     @Test fun parseListingReadsDirsFilesDrivesAndOptionalParent() {

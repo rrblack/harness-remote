@@ -1,0 +1,42 @@
+{
+  "harnesses": [
+    {
+      "id": "my-agent",
+      "name": "My Agent",
+      "description": "Example custom harness: one prompt per message, plain text stdout, OpenAI-compatible provider env.",
+      "mode": "turn",
+      "command": "my-agent",
+      "args": ["run", "--yes", "{modelArgs}", "--prompt", "{prompt}"],
+      "continueArgs": ["run", "--yes", "--continue", "{modelArgs}", "--prompt", "{prompt}"],
+      "modelArgs": ["--model", "{model}"],
+      "openaiCompat": {
+        "env": { "OPENAI_BASE_URL": "{providerUrl}", "OPENAI_MODEL": "{model}", "OPENAI_API_KEY": "{providerKey}" }
+      }
+    },
+    {
+      "id": "my-json-agent",
+      "name": "My JSON Agent",
+      "description": "Example structured-output harness: JSONL lines become thinking, text, tool and tool-result events on the phone.",
+      "mode": "turn",
+      "command": "my-json-agent",
+      "args": ["chat", "--jsonl", "--provider", "{provider}", "--model", "{model}", "{prompt}"],
+      "modelArgs": [],
+      "requiresModel": true,
+      "openaiCompat": {
+        "env": { "OPENAI_API_KEY": "{providerKey}", "OPENAI_BASE_URL": "{providerUrl}" }
+      },
+      "output": {
+        "format": "jsonl",
+        "fallback": "out",
+        "rules": [
+          { "match": "message", "emit": { "kind": "text", "text": "text" } },
+          { "match": "thinking", "emit": { "kind": "think", "text": "text" } },
+          { "match": "tool_start", "emit": { "kind": "tool", "toolId": "id", "tool": "name", "text": "title", "args": "input" } },
+          { "match": "tool_end", "emit": { "kind": "toolres", "toolId": "id", "tool": "name", "text": "output", "isError": "nonzero:exit" } },
+          { "match": "error", "emit": { "kind": "err", "text": "message" } }
+        ],
+        "endOn": { "field": "type", "equals": "done", "afterMs": 4000 }
+      }
+    }
+  ]
+}

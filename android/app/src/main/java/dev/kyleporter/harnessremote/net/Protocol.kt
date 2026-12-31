@@ -215,6 +215,11 @@ data class ModelCatalog(val models: List<ModelInfo>, val errors: Map<String, Str
 fun providerLabel(provider: String): String = when (provider) {
     "lmstudio" -> "LM Studio"
     "ollama" -> "Ollama"
+    "basalt" -> "Basalt"
+    "nanogpt" -> "NanoGPT"
+    "kimi" -> "Kimi"
+    "openrouter" -> "OpenRouter"
+    "opencode-go" -> "OpenCode Go"
     else -> provider
 }
 
@@ -415,8 +420,15 @@ internal fun mergeEvents(server: List<BridgeEvent>, local: List<BridgeEvent>): L
 }
 
 fun parseModels(o: JSONObject): ModelCatalog {
-    val models = o.optJSONArray("lmstudio").mapObjects { ModelInfo("lmstudio", it.str("name"), it.str("params"), it.optBoolean("vision")) } +
-        o.optJSONArray("ollama").mapObjects { ModelInfo("ollama", it.str("name"), it.str("params")) }
+    // One list per provider id: lmstudio and ollama always, plus any OpenAI-compatible providers the
+    // bridge is configured with (basalt, nanogpt, ...). Order: lmstudio, ollama, then the rest by id.
+    val skip = setOf("errors", "lms", "t", "rid")
+    val order = listOf("lmstudio", "ollama")
+    val keys = o.keys().asSequence().filter { it !in skip && o.optJSONArray(it) != null }
+        .sortedWith(compareBy({ order.indexOf(it).let { i -> if (i < 0) order.size else i } }, { it })).toList()
+    val models = keys.flatMap { p ->
+        o.optJSONArray(p).mapObjects { ModelInfo(p, it.str("name"), it.str("params"), it.optBoolean("vision")) }
+    }
     val errs = o.optJSONObject("errors")
     val errors = errs?.keys()?.asSequence()?.associateWith { errs.str(it) }.orEmpty()
     return ModelCatalog(models, errors, o.optBoolean("lms"))
