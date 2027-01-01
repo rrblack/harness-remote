@@ -1291,6 +1291,17 @@ const PC_INTERRUPT_WINDOW_MS = 2500;
 // Bionic writes an `interrupted` entry whenever a running turn is stopped (the PC Stop button, a newer
 // user message, the phone's stop): that cancelled model call produced nothing by design, never a failure.
 const interruptedRecently = () => interruptedEntryAt > 0 && Date.now() - interruptedEntryAt <= 5000;
+// Cancellation-shaped model errors: what an aborted call reports (and what is worth hiding). Anything
+// else (HTTP 401/402/503, authentication_error, "no response"...) is a real failure and must reach the
+// phone even when it lands while the phone's stop is in flight: Bionic shows its own Error card for
+// it (Kyle 2027-01-01: the GrapheneOS chat's upstream 401 arrived as the phone sent a photo with
+// interrupt; every error path here suppressed it, so the phone showed only "Interrupted").
+const CANCELLED_MODEL_ERROR_RE = /\b(abort(?:ed)?|cancel(?:l)?(?:ed)?|cancellation|interrupted|stopped)\b/i;
+function realModelError(e) {
+  const raw = typeof e === 'string' ? e : (e && (e.message || e.code || e.type)) || '';
+  const text = String(raw || '').trim();
+  return text && !CANCELLED_MODEL_ERROR_RE.test(text) ? text : '';
+}
 const norm = (t) => String(t).replace(/\s+/g, ' ').trim();
 const rememberOwn = (t) => { ownTexts.push(norm(t)); if (ownTexts.length > 20) ownTexts.shift(); };
 function isOwn(t) {
@@ -1804,15 +1815,22 @@ function onRunState(rs) {
     bionic.restored = false;
   } else if (rs.status === 'idle' && run.active && (run.sawRunning || run.rpcDone)) {
     settle(run.interrupting);
-  } else if ((rs.status === 'errored' || rs.status === 'error') && run.active) {
+  } else if ((rs.status === 'errored' || rs.status === 'error') && (run.active || run.interrupting)) {
     // A failed model call (e.g. Basalt could not load the model, upstream 503) parks the run in
     // 'errored', never 'idle': settle it or the phone spins on "waiting for the model" forever.
     // ng.message.completed usually reports the reason first; if it did not, say so here.
     // A run being reverted ends in whatever state Bionic leaves the cancelled turn: never an error.
-    if (!run.errorReported && !run.reverting && !run.interrupting && !interruptedRecently()) {
+    // Also handled after the phone's stop settled the run (run.interrupting stays set until the next
+    // run starts): a genuine upstream failure (401, 402, 503...) that arrives as the call is being
+    // cancelled is still shown; cancellation-shaped or empty errors stay suppressed as before.
+    if (!run.errorReported && !run.reverting) {
       const e = rs.error;
       const why = (typeof e === 'string' ? e : (e && (e.message || e.code))) || rs.message || '';
-      fail('model', why || 'The model call failed (the model may not have loaded). Send the message again to retry.');
+      const real = realModelError(why);
+      if (real || (!run.interrupting && !interruptedRecently())) {
+        run.errorReported = true;
+        fail('model', real || why || 'The model call failed (the model may not have loaded). Send the message again to retry.');
+      }
     }
     settle(run.interrupting);
   }
@@ -1876,9 +1894,15 @@ function onUpdate(u) {
         run.tools.set(part.uid, t);
       }
       return;
-    case 'ng.message.completed':
-      if (u.error && !run.reverting && !run.interrupting && !interruptedRecently()) { run.errorReported = true; fail('model', `${u.error.message || u.error.code || 'the model call failed'}`); }
+    case 'ng.message.completed': {
+      const real = realModelError(u.error);
+      const showCancelled = u.error && !run.interrupting && !interruptedRecently();
+      if (u.error && !run.reverting && !run.errorReported && (real || showCancelled)) {
+        run.errorReported = true;
+        fail('model', real || `${u.error.message || u.error.code || 'the model call failed'}`);
+      }
       return;
+    }
     default:
   }
 }
@@ -1969,7 +1993,7 @@ function onEntry(e) {
       liftAttachedImages(t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
       liftViewedImages(t.name, t.result, (md) => delta('text_delta', `\n${md}`, ts(e)));
     }
-  } else if (msg.role === 'assistant' && run.active && !e.hidden) {
+  } else if (msg.role === 'assistant' && (run.active || run.interrupting) && !e.hidden) {
     // An errored model call (e.g. a 402 from the upstream) may land here as an assistant entry with
     // no usable parts while the run returns to idle: forward the error or the phone never sees it.
     const err = typeof msg.error === 'string' ? msg.error
@@ -1978,10 +2002,15 @@ function onEntry(e) {
       || (msg.stopReason === 'error' ? 'the model call failed' : '');
     if (err && !run.errorReported) {
       // The cancelled model call of a run being reverted is not a failure to show in the chat.
-      if (!run.reverting) { run.errorReported = true; fail('model', err); }
+      // After the phone's stop (run.interrupting, still set until the next run starts) only a real
+      // failure is shown: a 401 from the upstream can arrive as the call is being cancelled and
+      // Bionic shows that Error card, so the phone must too (Kyle 2027-01-01). Cancellation-shaped
+      // messages stay hidden as before.
+      const real = realModelError(err);
+      if (!run.reverting && (!run.interrupting || real)) { run.errorReported = true; fail('model', real || err); }
       return;
     }
-    if (run.streamed) return;
+    if (!run.active || run.streamed) return;
     // No streaming deltas arrived for this message (older Bionic, or streaming off): send it whole.
     for (const p of msg.parts || []) {
       if (p.type === 'reasoning') delta('thinking_delta', p.text || (p.summary || []).join('\n'));
